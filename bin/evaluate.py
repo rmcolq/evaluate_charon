@@ -612,6 +612,52 @@ def add_leak_tiers_to_summary(df, summary, classifier, microbial_mapped=True):
         summary[f"num_leak_tier{tier}_{classifier}"] = n
         summary[f"leaks_per_million_tier{tier}_{classifier}"] = n / total * 1e6
 
+def load_read_quals(path):
+    """read_id, length and mean quality of every input read (read_qualities.py), or None without a table."""
+    if path is None or os.path.basename(path) == "NO_FILE":
+        return None
+    quals = pd.read_csv(path, sep="\t", dtype={"read_id": str})
+    quals["read_id"] = quals["read_id"].str.replace(r"/[12]$", "", regex=True)
+    return quals.drop_duplicates("read_id").rename(columns={"length": "read_length", "mean_q": "read_mean_q"})
+
+def add_read_quals(df, quals):
+    """Add each read's length and mean quality (read_length, read_mean_q), from the input reads."""
+    if quals is None:
+        return df
+    df = df.drop(columns=["read_length", "read_mean_q"], errors="ignore")
+    old_size = df.shape[0]
+    df = df.merge(quals, how="left", on="read_id")
+    assert df.shape[0] == old_size, "The number of rows changed when adding the read qualities."
+    return df
+
+def passes_eval_filter(df, min_qual, min_length):
+    return (df["read_mean_q"] >= min_qual) & (df["read_length"] >= min_length)
+
+def add_pass_leak_tiers_to_summary(df, summary, classifier, quals, min_qual, min_length, microbial_mapped=True):
+    """Leaks among the reads with mean quality >= min_qual and length >= min_length. The denominator is every input
+    read passing the filter, the same for every method, whether or not the method classified it (Charon's filtered
+    reads count as not leaked). The rates on all reads (add_leak_tiers_to_summary) mix the reads a method filters out
+    with those it classifies well; these compare the methods on the same reads."""
+    summary["eval_min_qual"] = min_qual
+    summary["eval_min_length"] = min_length
+    if quals is None:
+        summary[f"num_reads_pass_{classifier}"] = None
+        for tier in [1, 2, 3, 4]:
+            summary[f"num_leak_tier{tier}_pass_{classifier}"] = None
+            summary[f"leaks_per_million_tier{tier}_pass_{classifier}"] = None
+        return
+    total = int(passes_eval_filter(quals, min_qual, min_length).sum())
+    summary[f"num_reads_pass_{classifier}"] = total
+    passing = df[passes_eval_filter(df, min_qual, min_length)]
+    for tier in [1, 2, 3, 4]:
+        if tier > 1 and not microbial_mapped:
+            summary[f"num_leak_tier{tier}_pass_{classifier}"] = None
+            summary[f"leaks_per_million_tier{tier}_pass_{classifier}"] = None
+            continue
+        n = int((passing["leak_tier"] >= tier).sum())
+        summary[f"num_leak_tier{tier}_pass_{classifier}"] = n
+        summary[f"leaks_per_million_tier{tier}_pass_{classifier}"] = n / max(total, 1) * 1e6
+
 def generate_summary(df, prefix, classifier, host_mapped=True, microbial_mapped=True):
     sys.stderr.write("GENERATE SUMMARY\n")
     summary = {}
@@ -644,7 +690,12 @@ def write_compact_tables(df, prefix):
     """Compact per-sample outputs for aggregating across a large run, instead of loading the full CSV.
     _calls: one row per read with the classification, so methods can be compared read by read.
     _leaks: every read called microbial, with all features, mapping, BLAST and tier columns."""
-    write_table(df[["read_id", "sample_id", "classifier", "classification", "status"]].astype(str), f"{prefix}_calls")
+    columns = ["read_id", "sample_id", "classifier", "classification", "status"]
+    calls = df[columns].astype(str)
+    for column in ["read_length", "read_mean_q"]:
+        if column in df.columns:
+            calls[column] = df[column]
+    write_table(calls, f"{prefix}_calls")
     write_table(df[df["classification"] == "microbial"], f"{prefix}_leaks")
 
 # Main method
@@ -724,6 +775,9 @@ def main():
     parser.add_argument("--min_aligned_prop", dest="min_aligned_prop", type=float, default=0.5, help="Minimum fraction of a read covered by its human alignment (primary plus supplementary) to count at leak tier 2")
     parser.add_argument("--min_mapq", dest="min_mapq", type=int, default=10, help="Minimum MAPQ of the human alignment to count at leak tier 2")
     parser.add_argument("--bitscore_ratio", dest="bitscore_ratio", type=float, default=1.1, help="Human bitscore must be at least this multiple of the best non-human bitscore to count at leak tier 4")
+    parser.add_argument("--read_quals", dest="read_quals", default=None, help="read_id, length and mean_q of every input read (read_qualities.py), for the leak rates on reads passing --min_eval_qual and --min_eval_length")
+    parser.add_argument("--min_eval_qual", dest="min_eval_qual", type=float, default=10, help="Mean quality a read needs for the leak rates on passing reads")
+    parser.add_argument("--min_eval_length", dest="min_eval_length", type=int, default=0, help="Length a read needs for the leak rates on passing reads")
 
     args = parser.parse_args()
     other_accs.extend(load_contaminant_accs(args.contaminant_accs))
@@ -784,10 +838,15 @@ def main():
         classifier_df = add_leak_tiers(classifier_df, args.min_blast_cov, args.min_blast_pident, args.bitscore_ratio,
                                        args.min_aligned_prop, args.min_mapq)
 
+    quals = load_read_quals(args.read_quals)
+    classifier_df = add_read_quals(classifier_df, quals)
+
     write_compact_tables(classifier_df, args.prefix)
 
     summary = generate_summary(classifier_df, args.prefix, classifier, host_mapped=not args.no_host_mapping,
                                microbial_mapped=not args.no_microbial_mapping)
+    add_pass_leak_tiers_to_summary(classifier_df, summary, classifier, quals, args.min_eval_qual, args.min_eval_length,
+                                   microbial_mapped=not args.no_microbial_mapping)
 
     # Save to CSV
     fieldnames = ["sample_id"] + list(summary.keys())

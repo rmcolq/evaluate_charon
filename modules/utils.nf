@@ -436,6 +436,30 @@ workflow extract_blast_queries {
         queries
 }
 
+// Length and mean quality of every read, for leak rates on the reads passing --min_eval_qual and --min_eval_length
+process read_qualities {
+
+    label "process_single"
+    tag "${unique_id}"
+    container 'community.wave.seqera.io/library/simplesam_numpy_pandas_pip_taxoniq:3af1649bdaf86fca'
+
+    input:
+    tuple val(unique_id), path(reads)
+
+    output:
+    tuple val(unique_id), path("${unique_id}.read_quals.tsv.gz")
+
+    script:
+    """
+    read_qualities.py -o ${unique_id}.read_quals.tsv.gz ${is_paired(reads) ? "${reads[0]} ${reads[1]}" : reads}
+    """
+
+    stub:
+    """
+    printf 'read_id\tlength\tmean_q\n' | gzip > ${unique_id}.read_quals.tsv.gz
+    """
+}
+
 process evaluate_summary {
 
     label "process_low"
@@ -444,7 +468,7 @@ process evaluate_summary {
     publishDir path: { "${params.outdir}/${unique_id}/" }, mode: 'copy'
 
     input:
-    tuple val(unique_id), val(classifier), path(report), path(host_sam), path(host_sampled_ids), path(microbial_sam), path(blast_result)
+    tuple val(unique_id), val(classifier), path(report), path(host_sam), path(host_sampled_ids), path(microbial_sam), path(blast_result), path(read_quals)
     path(contaminant_accs)
 
     output:
@@ -475,6 +499,9 @@ process evaluate_summary {
       --min_aligned_prop ${params.leak_min_aligned_prop} \
       --min_mapq ${params.leak_min_mapq} \
       --bitscore_ratio ${params.blast_bitscore_ratio} \
+      --read_quals ${read_quals} \
+      --min_eval_qual ${params.min_eval_qual} \
+      --min_eval_length ${params.min_eval_length} \
       -p "${unique_id}_${classifier}"
     """
 }

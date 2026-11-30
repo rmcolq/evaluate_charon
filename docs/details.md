@@ -79,6 +79,25 @@ measured: the summary leaves the `*_microbial_unmapped/map_ebv/map_host/map_host
 Tier 4 needs `--evaluate_microbial` with `--blast_nonhuman` (the default), which adds a BLAST search with human (taxid 9606)
 excluded.
 
+### Leaks among reads that pass a quality filter
+
+The leak rates on all reads (`num_leak_tier<N>_<method>`, `leaks_per_million_tier<N>_<method>`) are not like for like
+between methods. Charon drops reads below its own length and quality limits before classifying (status `F`): they count
+in its denominator but can never leak. The other tools classify every read, and the reads they leak are mostly of
+very low quality (on the Hall et al. artificial nanopore reads, most human leaks had a mean quality of Q4-7, against
+Q15.7 for the microbial reads kept). A low-quality sample therefore makes the other tools look much worse than Charon,
+whether or not Charon classifies the reads it keeps any better.
+
+So the summary also counts leaks among the reads with a mean quality of at least `--min_eval_qual` (default 10) and a
+length of at least `--min_eval_length` (default 0), the same reads for every method:
+`num_reads_pass_<method>` (the denominator, every input read that passes, whatever the method did with it),
+`num_leak_tier<N>_pass_<method>` and `leaks_per_million_tier<N>_pass_<method>`, with the thresholds in
+`eval_min_qual` and `eval_min_length`. A read Charon filtered out but which passes counts as not leaked; its cost on
+the microbial side shows in Charon's other columns. The qualities come from the input reads (`read_qualities` in
+`modules/utils.nf`, once per sample): mean quality is the Phred score of the mean error probability, and a pair is one
+read with both mates' bases. Every read's `read_length` and `read_mean_q` are also in the per-read tables (`*_calls`,
+`*_leaks`), including reads which do not map.
+
 BLAST searches the reads which were called microbial and map to the human reference (`modules/blast.nf`, which takes any
 number of FASTA files). Reads which do not map to the reference at all are not searched, so a human read that
 does not map stays at tier 1. `blast_fasta.nf` runs the same BLAST step on FASTA files you choose (`--fasta_csv
