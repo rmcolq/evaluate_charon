@@ -61,9 +61,12 @@ read rarely gets a hit covering most of it. With `--blast_human_db` (e.g. NCBI's
 database, and its best hit there is the read's human hit for tiers 3 and 4. `--blast_db` still gives the best
 non-human hit and the taxa summaries.
 
-Nanopore reads are searched with `-task dc-megablast` (megablast for Illumina; set with `--blast_task`), and the
-search keeps hits down to the tier 3 identity (at most 85%). Cached BLAST results are kept per task and identity
-(`<store_dir>/blast_cache/<task>_pid<identity>/`), so changing either searches again.
+The `--blast_db` searches use `-task megablast`. The `--blast_human_db` search uses `dc-megablast` for nanopore reads,
+which finds hits in error-rich reads that megablast misses, and megablast for Illumina. `dc-megablast` is not used against
+`core_nt`, where it is far too slow (one chunk of ~5,000 nanopore reads did not finish in 20 hours), so for nanopore reads
+`--blast_human_db` is the sensitive human search. `--blast_task` sets the task for all searches. Every search keeps hits
+down to the tier 3 identity (at most 85%). Cached BLAST results are kept per task, identity and human database
+(`<store_dir>/blast_cache/<task>_pid<identity>[_human-<db>-<task>]/`), so changing any of them searches again.
 
 Tiers 2-4 need the microbial reads mapped, which `--evaluate_microbial` switches on. Without it only tier 1 is
 measured: the summary leaves the `*_microbial_unmapped/map_ebv/map_host/map_host_verified` and tier 2-4 columns empty
@@ -85,11 +88,12 @@ reads of all samples and methods are therefore searched together, once every sam
 - a read is searched once per sample, however many methods let it through, and not at all if its result is already in the
   cache. Results are kept per read in `<store_dir>/blast_cache/<sample>` (`--blast_cache false` keeps them in the task
   instead). `--store_dir` should be an absolute path;
-- the reads are searched in chunks of `--blast_chunk_reads`: by default 5000 for a local search, and 20 for a remote one, sent one
-  chunk at a time. A local search uses `--blast_threads` threads (default 16), which split the database between them;
-- each search is tried up to five times with a growing wait. A remote search is abandoned after `--blast_remote_timeout` (default `20m`)
-  times the attempt number (20m, 40m, 60m, 80m, 100m), so a slow search gets longer on later attempts, and a search which
-  finished is not repeated;
+- the reads are searched in chunks of `--blast_chunk_reads`: by default 1000 for a local search (up to four chunks at once),
+  and 20 for a remote one, sent one chunk at a time. A local search uses `--blast_threads` threads (default 16), split
+  between the reads (`-mt_mode 1`); the default, splitting the database, kept only ~1.6 threads busy;
+- a local search has one attempt of up to 6 hours, so a chunk's (up to three) searches end within its 20-hour limit. A
+  remote search is tried up to five times with a growing wait, and abandoned after `--blast_remote_timeout` (default `20m`)
+  times the attempt number (20m, 40m, 60m, 80m, 100m). A search which finished is not repeated;
 - `--blast_max_reads` (default: all) searches a fixed random sample of that many reads per sample and method;
 - a read whose search still fails, or whose chunk task fails (killed, out of memory, out of time), is written as `failed` and gets
   `blast_failed = true` in the leak tables. It is counted in `num_microbial_map_host_blast_failed_<classifier>` and is neither

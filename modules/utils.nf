@@ -50,9 +50,15 @@ def blast_min_cov() {
     return params.blast_min_cov != null ? params.blast_min_cov : (noisy_reads() ? 50 : 80)
 }
 
-// dc-megablast seeds on discontiguous words, so it finds hits megablast misses in error-rich reads
+// dc-megablast seeds on discontiguous words, so it finds hits megablast misses in error-rich reads. It is used for
+// the human search (--blast_human_db) only: against core_nt it is far too slow (over 20 h for ~5,000 nanopore reads).
 def blast_task() {
     return params.blast_task ?: (noisy_reads() ? "dc-megablast" : "megablast")
+}
+
+// -task for the core_nt (or nt) searches: megablast unless --blast_task is given
+def blast_db_task() {
+    return params.blast_task ?: "megablast"
 }
 
 // identity filter applied during the search: no stricter than tier 3 needs
