@@ -4,7 +4,7 @@
  * BLAST any number of FASTA files in one pooled search: [sample, label, fasta] in, [sample, label, results] out.
  * Each search reads the whole database, so the time is set by the number of searches, not of reads: all files are
  * pooled, and a read is searched once per sample and cached (<store_dir>/blast_cache/<sample>).
- * Result lines are "all" or "nonhuman" (the search) then the BLAST columns, or "failed<TAB>read_id".
+ * Result lines are "all", "nonhuman" or "human" (the search) then the BLAST columns, or "failed<TAB>read_id".
  */
 
 include { blast_task; blast_db_task; blast_search_pident } from './utils'
@@ -100,7 +100,7 @@ process blastn_chunk {
     threads = "-num_threads ${task.cpus}"
     dbopts = remote ? "-db nt -remote" : "-db ${blast_db_dir}/${blast_db_name} ${threads}"
     outfmt = '"6 qseqid sacc sscinames staxids sstart send evalue pident length bitscore qcovs"'
-    // A local search gets one attempt of up to 9 h, so the (up to three) searches end within the task's 30 h and a slow
+    // A local search gets one attempt of up to 9 h, so the (up to two) searches end within the task's 30 h and a slow
     // chunk ends as "failed" lines; a remote one is retried with a growing timeout
     limit_secs = remote ? (params.blast_remote_timeout as nextflow.util.Duration).toSeconds() : 9 * 3600
     attempts = remote ? 5 : 1
@@ -113,7 +113,11 @@ process blastn_chunk {
     // chromosomes, so its human hits are clones and short records)
     human_db = params.blast_human_db ? true : false
     search_human = human_db ? "timeout \$((attempt * ${limit_secs})) blastn -db ${human_db_dir}/${human_db_name} ${threads} -mt_mode 1 -task ${blast_task()} ${search_opts} -out human.tmp" : "true"
-    result_files = (params.blast_nonhuman ? "all.txt nonhuman.txt" : "all.txt") + (human_db ? " human.txt" : "")
+    // the unfiltered search is only needed for the human hits when there is no human database: with one, the human and
+    // non-human searches give the best hit of each, and the unfiltered one would add a third pass over --blast_db
+    run_all = !(human_db && params.blast_nonhuman)
+    result_files = [run_all ? "all.txt" : null, params.blast_nonhuman ? "nonhuman.txt" : null, human_db ? "human.txt" : null].findAll().join(" ")
+    done_check = result_files.split(" ").collect{ f -> "[ -e ${f} ]" }.join(" && ")
     wait_between = remote ? "sleep \$((attempt * 60))" : "true"
     """
     set -u
@@ -123,10 +127,10 @@ process blastn_chunk {
     ok=0
     for attempt in \$(seq 1 ${attempts}); do
       # a search which finished (renamed from .tmp) is not run again on a later attempt
-      [ -e all.txt ] || { ${search_all} && mv all.tmp all.txt; } || true
+      ${run_all ? "[ -e all.txt ] || { ${search_all} && mv all.tmp all.txt; } || true" : "true"}
       ${params.blast_nonhuman ? "[ -e nonhuman.txt ] || { ${search_nonhuman} && mv nonhuman.tmp nonhuman.txt; } || true" : "true"}
       ${human_db ? "[ -e human.txt ] || { ${search_human} && mv human.tmp human.txt; } || true" : "true"}
-      if [ -e all.txt ] ${params.blast_nonhuman ? "&& [ -e nonhuman.txt ]" : ""} ${human_db ? "&& [ -e human.txt ]" : ""}; then ok=1; break; fi
+      if ${done_check}; then ok=1; break; fi
       echo "BLAST attempt \$attempt failed" >&2
       ${wait_between}
     done

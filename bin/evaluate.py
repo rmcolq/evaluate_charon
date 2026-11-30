@@ -184,6 +184,22 @@ def parse_blast_line(line):
         raise ValueError(f"Unexpected number of BLAST columns ({len(parts)}): {line}")
     return parts[0], parts[1:]
 
+def add_taxon(entry, seen, qseqid, staxids, sscinames, pident):
+    """Add a hit's taxon to the read's taxa: the first hit, then all taxa hit with at least 90% identity.
+    Return whether it was added."""
+    if f"{qseqid}_{staxids}" in seen:
+        return False
+    seen.add(f"{qseqid}_{staxids}")
+    if entry["top_hit"] is None:
+        entry["top_hit"] = staxids
+    if pident < 90 and len(entry["taxids"]) > 0:
+        return False
+    if staxids not in entry["taxids"]:
+        entry["taxids"].append(staxids)
+        entry["names"].append(sscinames)
+        return True
+    return False
+
 def load_blast_info(blast_results):
     sys.stderr.write("LOAD BLAST INFO FROM: " + blast_results + "\n")
     if (os.path.getsize(blast_results) == 0):
@@ -223,35 +239,40 @@ def load_blast_info(blast_results):
                 entry["nonhuman_bitscore"], entry["nonhuman_qcov"], entry["nonhuman_pident"] = bitscore, qcovs, pident
                 entry["nonhuman_taxid"], entry["nonhuman_name"] = staxids, sscinames
 
-            if hit_set == "nonhuman":
-                continue
             if hit_set == "human":
                 entry["blast_human"] = True
                 entry["human_accs"].append(f"{sacc}:{sstart}-{send}")
                 entry["pident"] = max(entry["pident"], pident)
                 continue
 
-            # summary of the taxa hit (first hit, then all taxa with at least 90% identity)
-            if f"{qseqid}_{staxids}" in seen:
+            # summary of the taxa hit (first hit, then all taxa with at least 90% identity), from the unfiltered
+            # search; without one (a --blast_human_db run skips it) from the non-human search, see below
+            if hit_set == "nonhuman":
+                entry.setdefault("_nonhuman_lines", []).append((staxids, sscinames, pident))
                 continue
-            seen.add(f"{qseqid}_{staxids}")
-            if entry["top_hit"] is None:
-                entry["top_hit"] = staxids
-            if pident < 90 and len(entry["taxids"]) > 0:
-                continue
-            if staxids not in entry["taxids"]:
-                entry["taxids"].append(staxids)
-                entry["names"].append(sscinames)
-                if human:
-                    entry["blast_human"] = True
-                    entry["human_accs"].append(f"{sacc}:{sstart}-{send}")
-                    entry["pident"] = pident
+            entry["_all_run"] = True
+            if add_taxon(entry, seen, qseqid, staxids, sscinames, pident) and human:
+                entry["blast_human"] = True
+                entry["human_accs"].append(f"{sacc}:{sstart}-{send}")
+                entry["pident"] = pident
     for read_id in failed_ids - set(details):
         details[read_id] = {"read_id":read_id, "taxids":[], "names":[], "human_accs":[], "blast_human":False,
                         "pident":0, "top_hit":None, "human_bitscore":np.nan, "human_qcov":np.nan, "human_pident":np.nan,
                         "nonhuman_bitscore":np.nan, "nonhuman_qcov":np.nan, "nonhuman_pident":np.nan,
                         "nonhuman_taxid":None, "nonhuman_name":None}
     for entry in details.values():
+        nonhuman_lines = entry.pop("_nonhuman_lines", [])
+        if not entry.pop("_all_run", False):
+            # no unfiltered search: the taxa are the non-human hits plus human, and the top hit whichever scored higher
+            if entry["blast_human"]:
+                entry["taxids"].append("9606")
+                entry["names"].append("Homo sapiens")
+            for staxids, sscinames, pident in nonhuman_lines:
+                add_taxon(entry, seen, entry["read_id"], staxids, sscinames, pident)
+            if entry["blast_human"] and not entry["human_bitscore"] < entry["nonhuman_bitscore"]:
+                entry["top_hit"] = "9606"
+            elif entry["nonhuman_taxid"] is not None:
+                entry["top_hit"] = entry["nonhuman_taxid"]
         entry["blast_failed"] = entry["read_id"] in failed_ids
         entry["taxids"] = ";".join(sorted(set(entry["taxids"])))
         entry["names"] = ";".join(sorted(set(entry["names"])))
