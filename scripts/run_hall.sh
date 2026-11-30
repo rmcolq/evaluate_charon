@@ -17,6 +17,7 @@ CHARON_DB_ILLUMINA=${CHARON_DB_ILLUMINA:-}
 CHARON_DB_HOST_ONLY_ONT=${CHARON_DB_HOST_ONLY_ONT:-}
 CHARON_DB_HOST_ONLY_ILLUMINA=${CHARON_DB_HOST_ONLY_ILLUMINA:-}
 BLAST_HUMAN_DB=${BLAST_HUMAN_DB:-}   # optional human BLAST database (e.g. /db/blast/human_genome) for the best human hit
+READ_TYPES=${READ_TYPES:-ont illumina}   # which runs, in order: ont, illumina or both
 REFS=${REFS:-}   # a local copy of T2T_ref_plus_EBV_fungi_mycoplasma.fa.gz; unset: downloaded from Zenodo once
 BLAST_DB=${BLAST_DB:?set to the BLAST database path without extensions, e.g. /db/blast/core_nt}
 STORE_DIR=${STORE_DIR:-$PWD/store_dir}
@@ -46,5 +47,10 @@ run() {
         --eager_cleanup false -resume -ansi-log false "$@" &> "$outdir/$name/nextflow.log"
 }
 
-run ont hall_ont.csv "$ONT_RECORD" "$CHARON_DB_ONT" "$CHARON_DB_HOST_ONLY_ONT" ont "$@"
-run illumina hall_illumina.csv "$ILLUMINA_RECORD" "$CHARON_DB_ILLUMINA" "$CHARON_DB_HOST_ONLY_ILLUMINA" illumina "$@"
+for read_type in $READ_TYPES; do
+    case $read_type in
+        ont) run ont hall_ont.csv "$ONT_RECORD" "$CHARON_DB_ONT" "$CHARON_DB_HOST_ONLY_ONT" ont "$@" ;;
+        illumina) run illumina hall_illumina.csv "$ILLUMINA_RECORD" "$CHARON_DB_ILLUMINA" "$CHARON_DB_HOST_ONLY_ILLUMINA" illumina "$@" ;;
+        *) echo "READ_TYPES: unknown read type $read_type (use ont and/or illumina)" >&2; exit 1 ;;
+    esac
+done
