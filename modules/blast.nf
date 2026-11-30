@@ -117,6 +117,8 @@ process blastn_chunk {
     wait_between = remote ? "sleep \$((attempt * 60))" : "true"
     """
     set -u
+    # BLAST looks for taxonomy4blast.sqlite3 (needed by -negative_taxids) and taxdb (names) on BLASTDB, not beside -db
+    ${remote ? "" : "export BLASTDB=\"\$PWD/${blast_db_dir}${human_db ? ":\$PWD/${human_db_dir}" : ""}\""}
     ${remote ? "sleep 5" : "true"}
     ok=0
     for attempt in \$(seq 1 ${attempts}); do
