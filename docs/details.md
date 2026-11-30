@@ -79,7 +79,8 @@ excluded.
 BLAST searches the reads which were called microbial and map to the human reference (`modules/blast.nf`, which takes any
 number of FASTA files). With `--blast_db` the search is local: give the database path without extensions, e.g.
 `--blast_db /db/blast/core_nt`, or a directory holding a database named after it (`/db/blast/core_nt/core_nt.*`), `core_nt` or `nt`. The taxonomy files (`taxdb.btd`, `taxdb.bti`,
-`taxonomy4blast.sqlite3`) must be in the same directory. `core_nt` is NCBI's default for web BLAST and much smaller than `nt`.
+`taxonomy4blast.sqlite3`) must be in the same directory: the run stops at the start if `taxonomy4blast.sqlite3`, which the
+non-human search needs, is missing, and warns if `taxdb` (organism names) is. `core_nt` is NCBI's default for web BLAST and much smaller than `nt`.
 Without `--blast_db` the search is remote, against NCBI's `nt`, which is slow and rate limited.
 
 Each search reads the whole database, so the time is set by the number of searches rather than the number of reads. The
@@ -88,10 +89,12 @@ reads of all samples and methods are therefore searched together, once every sam
 - a read is searched once per sample, however many methods let it through, and not at all if its result is already in the
   cache. Results are kept per read in `<store_dir>/blast_cache/<sample>` (`--blast_cache false` keeps them in the task
   instead). `--store_dir` should be an absolute path;
-- the reads are searched in chunks of `--blast_chunk_reads`: by default 1000 for a local search (up to four chunks at once),
-  and 20 for a remote one, sent one chunk at a time. A local search uses `--blast_threads` threads (default 16), split
-  between the reads (`-mt_mode 1`); the default, splitting the database, kept only ~1.6 threads busy;
-- a local search has one attempt of up to 6 hours, so a chunk's (up to three) searches end within its 20-hour limit. A
+- the reads are searched in chunks of `--blast_chunk_reads`: by default 5000 for a local search (up to four chunks at once,
+  memory allowing: each asks for 64 GB), and 20 for a remote one, sent one chunk at a time. A local search uses
+  `--blast_threads` threads (default 16). Against `core_nt` BLAST splits the database between them, which keeps few
+  of them busy (~1.6 of 16); splitting the reads instead (`-mt_mode 1`) is only worthwhile for a database much smaller
+  than `core_nt`, so it is used for the `--blast_human_db` search only;
+- a local search has one attempt of up to 9 hours, so a chunk's (up to three) searches end within its 30-hour limit. A
   remote search is tried up to five times with a growing wait, and abandoned after `--blast_remote_timeout` (default `20m`)
   times the attempt number (20m, 40m, 60m, 80m, 100m). A search which finished is not repeated;
 - `--blast_max_reads` (default: all) searches a fixed random sample of that many reads per sample and method;
