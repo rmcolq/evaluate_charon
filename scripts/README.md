@@ -11,6 +11,7 @@ per run (nanopore or illumina).
 | `plot_leak_ideogram.py` | One figure per chromosome (chr1-22, X, Y, M) and a PDF: repeat-content and gene tracks, CenSat/rDNA and segdups, then a read-density heatmap per classifier. Also writes `enrichment.tsv`. |
 | `charon_param_sweep.py` | For simulated reads with known origin: re-calls a Charon dehost report under other thresholds (a port of `call_host`) and scores each against truth from the Badread read headers. One-at-a-time sweeps, a trade-off plot, a `--confidence` × `--min_proportion_diff` grid and per-feature distributions. Lowering `--min_length`/`--min_quality`, and model parameters, need a rerun. |
 | `compare_param_sweeps.py` | Combines the `combination_grid.tsv` of several `charon_param_sweep.py` runs (one per dataset) into one table and a per-dataset plot of human leaks against microbial reads kept. |
+| `unmapped_human_reads.py` | Where there is a truth table (Hall et al.): `extract` writes the truly human reads each classifier called microbial that do not map to the reference (so BLAST never saw them) as FASTA, with a `--fasta_csv` for `blast_fasta.nf`; `score` counts how many of them BLAST then finds human (tier 3 and tier 4 thresholds). See its `--help`. |
 | `plot_leak_by_chromosome.py` | Leaked reads per chromosome for each classifier, raw and per 100 Mb, with a chi-square test against length-proportional spread. |
 
 ```
