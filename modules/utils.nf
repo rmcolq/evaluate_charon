@@ -275,6 +275,30 @@ workflow minimap2_microbial {
     no_reads
 }
 
+// A random sample of about --host_eval_reads of the reads a method calls host, for mapping. The first reads of a file
+// would be biased when it is ordered (e.g. by source genome, or a sorted BAM). Both files of a pair are sampled with the
+// same seed, so the same pairs are kept; seqkit's sample by number gives about, not exactly, that many reads.
+process sample_host_reads {
+
+    label "process_single"
+    tag "${unique_id}"
+    container "quay.io/biocontainers/seqkit:2.14.0--hb192632_0"
+
+    input:
+        tuple val(unique_id), val(method), path(fastq)
+    output:
+        tuple val(unique_id), val(method), path("small*.fq")
+    script:
+        def files = is_paired(fastq) ? fastq : [fastq]
+        def outs = is_paired(fastq) ? ["small_1.fq", "small_2.fq"] : ["small.fq"]
+        def cmds = [files, outs].transpose().collect{ f, out ->
+            "seqkit sample -2 -s ${params.shuffle_seed} -n ${params.host_eval_reads} \"${f}\" -o ${out}"
+        }.join("\n")
+        """
+        ${cmds}
+        """
+}
+
 process minimap2_host {
 
     label "process_medium"
@@ -292,24 +316,33 @@ process minimap2_host {
     script:
         if ( params.evaluate_host == true ) {
             preset = minimap2_preset()
-            inputs = is_paired(fastq) ? "small_1.fq small_2.fq" : "small.fq"
             """
-            # head closes the pipe once it has enough reads, which gives zcat SIGPIPE (141) under pipefail
-            i=0
-            for f in ${fastq}; do
-              i=\$((i+1))
-              zcat -f \$f | head -n ${params.host_eval_reads * 4} > small_\$i.fq || [ \$? -eq 141 ]
-            done
-            ${is_paired(fastq) ? "" : "mv small_1.fq small.fq"}
             # the sampled reads, so that reads not sampled are not counted as unmapped
-            awk 'NR%4==1 {print substr(\$1,2)}' ${is_paired(fastq) ? "small_1.fq" : "small.fq"} | sed 's#/[12]\$##' > "${unique_id}.${method}.host_sampled.txt"
-            minimap2 -ax ${preset} ${refs} ${inputs} --secondary=no -N 1 -t ${task.cpus} --sam-hit-only > "${unique_id}.${method}.host.sam"
+            awk 'NR%4==1 {print substr(\$1,2)}' ${first_file(fastq)} | sed 's#/[12]\$##' > "${unique_id}.${method}.host_sampled.txt"
+            minimap2 -ax ${preset} ${refs} ${fastq} --secondary=no -N 1 -t ${task.cpus} --sam-hit-only > "${unique_id}.${method}.host.sam"
             """
         } else {
             """
             touch "${unique_id}.${method}.host.sam" "${unique_id}.${method}.host_sampled.txt"
             """
         }
+}
+
+// Map a random sample of the reads a method calls host (or, without --evaluate_host, write empty placeholders)
+workflow map_host {
+    take:
+        fastq_ch
+        refs
+    main:
+        if (params.evaluate_host) {
+            sample_host_reads(fastq_ch)
+            reads = sample_host_reads.out
+        } else {
+            reads = fastq_ch
+        }
+        minimap2_host(reads, refs)
+    emit:
+        minimap2_host.out
 }
 
 process extract_microbial_host_hits {
@@ -469,7 +502,7 @@ process evaluate_summary {
 
     input:
     tuple val(unique_id), val(classifier), path(report), path(host_sam), path(host_sampled_ids), path(microbial_sam), path(blast_result), path(read_quals)
-    path(contaminant_accs)
+    path(ref_bed)
 
     output:
     tuple val(unique_id), val(classifier), emit: done
@@ -493,7 +526,7 @@ process evaluate_summary {
       --blast_result ${blast_result} \
       --classifier ${classifier} \
       --sample_id ${unique_id} \
-      --contaminant_accs ${contaminant_accs} \
+      --ref_bed ${ref_bed} \
       --min_blast_cov ${blast_min_cov()} \
       --min_blast_pident ${blast_min_pident()} \
       --min_aligned_prop ${params.leak_min_aligned_prop} \

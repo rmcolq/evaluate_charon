@@ -14,35 +14,33 @@ import re
 from collections import defaultdict
 
 ebv_accs = ["NC_007605.1","NC_009334.1"]
-mycoplasma_accs = ["NC_010163.1","NC_014921.1","NZ_CP009652.1","NZ_AP014657.1","NZ_LS991950.1","NZ_LR214940.1","NZ_LR214941.1","NZ_LR214942.1","NZ_LR214943.1","NZ_LR214944.1"]
-other_accs = ["KC670213.1","XR_003525368.1","XR_003525370.1","KC670203.1"]
-key = {
-    "NC_060925.1": "Chromosome 1",
-    "NC_060926.1": "Chromosome 2",
-    "NC_060927.1": "Chromosome 3",
-    "NC_060928.1": "Chromosome 4",
-    "NC_060929.1": "Chromosome 5",
-    "NC_060930.1": "Chromosome 6",
-    "NC_060931.1": "Chromosome 7",
-    "NC_060932.1": "Chromosome 8",
-    "NC_060933.1": "Chromosome 9",
-    "NC_060934.1": "Chromosome 10",
-    "NC_060935.1": "Chromosome 11",
-    "NC_060936.1": "Chromosome 12",
-    "NC_060937.1": "Chromosome 13",
-    "NC_060938.1": "Chromosome 14",
-    "NC_060939.1": "Chromosome 15",
-    "NC_060940.1": "Chromosome 16",
-    "NC_060941.1": "Chromosome 17",
-    "NC_060942.1": "Chromosome 18",
-    "NC_060943.1": "Chromosome 19",
-    "NC_060944.1": "Chromosome 20",
-    "NC_060945.1": "Chromosome 21",
-    "NC_060946.1": "Chromosome 22",
-    "NC_060947.1": "Chromosome X",
-    "NC_060948.1": "Chromosome Y",
-    "JAGYVL020000058.1": "Mitochondrion"
-}
+# The human contigs of the mapping reference (--ref_bed): accession -> short name, e.g. "chr1" or "chrM". A read mapped
+# anywhere else (EBV, fungi, Mycoplasma, ...) is not human.
+human_contigs = {}
+
+def load_ref_bed(path):
+    """Accession -> short name for each contig of a BED file of the human contigs (name in column 4)."""
+    contigs = {}
+    with open(path) as f:
+        for line in f:
+            fields = line.rstrip("\n").split("\t")
+            if not fields[0] or fields[0].startswith(("#", "track", "browser")):
+                continue
+            name = fields[3] if len(fields) > 3 else fields[0]
+            chrom = re.search(r"chromosome (\w+)", name)
+            contigs[fields[0]] = f"chr{chrom.group(1)}" if chrom else ("chrM" if "mitochondri" in name else fields[0])
+    return contigs
+
+def ref_name(ref):
+    if ref in human_contigs:
+        return human_contigs[ref]
+    if ref in ebv_accs:
+        return "EBV"
+    return "non-human"
+
+def is_human_ref(refs):
+    """Whether each reference of a Series is a human contig (NaN, i.e. unmapped, is not)."""
+    return refs.isin(set(human_contigs))
 
 def get_gc_ratio(inputStr):
     if len(inputStr) == 0:
@@ -68,18 +66,6 @@ def get_mean_quality(qual):
         return np.nan
     phred = np.frombuffer(qual.encode(), dtype=np.uint8).astype(float) - 33
     return float(-10 * np.log10(np.mean(np.power(10, -phred / 10))))
-
-def load_contaminant_accs(path):
-    """Read extra contaminant accessions (whitespace or comma separated) which should not be counted as human."""
-    accs = []
-    if path is None:
-        return accs
-    with open(path) as f:
-        for line in f:
-            for acc in line.replace(",", " ").split():
-                if not acc.startswith("#"):
-                    accs.append(acc)
-    return accs
 
 MAP_COLUMNS = ["read_id","ref","ref_name","pos","ref_start","ref_end","mapped_length","mismatches","identity","divergence","seq_length","gc_ratio","5mer_ratio","sam_mean_quality","A","C","G","T","mapped_prop","mates_mapped",
                "mapq","strand","query_start","query_end","n_supplementary","supp_aligned_length","total_aligned_prop"]
@@ -121,16 +107,7 @@ def load_map_info_from_sam(sam):
             if status & 0x904:
                 continue
             mismatches, divergence =  x.tags["NM"], x.tags["de"]
-            ref_name = None
-            if ref in ebv_accs:
-                ref_name = "EBV"
-            elif ref in mycoplasma_accs:
-                ref_name = "mycoplasma"
-            elif ref in other_accs:
-                ref_name = "other"
-            elif ref in key:
-                ref_name = key[ref]
-            entry={"read_id": read_id, "ref": ref, "ref_name":ref_name, "pos":pos, "ref_start":ref_coords[0], "ref_end":ref_coords[-1], "mapped_length":int(mapped_length), "mismatches": int(mismatches), "identity": 1-(float(mismatches)/float(mapped_length)), "divergence":float(divergence)}
+            entry={"read_id": read_id, "ref": ref, "ref_name":ref_name(ref), "pos":pos, "ref_start":ref_coords[0], "ref_end":ref_coords[-1], "mapped_length":int(mapped_length), "mismatches": int(mismatches), "identity": 1-(float(mismatches)/float(mapped_length)), "divergence":float(divergence)}
             entry["seq_length"] = len(x.seq)
             entry["gc_ratio"] = get_gc_ratio(x.seq)
             entry["5mer_ratio"] = get_kmer_ratio(x.seq, 5)
@@ -171,7 +148,8 @@ def load_map_info_from_sam(sam):
 
 BLAST_COLUMNS = ["read_id", "taxids", "names", "human_accs", "blast_human", "pident", "top_hit",
                  "human_bitscore", "human_qcov", "human_pident", "nonhuman_bitscore", "nonhuman_qcov",
-                 "nonhuman_pident", "nonhuman_taxid", "nonhuman_name", "blast_nonhuman_run", "blast_failed"]
+                 "nonhuman_pident", "nonhuman_taxid", "nonhuman_name", "blast_nonhuman_run", "blast_failed",
+                 "blast_searched"]
 
 def is_human_hit(staxids):
     return "9606" in staxids.split(";")
@@ -211,6 +189,7 @@ def load_blast_info(blast_results):
     seen = set()
     nonhuman_run = False
     failed_ids = set()
+    searched_ids = set()
     with open(blast_results, 'r') as f:
         for line in f:
             if len(line.strip())==0:
@@ -218,6 +197,10 @@ def load_blast_info(blast_results):
             if line.startswith("failed\t"):
                 # the read could not be searched (e.g. a remote BLAST kept failing), so it has no BLAST result
                 failed_ids.add(line.rstrip("\n").split("\t")[1])
+                continue
+            if line.startswith("searched\t"):
+                # the search of this read finished, whether or not it had hits
+                searched_ids.add(line.rstrip("\n").split("\t")[1])
                 continue
             hit_set, parts = parse_blast_line(line)
             qseqid,sacc,sscinames,staxids,sstart,send,evalue,pident,length,bitscore,qcovs = parts
@@ -255,7 +238,7 @@ def load_blast_info(blast_results):
                 entry["blast_human"] = True
                 entry["human_accs"].append(f"{sacc}:{sstart}-{send}")
                 entry["pident"] = pident
-    for read_id in failed_ids - set(details):
+    for read_id in (failed_ids | searched_ids) - set(details):
         details[read_id] = {"read_id":read_id, "taxids":[], "names":[], "human_accs":[], "blast_human":False,
                         "pident":0, "top_hit":None, "human_bitscore":np.nan, "human_qcov":np.nan, "human_pident":np.nan,
                         "nonhuman_bitscore":np.nan, "nonhuman_qcov":np.nan, "nonhuman_pident":np.nan,
@@ -274,6 +257,7 @@ def load_blast_info(blast_results):
             elif entry["nonhuman_taxid"] is not None:
                 entry["top_hit"] = entry["nonhuman_taxid"]
         entry["blast_failed"] = entry["read_id"] in failed_ids
+        entry["blast_searched"] = entry["read_id"] in searched_ids
         entry["taxids"] = ";".join(sorted(set(entry["taxids"])))
         entry["names"] = ";".join(sorted(set(entry["names"])))
         entry["human_accs"] = ";".join(sorted(set(entry["human_accs"])))
@@ -302,6 +286,8 @@ def collapse_mates(blast_df, min_blast_cov, min_blast_pident, bitscore_ratio):
     df["_bitscore"] = df["human_bitscore"].fillna(-1)
     all_failed = ~df.groupby("pair_id")["_searched"].transform("any")
     df["blast_failed"] = all_failed
+    # a pair was searched if either mate was
+    df["blast_searched"] = df.groupby("pair_id")["blast_searched"].transform(lambda s: s.fillna(False).astype(bool).any())
     df = df.sort_values(["_searched", "_specific", "_good", "_human", "_bitscore"], ascending=False, kind="stable")
     df = df.drop_duplicates("pair_id", keep="first")
     df["read_id"] = df["pair_id"]
@@ -400,40 +386,6 @@ def load_output(path, classifier):
     return classifier, df
     
 
-def add_classified_counts_to_summary(df, summary, classifier):
-    #1. How many host, microbial, unclassified reads were there for charon?
-    g = df.groupby(["status","classification"]).count()
-
-    if ("C","human") in g["read_id"].index:
-        summary[f"num_host_{classifier}"] = g["read_id"]["C"]["human"]
-    else:
-        summary[f"num_host_{classifier}"] = 0
-
-    if ("C","microbial") in g["read_id"].index:
-        summary[f"num_microbial_{classifier}"] = g["read_id"]["C"]["microbial"]
-    else:
-        summary[f"num_microbial_{classifier}"] = 0
-
-    if ("U","") in g["read_id"].index:
-        summary[f"num_unclassified_{classifier}"] = g["read_id"]["U"][""]
-    else:
-        summary[f"num_unclassified_{classifier}"] = 0
-
-    # reads removed before classification: reported, but not part of the total the proportions are taken over
-    summary[f"num_filtered_{classifier}"] = int((df["status"] == "F").sum())
-
-    summary["total"] = summary[f"num_host_{classifier}"] + summary[f"num_microbial_{classifier}"] + summary[f"num_unclassified_{classifier}"]
-    summary["total_with_filtered"] = summary["total"] + summary[f"num_filtered_{classifier}"]
-    summary[f"classified_{classifier}"] = summary[f"num_host_{classifier}"] + summary[f"num_microbial_{classifier}"]
-
-    #2. Scale these to proportions
-    total = max(summary["total"], 1)
-    summary[f"prop_host_{classifier}"] = summary[f"num_host_{classifier}"]/total
-    summary[f"prop_microbial_{classifier}"] = summary[f"num_microbial_{classifier}"]/total
-    summary[f"prop_unclassified_{classifier}"] = summary[f"num_unclassified_{classifier}"]/total
-
-    return summary
-
 def add_host_counts_to_summary(df, summary, classifier, prefix, host_mapped=True):
     df_host = df[df["classification"] == "human"]
     if not host_mapped:
@@ -462,7 +414,7 @@ def add_host_counts_to_summary(df, summary, classifier, prefix, host_mapped=True
     host_ebv_df = df_host[df_host["ref"].isin(ebv_accs)]
     summary[f"num_host_map_ebv_{classifier}"] = host_ebv_df.shape[0]
 
-    host_host_df = df_host[~df_host["ref"].isin(ebv_accs + mycoplasma_accs + other_accs)]
+    host_host_df = df_host[is_human_ref(df_host["ref"])]
     summary[f"num_host_map_host_{classifier}"] = host_host_df.shape[0]
 
     if host_total > 0:
@@ -500,7 +452,7 @@ def add_microbial_counts_to_summary(df, summary, classifier, prefix, microbial_m
     microbial_ebv_df = df_microbial[df_microbial["ref"].isin(ebv_accs)]
     summary[f"num_microbial_map_ebv_{classifier}"] = microbial_ebv_df.shape[0]
 
-    microbial_host_df = df_microbial[~df_microbial["ref"].isin(ebv_accs + mycoplasma_accs + other_accs)]
+    microbial_host_df = df_microbial[is_human_ref(df_microbial["ref"])]
     summary[f"num_microbial_map_host_{classifier}"] = microbial_host_df.shape[0]
 
     microbial_host_verified_df = microbial_host_df[microbial_host_df["blast_human"]==True]
@@ -582,7 +534,7 @@ def add_unclassified_to_summary(df, summary):
 def add_leak_tiers(df, min_blast_cov, min_blast_pident, bitscore_ratio, min_aligned_prop=0.5, min_mapq=10):
     """Assign each read a leak tier (0 = not called microbial); each tier is a subset of the one above.
     1: called microbial
-    2: 1 and maps to the human (T2T) reference, i.e. not unmapped, EBV or another contaminant, with the alignment
+    2: 1 and maps to a human contig of the reference (--ref_bed), i.e. not unmapped, EBV, fungi or another contaminant, with the alignment
        covering at least min_aligned_prop of the read and MAPQ at least min_mapq (a short or ambiguous hit to T2T
        from a microbial read is not a leak)
     3: 2 and a BLAST human hit with at least min_blast_cov % query coverage and min_blast_pident % identity
@@ -593,7 +545,7 @@ def add_leak_tiers(df, min_blast_cov, min_blast_pident, bitscore_ratio, min_alig
         if column not in df.columns:
             df[column] = np.nan
     microbial = df["classification"] == "microbial"
-    t2 = microbial & ~df["unmapped"] & ~df["ref"].isin(ebv_accs + mycoplasma_accs + other_accs)
+    t2 = microbial & ~df["unmapped"] & is_human_ref(df["ref"])
     t2 = t2 & (pd.to_numeric(df["total_aligned_prop"], errors="coerce") >= min_aligned_prop) \
             & (pd.to_numeric(df["mapq"], errors="coerce") >= min_mapq)
     human_hit = df["blast_human"].fillna(False).astype(bool)
@@ -605,18 +557,6 @@ def add_leak_tiers(df, min_blast_cov, min_blast_pident, bitscore_ratio, min_alig
     t4 = t3 & nonhuman_run & better_than_nonhuman
     df["leak_tier"] = microbial.astype(int) + t2.astype(int) + t3.astype(int) + t4.astype(int)
     return df
-
-def add_leak_tiers_to_summary(df, summary, classifier, microbial_mapped=True):
-    total = max(df.shape[0], 1)
-    for tier in [1, 2, 3, 4]:
-        if tier > 1 and not microbial_mapped:
-            # tiers 2-4 need the microbial reads mapped (and BLASTed), so they were not assessed
-            summary[f"num_leak_tier{tier}_{classifier}"] = None
-            summary[f"leaks_per_million_tier{tier}_{classifier}"] = None
-            continue
-        n = int((df["leak_tier"] >= tier).sum())
-        summary[f"num_leak_tier{tier}_{classifier}"] = n
-        summary[f"leaks_per_million_tier{tier}_{classifier}"] = n / total * 1e6
 
 def load_read_quals(path):
     """read_id, length and mean quality of every input read (read_qualities.py), or None without a table."""
@@ -639,44 +579,83 @@ def add_read_quals(df, quals):
 def passes_eval_filter(df, min_qual, min_length):
     return (df["read_mean_q"] >= min_qual) & (df["read_length"] >= min_length)
 
-def add_pass_leak_tiers_to_summary(df, summary, classifier, quals, min_qual, min_length, microbial_mapped=True):
-    """Leaks among the reads with mean quality >= min_qual and length >= min_length. The denominator is every input
-    read passing the filter, the same for every method, whether or not the method classified it (Charon's filtered
-    reads count as not leaked). The rates on all reads (add_leak_tiers_to_summary) mix the reads a method filters out
-    with those it classifies well; these compare the methods on the same reads."""
+def add_counts_view(df, summary, classifier, num_reads, suffix="", microbial_mapped=True):
+    """Counts, proportions and leak rates of one view of the reads: all of them (suffix "") or those passing the
+    evaluation filter (suffix "_pass"). Every proportion and rate of a view has the same denominator, num_reads: every
+    input read in the view, including those a method filtered out before classifying (Charon's F reads, which count as
+    not leaked). Column names are <name><suffix>_<classifier>."""
+    def col(name):
+        return f"{name}{suffix}_{classifier}"
+
+    status, classification = df["status"], df["classification"]
+    counts = {
+        "num_host": int(((status == "C") & (classification == "human")).sum()),
+        "num_microbial": int(((status == "C") & (classification == "microbial")).sum()),
+        "num_unclassified": int((status == "U").sum()),
+        "num_filtered": int((status == "F").sum()),
+    }
+    summary[col("num_reads")] = num_reads
+    for name, n in counts.items():
+        summary[col(name)] = n
+    summary[col("num_not_filtered")] = num_reads - counts["num_filtered"]
+    denominator = max(num_reads, 1)
+    for name in ["host", "microbial", "unclassified", "filtered"]:
+        summary[col(f"prop_{name}")] = counts[f"num_{name}"] / denominator
+
+    # leak tiers; each tier is a subset of the one above. The microbial reads are the reads a method keeps.
+    tier2 = df["leak_tier"] >= 2
+    for tier in [1, 2, 3, 4]:
+        if tier > 1 and not microbial_mapped:
+            # tiers 2-4 need the microbial reads mapped (and BLASTed), so they were not assessed
+            for name in ["num_leak_tier", "leaks_per_million_tier", "leaks_per_kept_tier"]:
+                summary[col(f"{name}{tier}")] = None
+            continue
+        n = int((df["leak_tier"] >= tier).sum())
+        summary[col(f"num_leak_tier{tier}")] = n
+        summary[col(f"leaks_per_million_tier{tier}")] = n / denominator * 1e6
+        summary[col(f"leaks_per_kept_tier{tier}")] = n / counts["num_microbial"] if counts["num_microbial"] else None
+
+    # Tiers 3 and 4 need a BLAST result: a tier 2 read which was never searched (--blast_max_reads, --blast_skip_methods)
+    # cannot reach them, so they are also given among the tier 2 reads which were searched
+    if microbial_mapped:
+        searched = tier2 & df["blast_searched"].astype(bool)
+        n_tier2, n_searched = int(tier2.sum()), int(searched.sum())
+        summary[col("num_tier2_blast_searched")] = n_searched
+        summary[col("blast_complete")] = n_searched == n_tier2
+        for tier in [3, 4]:
+            summary[col(f"prop_searched_leak_tier{tier}")] = \
+                int((df["leak_tier"] >= tier).sum()) / n_searched if n_searched else None
+    else:
+        for name in ["num_tier2_blast_searched", "blast_complete", "prop_searched_leak_tier3", "prop_searched_leak_tier4"]:
+            summary[col(name)] = None
+
+
+def generate_summary(df, prefix, classifier, quals, min_qual, min_length, host_mapped=True, microbial_mapped=True):
+    """The summary row: counts and leak rates on all reads and on the reads passing the evaluation filter (_pass),
+    then the host and microbial mapping results."""
+    sys.stderr.write("GENERATE SUMMARY\n")
+    summary = {}
+
+    add_counts_view(df, summary, classifier, df.shape[0], microbial_mapped=microbial_mapped)
+    if microbial_mapped and not summary[f"blast_complete_{classifier}"]:
+        sys.stderr.write(f"WARNING: {summary[f'num_tier2_blast_searched_{classifier}']} of "
+                         f"{summary[f'num_leak_tier2_{classifier}']} tier 2 reads of {classifier} were BLAST searched, so "
+                         f"its tier 3 and 4 counts are a lower bound; prop_searched_leak_tier3/4 are among the searched\n")
+
     summary["eval_min_qual"] = min_qual
     summary["eval_min_length"] = min_length
     if quals is None:
         summary[f"num_reads_pass_{classifier}"] = None
-        for tier in [1, 2, 3, 4]:
-            summary[f"num_leak_tier{tier}_pass_{classifier}"] = None
-            summary[f"leaks_per_million_tier{tier}_pass_{classifier}"] = None
-        return
-    total = int(passes_eval_filter(quals, min_qual, min_length).sum())
-    summary[f"num_reads_pass_{classifier}"] = total
-    passing = df[passes_eval_filter(df, min_qual, min_length)]
-    for tier in [1, 2, 3, 4]:
-        if tier > 1 and not microbial_mapped:
-            summary[f"num_leak_tier{tier}_pass_{classifier}"] = None
-            summary[f"leaks_per_million_tier{tier}_pass_{classifier}"] = None
-            continue
-        n = int((passing["leak_tier"] >= tier).sum())
-        summary[f"num_leak_tier{tier}_pass_{classifier}"] = n
-        summary[f"leaks_per_million_tier{tier}_pass_{classifier}"] = n / max(total, 1) * 1e6
-
-def generate_summary(df, prefix, classifier, host_mapped=True, microbial_mapped=True):
-    sys.stderr.write("GENERATE SUMMARY\n")
-    summary = {}
-
-    add_classified_counts_to_summary(df, summary, classifier)
+    else:
+        passing = df[passes_eval_filter(df, min_qual, min_length)]
+        add_counts_view(passing, summary, classifier, int(passes_eval_filter(quals, min_qual, min_length).sum()),
+                        suffix="_pass", microbial_mapped=microbial_mapped)
 
     add_host_counts_to_summary(df, summary, classifier, prefix, host_mapped)
 
     microbial_host_df = add_microbial_counts_to_summary(df, summary, classifier, prefix, microbial_mapped)
     check_related_taxa(microbial_host_df, classifier, prefix)
     check_human_accs(microbial_host_df, classifier, prefix)
-
-    add_leak_tiers_to_summary(df, summary, classifier, microbial_mapped)
 
     if classifier == "charon":
         add_unclassified_to_summary(df, summary)
@@ -771,10 +750,10 @@ def main():
         help="Sample identifier. Taken from the input file name if not given",
     )
     parser.add_argument(
-        "--contaminant_accs",
-        dest="contaminant_accs",
-        required=False,
-        help="File of extra reference accessions (whitespace or comma separated) which are real contaminants rather than human",
+        "--ref_bed",
+        dest="ref_bed",
+        required=True,
+        help="BED file of the human contigs of the mapping reference (name in column 4); reads mapped to any other contig are not human",
     )
     parser.add_argument("--min_blast_cov", dest="min_blast_cov", type=float, default=80, help="Minimum query coverage (%%) of a BLAST human hit to count at leak tier 3")
     parser.add_argument("--min_blast_pident", dest="min_blast_pident", type=float, default=90, help="Minimum identity (%%) of a BLAST human hit to count at leak tier 3")
@@ -786,7 +765,7 @@ def main():
     parser.add_argument("--min_eval_length", dest="min_eval_length", type=int, default=0, help="Length a read needs for the leak rates on passing reads")
 
     args = parser.parse_args()
-    other_accs.extend(load_contaminant_accs(args.contaminant_accs))
+    human_contigs.update(load_ref_bed(args.ref_bed))
     sample_id = args.sample_id if args.sample_id else args.input.split("/")[-1].split(".")[0]
 
     # Start Program
@@ -831,6 +810,7 @@ def main():
         classifier_df["blast_human"] = classifier_df["blast_human"].fillna(False).astype(bool)
         classifier_df["blast_nonhuman_run"] = classifier_df["blast_nonhuman_run"].fillna(False).astype(bool)
         classifier_df["blast_failed"] = classifier_df["blast_failed"].fillna(False).astype(bool)
+        classifier_df["blast_searched"] = classifier_df["blast_searched"].fillna(False).astype(bool)
 
         classifier_df["sample_id"] = sample_id
         classifier_df["classifier"] = classifier
@@ -849,10 +829,8 @@ def main():
 
     write_compact_tables(classifier_df, args.prefix)
 
-    summary = generate_summary(classifier_df, args.prefix, classifier, host_mapped=not args.no_host_mapping,
-                               microbial_mapped=not args.no_microbial_mapping)
-    add_pass_leak_tiers_to_summary(classifier_df, summary, classifier, quals, args.min_eval_qual, args.min_eval_length,
-                                   microbial_mapped=not args.no_microbial_mapping)
+    summary = generate_summary(classifier_df, args.prefix, classifier, quals, args.min_eval_qual, args.min_eval_length,
+                               host_mapped=not args.no_host_mapping, microbial_mapped=not args.no_microbial_mapping)
 
     # Save to CSV
     fieldnames = ["sample_id"] + list(summary.keys())

@@ -91,6 +91,9 @@ def score(args):
             if fields[0] == "failed":
                 reads.setdefault(fields[1], {"failed": True})
                 continue
+            if fields[0] == "searched":
+                reads.setdefault(fields[1], {"failed": False})
+                continue
             search, qseqid, staxids = fields[0], fields[1], fields[4]
             bitscore, pident, qcov = float(fields[10]), float(fields[8]), float(fields[11])
             r = reads.setdefault(qseqid, {"failed": False})

@@ -1,5 +1,5 @@
 #!/usr/bin/env nextflow
-include { resolve_path; minimap2_microbial; minimap2_host; extract_blast_queries; is_paired; reads_prefix; reads_glob; publish_reads; minimap2_unclassified; alignment_table } from '../modules/utils'
+include { resolve_path; minimap2_microbial; map_host; extract_blast_queries; is_paired; reads_prefix; reads_glob; publish_reads; minimap2_unclassified; alignment_table } from '../modules/utils'
 
 // Charon holds the index in memory plus ~7 GB (peak 14.3 GB with the 7.1 GB nanopore index, 5.3 GB with the 1.3 GB
 // host-only one) and is given 80% of the request as --max-memory, which must stay above the peak: ~22.7 GB and ~13.9 GB
@@ -144,7 +144,7 @@ workflow evaluate_charon {
         }
     }
     minimap2_microbial(run_charon.out.microbial_fastq, refs)
-    minimap2_host(run_charon.out.human_fastq, refs)
+    map_host(run_charon.out.human_fastq, refs)
 
     // BLAST runs once for all samples and methods, in evaluate_dehosting
     if ( params.evaluate_microbial ){
@@ -158,7 +158,7 @@ workflow evaluate_charon {
     emit:
     report = run_charon.out.result
     microbial_sam = minimap2_microbial.out.sam_ch
-    host_sam = minimap2_host.out
+    host_sam = map_host.out
     blast_queries = query_ch
     no_reads = minimap2_microbial.out.no_reads
 
