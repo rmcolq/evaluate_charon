@@ -35,6 +35,8 @@ params {
     blast_min_cov: Float?
     blast_min_pident: Float?
     blast_task: String?
+    min_eval_qual: Float
+    min_eval_length: Integer
     leak_min_aligned_prop: Float
     leak_min_mapq: Integer
     blast_bitscore_ratio: Float

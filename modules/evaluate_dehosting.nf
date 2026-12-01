@@ -4,10 +4,11 @@ include { evaluate_charon as evaluate_charon_host_only } from '../modules/charon
 include { evaluate_deacon; download_deacon_index } from '../modules/deacon'
 include { evaluate_deacon as evaluate_deacon_sensitive } from '../modules/deacon'
 include { evaluate_nohuman } from '../modules/nohuman'
-include { evaluate_summary; mapping_index } from '../modules/utils'
+include { evaluate_summary; mapping_index; read_qualities } from '../modules/utils'
 include { blast } from '../modules/blast'
 
-// [id, classifier, report, host_sam, host_sampled_ids, microbial_sam, blast_result] for evaluate_summary. A sample
+// [id, classifier, report, host_sam, host_sampled_ids, microbial_sam, blast_result] for evaluate_summary (which also
+// gets the sample's read qualities). A sample
 // with no microbial reads, or a run without BLAST, gets an empty BLAST result.
 def build_eval_ch(method, name, blast_results) {
     def no_blast = file("${projectDir}/resources/NO_BLAST", checkIfExists: true)
@@ -45,6 +46,8 @@ workflow evaluate_dehosting {
 
     mapping_index()
     refs = mapping_index.out.index
+    // every read's length and quality, shared by all methods, for the leak rates on reads passing a quality filter
+    read_qualities(fastq_ch)
 
     if (params.charon){
       charon_index(false)
@@ -104,7 +107,7 @@ workflow evaluate_dehosting {
 
     // a process can only be invoked once per workflow, so all methods share this call
     contaminant_accs = params.contaminant_accs ? file(params.contaminant_accs, checkIfExists: true) : file("${projectDir}/assets/NO_FILE", checkIfExists: true)
-    evaluate_summary(eval_ch, contaminant_accs)
+    evaluate_summary(eval_ch.combine(read_qualities.out, by: 0), contaminant_accs)
 
     emit:
     done = done_ch

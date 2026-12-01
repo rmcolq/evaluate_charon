@@ -77,6 +77,7 @@ Main options:
 | `--blast_db` | remote | BLAST database path without extensions |
 | `--max_concurrent_samples` | `1` | samples in flight at once, to limit disk use |
 | `--blast_threads` | `16` | threads for each local BLAST task; at most `--max_cpus`, so raise both on a large machine |
+| `--min_eval_qual`, `--min_eval_length` | `10`, `0` | the summary also gives leak rates on the reads passing these, the same reads for every method (see [docs/details.md](docs/details.md)) |
 | `--max_cpus`, `--max_memory` | `16`, `128.GB` | caps for any one task; `-profile local` suits a laptop |
 
 ## Outputs
