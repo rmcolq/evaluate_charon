@@ -17,7 +17,9 @@ holds pairs.
 A BAM/CRAM is converted to R1/R2 FASTQ (primary alignments, reads without a mate dropped). Paths can be local or
 `s3://`. Each pair travels through the pipeline as one item: charon, deacon and nohuman take both files and call
 the pair together, and minimap2 maps pairs with the short-read `sr` preset (the stored minimap2 index is named by
-preset, so paired and `--read_type illumina` runs build and keep their own). `--host_eval_reads` counts pairs. In
+preset, so paired and `--read_type illumina` runs build and keep their own). `--host_eval_reads` counts pairs: about
+that many of the reads each method calls host are sampled at random (`seqkit sample`, seed `--shuffle_seed`, the same
+pairs from both files) and mapped. In
 the evaluation a pair is described by its longer alignment, and `mates_mapped` records how many mates mapped.
 Mixed paired and single-end input in one run is not supported, and `--fastq_dir` does not take pairs.
 
@@ -46,7 +48,7 @@ Each tier is a subset of the one above:
 | Tier | Meaning |
 | --- | --- |
 | 1 | Called microbial |
-| 2 | Tier 1 and maps to the human (T2T) reference, i.e. not unmapped, EBV or another contaminant, with the alignment covering at least `--leak_min_aligned_prop` of the read (default 0.5) at MAPQ `--leak_min_mapq` or more (default 10) |
+| 2 | Tier 1 and maps to a human contig of the reference (`--ref_bed`), i.e. not unmapped, EBV, fungi or another contaminant, with the alignment covering at least `--leak_min_aligned_prop` of the read (default 0.5) at MAPQ `--leak_min_mapq` or more (default 10) |
 | 3 | Tier 2 and a BLAST human hit with `--blast_min_cov` query coverage and `--blast_min_pident` identity (defaults 80% and 90% for Illumina, 50% and 70% for nanopore) |
 | 4 | Tier 3 and the best human bitscore is at least `--blast_bitscore_ratio` times the best non-human bitscore (human-specific, not a shared region) |
 
@@ -88,12 +90,28 @@ very low quality (on the Hall et al. artificial nanopore reads, most human leaks
 Q15.7 for the microbial reads kept). A low-quality sample therefore makes the other tools look much worse than Charon,
 whether or not Charon classifies the reads it keeps any better.
 
-So the summary also counts leaks among the reads with a mean quality of at least `--min_eval_qual` (default 10) and a
-length of at least `--min_eval_length` (default 0), the same reads for every method:
-`num_reads_pass_<method>` (the denominator, every input read that passes, whatever the method did with it),
-`num_leak_tier<N>_pass_<method>` and `leaks_per_million_tier<N>_pass_<method>`, with the thresholds in
-`eval_min_qual` and `eval_min_length`. A read Charon filtered out but which passes counts as not leaked; its cost on
-the microbial side shows in Charon's other columns. The qualities come from the input reads (`read_qualities` in
+So the summary gives every count twice, in two views with the same columns: on all reads, and on the reads with a mean
+quality of at least `--min_eval_qual` (default 10) and a length of at least `--min_eval_length` (default 0), the same
+reads for every method (the thresholds are in `eval_min_qual` and `eval_min_length`). Columns of the second view have
+`_pass` before the method name. In each view every proportion and rate has one denominator, `num_reads[_pass]_<method>`:
+every input read in the view, whatever the method did with it, including the reads Charon filtered out (which count as
+not leaked; their cost on the microbial side shows in the other columns).
+
+| Column | Meaning |
+| --- | --- |
+| `num_reads[_pass]_<method>` | the denominator: input reads in the view |
+| `num_host`, `num_microbial`, `num_unclassified`, `num_filtered` | reads called host, called microbial (the reads the method keeps), left unclassified, filtered before classification (Charon's `F`) |
+| `num_not_filtered` | `num_reads` minus `num_filtered` |
+| `prop_host`, `prop_microbial`, `prop_unclassified`, `prop_filtered` | the counts over `num_reads` |
+| `num_leak_tier<N>`, `leaks_per_million_tier<N>` | reads at leak tier N or above, and per million reads of the view |
+| `leaks_per_kept_tier<N>` | reads at leak tier N or above over `num_microbial`, the share of what the method keeps that leaks |
+| `num_tier2_blast_searched`, `blast_complete` | tier 2 reads which were BLAST searched, and whether that is all of them |
+| `prop_searched_leak_tier3`, `prop_searched_leak_tier4` | tier 3 and 4 reads among the tier 2 reads which were searched |
+
+A tier 2 read which was never BLAST searched (left out by `--blast_max_reads`, or a `--blast_skip_methods` method with no
+cached result) cannot reach tiers 3 and 4. When `blast_complete` is `False`, the tier 3 and 4 counts are a lower bound,
+the run log warns, and `prop_searched_leak_tier3/4` are the rates to use. Each read's `blast_searched` is in the per-read
+tables. The qualities come from the input reads (`read_qualities` in
 `modules/utils.nf`, once per sample): mean quality is the Phred score of the mean error probability, and a pair is one
 read with both mates' bases. Every read's `read_length` and `read_mean_q` are also in the per-read tables (`*_calls`,
 `*_leaks`), including reads which do not map.
@@ -148,8 +166,10 @@ in the read as sequenced), `mapq`, `strand`, how many supplementary alignments t
 read they cover (`supp_aligned_length`), and `total_aligned_prop`, the fraction of the read covered by the primary and
 supplementary alignments together. A long read with only a short human piece is then visible as such (chimera or repeat).
 
-Real contaminants such as Mycoplasma should be added to the reference in `--refs`, and their accessions listed (whitespace or
-comma separated) in a file passed with `--contaminant_accs`, so that they are not scored as human leaks.
+A read counts as human (host mapping, leak tier 2) only if it maps to a contig listed in `--ref_bed` (default
+`resources/T2T_ref.bed`, the T2T chromosomes and mitochondrion). Anything else in `--refs` (EBV, fungi, Mycoplasma, or a
+contaminant you add) is not human, with nothing else to configure. `ref_name` in the tables is `chr1`..`chrY`, `chrM`, `EBV` or
+`non-human`.
 
 Per sample and classifier the pipeline writes `*_calls.parquet` (every read and its classification) and `*_leaks.parquet`
 (every read called microbial, with features, mapping, BLAST and tier columns). If `pyarrow` is not in the container, gzipped

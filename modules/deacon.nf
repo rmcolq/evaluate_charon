@@ -1,5 +1,5 @@
 #!/usr/bin/env nextflow
-include { minimap2_microbial; minimap2_host; extract_blast_queries; publish_reads; is_paired; reads_prefix; reads_glob; first_file } from '../modules/utils'
+include { minimap2_microbial; map_host; extract_blast_queries; publish_reads; is_paired; reads_prefix; reads_glob; first_file } from '../modules/utils'
 
 process download_deacon_index {
     label "process_single"
@@ -93,7 +93,7 @@ workflow evaluate_deacon {
     }
     collect_classifications(run_deacon.out.combined)
     minimap2_microbial(run_deacon.out.microbial_fastq, refs)
-    minimap2_host(run_deacon.out.human_fastq, refs)
+    map_host(run_deacon.out.human_fastq, refs)
 
     // BLAST runs once for all samples and methods, in evaluate_dehosting
     if ( params.evaluate_microbial ){
@@ -106,7 +106,7 @@ workflow evaluate_deacon {
     emit:
         report = collect_classifications.out.result
         microbial_sam = minimap2_microbial.out.sam_ch
-        host_sam = minimap2_host.out
+        host_sam = map_host.out
         blast_queries = query_ch
         no_reads = minimap2_microbial.out.no_reads
 }

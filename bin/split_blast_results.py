@@ -2,7 +2,9 @@
 """Give each sample and method its BLAST results from the pooled search (see pool_blast_queries.py).
 
 Each result line is "<search>\t<BLAST line>", <search> being "all", "nonhuman" or "human"; the query id (q<N>) is replaced by
-the read id. A read whose search failed, or whose chunk has no result file (its task failed), is written as
+the read id. Every read whose search finished (now or in the cache) also gets a "searched\t<read id>" line, so a read
+searched without hits can be told from one that was never searched (e.g. left out by --blast_max_reads or
+--blast_skip_methods). A read whose search failed, or whose chunk has no result file (its task failed), is written as
 "failed\t<read id>". New results are added to the cache, if there is one; reads which were not searched this time
 take their results from it.
 
@@ -81,11 +83,13 @@ def main():
             for read_id in selected[(sample, method)]:
                 key = (sample, read_id)
                 if key in searched:
+                    out.write(f"searched\t{read_id}\n")
                     out.write("".join(line + "\n" for line in hits[key]))
                     continue
                 if key not in failed and args.cache:
                     base = os.path.join(args.cache, sample, safe(read_id))
                     if os.path.exists(base + ".done"):
+                        out.write(f"searched\t{read_id}\n")
                         if os.path.exists(base + ".txt"):
                             with open(base + ".txt") as cached:
                                 out.write(cached.read())

@@ -4,7 +4,7 @@ include { evaluate_charon as evaluate_charon_host_only } from '../modules/charon
 include { evaluate_deacon; download_deacon_index } from '../modules/deacon'
 include { evaluate_deacon as evaluate_deacon_sensitive } from '../modules/deacon'
 include { evaluate_nohuman } from '../modules/nohuman'
-include { evaluate_summary; mapping_index; read_qualities } from '../modules/utils'
+include { evaluate_summary; mapping_index; read_qualities; resolve_path } from '../modules/utils'
 include { blast } from '../modules/blast'
 
 // [id, classifier, report, host_sam, host_sampled_ids, microbial_sam, blast_result] for evaluate_summary (which also
@@ -106,8 +106,8 @@ workflow evaluate_dehosting {
         eval_ch = eval_ch.mix(build_eval_ch(evaluate_nohuman.out, "nohuman", blast_results))
 
     // a process can only be invoked once per workflow, so all methods share this call
-    contaminant_accs = params.contaminant_accs ? file(params.contaminant_accs, checkIfExists: true) : file("${projectDir}/assets/NO_FILE", checkIfExists: true)
-    evaluate_summary(eval_ch.combine(read_qualities.out, by: 0), contaminant_accs)
+    ref_bed = file(resolve_path(params.ref_bed), type: "file", checkIfExists: true)
+    evaluate_summary(eval_ch.combine(read_qualities.out, by: 0), ref_bed)
 
     emit:
     done = done_ch
