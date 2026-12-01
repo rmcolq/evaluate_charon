@@ -121,7 +121,10 @@ reads of all samples and methods are therefore searched together, once every sam
 - a local search has one attempt of up to 9 hours, so a chunk's two searches end within its 30-hour limit. A
   remote search is tried up to five times with a growing wait, and abandoned after `--blast_remote_timeout` (default `20m`)
   times the attempt number (20m, 40m, 60m, 80m, 100m). A search which finished is not repeated;
-- `--blast_max_reads` (default: all) searches a fixed random sample of that many reads per sample and method;
+- `--blast_max_reads` (default: all) searches a fixed random sample of that many reads per sample and method, plus
+  every read with a mean quality of at least `--min_eval_qual` (default 10), uncapped, so the leak rates on reads passing
+  the quality filter have every tier 2 candidate searched. `--blast_skip_methods charon_host_only` (comma-separated)
+  searches nothing new for those methods: only reads already in the BLAST cache count for their tiers 3 and 4;
 - a read whose search still fails, or whose chunk task fails (killed, out of memory, out of time), is written as `failed` and gets
   `blast_failed = true` in the leak tables. It is counted in `num_microbial_map_host_blast_failed_<classifier>` and is neither
   verified nor shown to be non-human. The run does not stop and the summaries are still written;

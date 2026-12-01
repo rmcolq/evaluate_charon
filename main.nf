@@ -32,6 +32,7 @@ params {
     blast_threads: Integer
     blast_chunk_reads: Integer?
     blast_max_reads: Integer?
+    blast_skip_methods: String?
     blast_min_cov: Float?
     blast_min_pident: Float?
     blast_task: String?

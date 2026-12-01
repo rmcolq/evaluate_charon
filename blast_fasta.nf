@@ -18,5 +18,5 @@ workflow {
         .splitCsv(header: true)
         .map{ row -> [row.sample, row.label, file(row.fasta, checkIfExists: true)] }
         .set{ queries }
-    blast(queries)
+    blast(queries, channel.empty())
 }
