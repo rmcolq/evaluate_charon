@@ -165,8 +165,15 @@ Charon's own defaults apply, which differ for single-end and paired reads. `--ch
 `charon dehost`, e.g. `--charon_args "--confidence 10"`, for both charon runs.
 
 `--charon_host_only` runs charon again with an index of the host only (`--db_host_only`, by default the prebuilt
-`charon_big_host_only` index for `--read_type`, fetched from Zenodo), so reads are called host or not host. Reads
-which are not called host are kept, as for deacon and nohuman, and it is named `charon_host_only` in all outputs. It uses the same charon image
+`charon_big_host_only` index for `--read_type`, fetched from Zenodo), and it is named `charon_host_only` in all outputs.
+From Charon v1.1.9 (the default `--charon_container`) a read is called host, called not host (`non_host`, only when the
+evidence supports it; these are the reads kept and counted as microbial), or left unclassified, as with the full index.
+Up to v1.1.8 every read not called host was unclassified and kept, so all of them counted as microbial; `evaluate.py`
+recognises which kind of output it has.
+
+Charon v1.1.9 also measures a read's mean quality as the Phred score of its mean error probability (the same as
+`--min_eval_qual`), with a default `--min_quality` of 7; earlier versions took the arithmetic mean of the Phred scores
+(default minimum 15), about 14 higher on nanopore reads, so their quality columns are not comparable. It uses the same charon image
 as the normal run, set with `--charon_container`.
 The host-only index should be built from the same host sequences and k-mer settings as the full index, so that the only difference
 between the two is the microbial category.

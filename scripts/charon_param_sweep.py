@@ -30,7 +30,8 @@ INK, MUTED, GRID = "#2b2b29", "#6b6a64", "#e4e3de"
 
 DEFAULTS = dict(confidence_threshold=7, min_proportion_difference=0.04, host_unique_prop_lo_threshold=0.05,
                 min_prob_difference=0.0, confidence_probability_threshold=0.0,
-                min_length=140, min_quality=15.0, min_compression=0.0)
+                min_length=140, min_quality=7.0, min_compression=0.0)  # min_quality 7 from Charon v1.1.9 (error-probability
+# mean quality); runs from v1.1.8 or earlier used 15 on an arithmetic-mean scale. A run's log overrides these (--log).
 
 
 def style():

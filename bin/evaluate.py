@@ -356,10 +356,16 @@ def load_charon_output(path, classifier="charon"):
     # out of the host/microbial/unclassified counts and of the distributions the other reads are compared to.
     classified = df["status"] != "F"
     if classifier.endswith("_host_only"):
-        # With a host-only index a read is either called host or not. Reads which are not called host are kept,
-        # so treat them as microbial classified, as for the other host depletion tools.
-        df.loc[classified, "status"] = "C"
-        df.loc[classified, "classification"] = np.where(df.loc[classified, "classification"] == "human", "human", "microbial")
+        called_not_host = (df["status"] == "C") & df["classification"].notna() & (df["classification"] != "human")
+        if called_not_host.any():
+            # Charon v1.1.9 and later call a read non_host only when the evidence supports it (and extract only those);
+            # the rest are unclassified (U), as for the full index. Count the non_host calls as microbial.
+            df.loc[called_not_host, "classification"] = "microbial"
+        else:
+            # Charon up to v1.1.8 called only host with a host-only index: every other read is U and is kept, so
+            # treat it as microbial classified, as for the other host depletion tools.
+            df.loc[classified, "status"] = "C"
+            df.loc[classified, "classification"] = np.where(df.loc[classified, "classification"] == "human", "human", "microbial")
     df[classifier] = df["classification"].fillna("unclassified")
     df.loc[~classified, classifier] = "filtered"
     df['classification'] = df['classification'].fillna("")
