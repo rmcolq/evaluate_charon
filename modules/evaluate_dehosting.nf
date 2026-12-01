@@ -87,7 +87,7 @@ workflow evaluate_dehosting {
     }
 
     if (params.evaluate_microbial) {
-        blast(query_ch)
+        blast(query_ch, read_qualities.out)
         blast_results = blast.out.results
     } else {
         blast_results = channel.empty()

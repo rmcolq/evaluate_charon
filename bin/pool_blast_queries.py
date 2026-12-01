@@ -12,6 +12,11 @@ Output:
 - chunk_NNNN.fasta: the reads to search, named q<N> (read ids of different samples may be the same);
 - map.tsv: chunk, q<N>, sample, read id;
 - selected.tsv: sample, method, read id, for every read whose result the sample and method need (after any cap);
+
+Which reads are searched, per sample and method: every read with mean quality >= --min_qual (from the sample's
+--read_quals table), uncapped, plus a fixed random sample of --max_reads reads drawn from all of them (the same sample
+as without --read_quals, so cached results are reused). A method in --skip_methods searches nothing new: it keeps only
+the reads of that selection whose result is already in the cache.
 - groups.tsv: sample, method, for every sample and method, including those with no reads;
 - published/<sample>/<sample>_<method>_blast_queries.fasta.gz: the reads of each sample and method, before any cap.
 """
@@ -55,6 +60,30 @@ def read_fasta(path):
         yield read_id, "".join(seq)
 
 
+def load_high_quality(directory, min_qual):
+    """sample -> set of read ids (without /1 /2) with mean quality >= min_qual, for each sample with a table."""
+    out = {}
+    if not directory or not os.path.isdir(directory):
+        return out
+    for name in os.listdir(directory):
+        if not name.endswith(".read_quals.tsv.gz"):
+            continue
+        sample = name[: -len(".read_quals.tsv.gz")]
+        keep = set()
+        with gzip.open(os.path.join(directory, name), "rt") as handle:
+            next(handle, None)
+            for line in handle:
+                read_id, _, mean_q = line.rstrip("\n").split("\t")
+                if mean_q and float(mean_q) >= min_qual:
+                    keep.add(re.sub(r"/[12]$", "", read_id))
+        out[sample] = keep
+    return out
+
+
+def cached(cache, sample, read_id):
+    return bool(cache) and os.path.exists(os.path.join(cache, sample, safe(read_id) + ".done"))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--manifest", required=True, help="TSV: sample, label; one line per file in --queries")
@@ -62,7 +91,14 @@ def main():
     parser.add_argument("--cache", default="", help="cache directory (<cache>/<sample>/<read>.done); empty for none")
     parser.add_argument("--max_reads", type=int, default=0, help="search at most this many reads per sample and method (0: all)")
     parser.add_argument("--chunk_reads", type=int, required=True, help="reads per chunk")
+    parser.add_argument("--read_quals", default="", help="directory of <sample>.read_quals.tsv.gz (read_qualities.py); "
+                        "reads of a sample with a table and mean quality >= --min_qual are searched uncapped")
+    parser.add_argument("--min_qual", type=float, default=10, help="mean quality of the reads searched uncapped")
+    parser.add_argument("--skip_methods", default="", help="comma-separated methods to search nothing new for "
+                        "(their cached results are still used)")
     args = parser.parse_args()
+    skip = {m for m in args.skip_methods.split(",") if m}
+    high_q = load_high_quality(args.read_quals, args.min_qual)
 
     # unique reads of each sample and method, in the order first seen
     reads = {}  # (sample, method) -> {read id: sequence}
@@ -89,7 +125,11 @@ def main():
         if args.max_reads and len(pairs) > args.max_reads:
             # a fixed random sample: the same reads every run, so cached results are reused
             keep = set(random.Random(f"{sample}\t{method}").sample(pairs, args.max_reads))
+            # plus every read at or above the quality threshold, uncapped
+            keep |= high_q.get(sample, set()) & set(pairs)
             ids = [read_id for read_id in ids if re.sub(r"/[12]$", "", read_id) in keep]
+        if method in skip:
+            ids = [read_id for read_id in ids if cached(args.cache, sample, read_id)]
         selected[(sample, method)] = ids
 
     with open("groups.tsv", "w") as out:
@@ -107,7 +147,7 @@ def main():
             key = (sample, read_id)
             if key in todo:
                 continue
-            if args.cache and os.path.exists(os.path.join(args.cache, sample, safe(read_id) + ".done")):
+            if cached(args.cache, sample, read_id):
                 continue
             todo[key] = reads[(sample, method)][read_id]
 
@@ -124,6 +164,10 @@ def main():
             mapping.write(f"{name}\tq{n}\t{sample}\t{read_id}\n")
         if chunk:
             chunk.close()
+    for (sample, method), ids in selected.items():
+        n_high = sum(re.sub(r"/[12]$", "", r) in high_q.get(sample, ()) for r in ids)
+        print(f"{sample}\t{method}: {len(reads[(sample, method)])} candidates, {len(ids)} selected "
+              f"({n_high} at mean quality >= {args.min_qual:g}){' [skipped: cached results only]' if method in skip else ''}")
     print(f"{len(todo)} reads to search in {-(-len(todo) // chunk_reads)} chunks "
           f"({sum(len(ids) for ids in selected.values())} reads needed by {len(selected)} samples and methods)")
 

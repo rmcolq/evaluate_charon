@@ -58,6 +58,8 @@ process pool_blast_queries {
     // one "sample<TAB>label" line per file, in the order of the files
     val(manifest)
     path(queries, stageAs: "queries/query*")
+    // <sample>.read_quals.tsv.gz of each sample (read_qualities), so reads >= --min_eval_qual are searched uncapped
+    path(read_quals, stageAs: "read_quals/*")
 
     output:
     path("chunk_*.fasta"), emit: chunks, optional: true
@@ -70,7 +72,8 @@ process pool_blast_queries {
     cat > manifest.tsv <<'END_OF_MANIFEST'
 ${manifest.join('\n')}
 END_OF_MANIFEST
-    pool_blast_queries.py --manifest manifest.tsv --queries queries --cache "${cache}" --max_reads ${params.blast_max_reads ?: 0} --chunk_reads ${blast_chunk_reads()}
+    pool_blast_queries.py --manifest manifest.tsv --queries queries --cache "${cache}" --max_reads ${params.blast_max_reads ?: 0} --chunk_reads ${blast_chunk_reads()} \
+      --read_quals read_quals --min_qual ${params.min_eval_qual} --skip_methods "${params.blast_skip_methods ?: ''}"
     """
 }
 
@@ -172,6 +175,7 @@ process split_blast_results {
 workflow blast {
     take:
         query_ch    // [sample, label, fasta]
+        read_quals_ch   // [sample, read_quals.tsv.gz]; may be empty
 
     main:
         if (params.blast_cache)
@@ -199,7 +203,8 @@ workflow blast {
                 files: rows.collect{ row -> row[2] }
             }
             .set{ pool_in }
-        pool_blast_queries(pool_in.manifest, pool_in.files)
+        quals = read_quals_ch.map{ sample, f -> f }.collect().ifEmpty([])
+        pool_blast_queries(pool_in.manifest, pool_in.files, quals)
         blastn_chunk(pool_blast_queries.out.chunks.flatten(), db[0], db[1], human[0], human[1])
         split_blast_results(pool_blast_queries.out.tables, blastn_chunk.out.collect().ifEmpty([]))
         split_blast_results.out
