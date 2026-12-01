@@ -4,16 +4,16 @@
  * BLAST any number of FASTA files in one pooled search: [sample, label, fasta] in, [sample, label, results] out.
  * Each search reads the whole database, so the time is set by the number of searches, not of reads: all files are
  * pooled, and a read is searched once per sample and cached (<store_dir>/blast_cache/<sample>).
- * Result lines are "all" or "nonhuman" (the search) then the BLAST columns, or "failed<TAB>read_id".
+ * Result lines are "all", "nonhuman" or "human" (the search) then the BLAST columns, or "failed<TAB>read_id".
  */
 
-include { blast_task; blast_search_pident } from './utils'
+include { blast_task; blast_db_task; blast_search_pident } from './utils'
 
 // The cache is outside the task directory, so containers need it mounted (created first, or docker creates it as root)
 def blast_cache_root() {
     // one cache per search setting, so results from other settings are not reused
-    def human = params.blast_human_db ? "_human-${file(params.blast_human_db).name}" : ""
-    return file(params.store_dir).toAbsolutePath().normalize().toString() + "/blast_cache/${blast_task()}_pid${blast_search_pident()}${human}"
+    def human = params.blast_human_db ? "_human-${file(params.blast_human_db).name}-${blast_task()}" : ""
+    return file(params.store_dir).toAbsolutePath().normalize().toString() + "/blast_cache/${blast_db_task()}_pid${blast_search_pident()}${human}"
 }
 
 def blast_cache_mount() {
@@ -40,7 +40,8 @@ def blast_db_parts(path = params.blast_db, default_names = ["core_nt", "nt"]) {
     return [db.parent, db.name]
 }
 
-// small for a remote search, so NCBI is not sent one huge request
+// Each search reads the whole database, so local chunks are large (5,000 nanopore reads took ~5 h per core_nt
+// search). Small for a remote search, so NCBI is not sent one huge request.
 def blast_chunk_reads() {
     return params.blast_chunk_reads ?: (params.blast_db ? 5000 : 20)
 }
@@ -96,30 +97,40 @@ process blastn_chunk {
     script:
     out_name = "results_${chunk.baseName}.txt"
     remote = !params.blast_db
-    dbopts = remote ? "-db nt -remote" : "-db ${blast_db_dir}/${blast_db_name} -num_threads ${task.cpus}"
+    threads = "-num_threads ${task.cpus}"
+    dbopts = remote ? "-db nt -remote" : "-db ${blast_db_dir}/${blast_db_name} ${threads}"
     outfmt = '"6 qseqid sacc sscinames staxids sstart send evalue pident length bitscore qcovs"'
+    // A local search gets one attempt of up to 9 h, so the (up to two) searches end within the task's 30 h and a slow
+    // chunk ends as "failed" lines; a remote one is retried with a growing timeout
+    limit_secs = remote ? (params.blast_remote_timeout as nextflow.util.Duration).toSeconds() : 9 * 3600
+    attempts = remote ? 5 : 1
     // the second search excludes human (9606) to find the best non-human hit, for leak tier 4
-    limit_secs = remote ? (params.blast_remote_timeout as nextflow.util.Duration).toSeconds() : 24 * 3600
-    search_opts = "-query ${chunk} -task ${blast_task()} -evalue 1e-6 -perc_identity ${blast_search_pident()} -max_target_seqs ${params.blast_max_targets} -outfmt ${outfmt}"
-    blast_args = "${dbopts} ${search_opts}"
+    search_opts = "-query ${chunk} -evalue 1e-6 -perc_identity ${blast_search_pident()} -max_target_seqs ${params.blast_max_targets} -outfmt ${outfmt}"
+    blast_args = "${dbopts} -task ${blast_db_task()} ${search_opts}"
     search_all = "timeout \$((attempt * ${limit_secs})) blastn ${blast_args} -out all.tmp"
     search_nonhuman = "timeout \$((attempt * ${limit_secs})) blastn ${blast_args} -negative_taxids 9606 -out nonhuman.tmp"
     // with --blast_human_db, the best human hit comes from a human genome database (core_nt has no eukaryotic
     // chromosomes, so its human hits are clones and short records)
     human_db = params.blast_human_db ? true : false
-    search_human = human_db ? "timeout \$((attempt * ${limit_secs})) blastn -db ${human_db_dir}/${human_db_name} -num_threads ${task.cpus} ${search_opts} -out human.tmp" : "true"
-    result_files = (params.blast_nonhuman ? "all.txt nonhuman.txt" : "all.txt") + (human_db ? " human.txt" : "")
+    search_human = human_db ? "timeout \$((attempt * ${limit_secs})) blastn -db ${human_db_dir}/${human_db_name} ${threads} -mt_mode 1 -task ${blast_task()} ${search_opts} -out human.tmp" : "true"
+    // the unfiltered search is only needed for the human hits when there is no human database: with one, the human and
+    // non-human searches give the best hit of each, and the unfiltered one would add a third pass over --blast_db
+    run_all = !(human_db && params.blast_nonhuman)
+    result_files = [run_all ? "all.txt" : null, params.blast_nonhuman ? "nonhuman.txt" : null, human_db ? "human.txt" : null].findAll().join(" ")
+    done_check = result_files.split(" ").collect{ f -> "[ -e ${f} ]" }.join(" && ")
     wait_between = remote ? "sleep \$((attempt * 60))" : "true"
     """
     set -u
+    # BLAST looks for taxonomy4blast.sqlite3 (needed by -negative_taxids) and taxdb (names) on BLASTDB, not beside -db
+    ${remote ? "" : "export BLASTDB=\"\$PWD/${blast_db_dir}${human_db ? ":\$PWD/${human_db_dir}" : ""}\""}
     ${remote ? "sleep 5" : "true"}
     ok=0
-    for attempt in 1 2 3 4 5; do
+    for attempt in \$(seq 1 ${attempts}); do
       # a search which finished (renamed from .tmp) is not run again on a later attempt
-      [ -e all.txt ] || { ${search_all} && mv all.tmp all.txt; } || true
+      ${run_all ? "[ -e all.txt ] || { ${search_all} && mv all.tmp all.txt; } || true" : "true"}
       ${params.blast_nonhuman ? "[ -e nonhuman.txt ] || { ${search_nonhuman} && mv nonhuman.tmp nonhuman.txt; } || true" : "true"}
       ${human_db ? "[ -e human.txt ] || { ${search_human} && mv human.tmp human.txt; } || true" : "true"}
-      if [ -e all.txt ] ${params.blast_nonhuman ? "&& [ -e nonhuman.txt ]" : ""} ${human_db ? "&& [ -e human.txt ]" : ""}; then ok=1; break; fi
+      if ${done_check}; then ok=1; break; fi
       echo "BLAST attempt \$attempt failed" >&2
       ${wait_between}
     done
@@ -174,6 +185,11 @@ workflow blast {
             error "No BLAST database ${human[1]} in ${human[0]} (--blast_human_db ${params.blast_human_db}): give the database path without extensions"
         if (params.blast_db && !blast_db_exists(db[0], db[1]))
             error "No BLAST database ${db[1]} in ${db[0]} (--blast_db ${params.blast_db}): give the database path without extensions, e.g. /db/blast/core_nt for /db/blast/core_nt.*.nsq"
+        // the non-human search (-negative_taxids) fails without taxonomy4blast.sqlite3, and names need taxdb, beside the database
+        if (params.blast_db && params.blast_nonhuman && !file("${db[0]}/taxonomy4blast.sqlite3").exists())
+            error "No taxonomy4blast.sqlite3 in ${db[0]}: the non-human BLAST search needs it beside the database (fetch it with update_blastdb.pl --decompress taxdb, or link it there), or set --blast_nonhuman false"
+        if (params.blast_db && !file("${db[0]}/taxdb.btd").exists())
+            log.warn "No taxdb.btd in ${db[0]}: BLAST hits will have no organism names (fetch taxdb with update_blastdb.pl --decompress taxdb)"
 
         query_ch
             .toList()

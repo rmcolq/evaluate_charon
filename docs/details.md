@@ -58,12 +58,18 @@ does not separate them, as nanopore reads that leak are often of low quality (~7
 `core_nt` leaves out eukaryotic chromosomes, so its human hits are only clones and short records, and a long human
 read rarely gets a hit covering most of it. With `--blast_human_db` (e.g. NCBI's `human_genome`, fetched with
 `update_blastdb.pl --decompress human_genome`; a path as for `--blast_db`) each read is also searched against that
-database, and its best hit there is the read's human hit for tiers 3 and 4. `--blast_db` still gives the best
-non-human hit and the taxa summaries.
+database, and its best hit there is the read's human hit for tiers 3 and 4. `--blast_db` is then searched only with
+human excluded, for the best non-human hit: the unfiltered `--blast_db` search, which without a human database gives the
+human hits, would add a third slow pass over `core_nt` for nothing the other two lack. The taxa columns (`taxids`,
+`names`, `top_hit`) then come from the non-human hits plus human, and the top hit is whichever of the best human and
+non-human hits scored higher.
 
-Nanopore reads are searched with `-task dc-megablast` (megablast for Illumina; set with `--blast_task`), and the
-search keeps hits down to the tier 3 identity (at most 85%). Cached BLAST results are kept per task and identity
-(`<store_dir>/blast_cache/<task>_pid<identity>/`), so changing either searches again.
+The `--blast_db` searches use `-task megablast`. The `--blast_human_db` search uses `dc-megablast` for nanopore reads,
+which finds hits in error-rich reads that megablast misses, and megablast for Illumina. `dc-megablast` is not used against
+`core_nt`, where it is far too slow (one chunk of ~5,000 nanopore reads did not finish in 20 hours), so for nanopore reads
+`--blast_human_db` is the sensitive human search. `--blast_task` sets the task for all searches. Every search keeps hits
+down to the tier 3 identity (at most 85%). Cached BLAST results are kept per task, identity and human database
+(`<store_dir>/blast_cache/<task>_pid<identity>[_human-<db>-<task>]/`), so changing any of them searches again.
 
 Tiers 2-4 need the microbial reads mapped, which `--evaluate_microbial` switches on. Without it only tier 1 is
 measured: the summary leaves the `*_microbial_unmapped/map_ebv/map_host/map_host_verified` and tier 2-4 columns empty
@@ -73,10 +79,32 @@ measured: the summary leaves the `*_microbial_unmapped/map_ebv/map_host/map_host
 Tier 4 needs `--evaluate_microbial` with `--blast_nonhuman` (the default), which adds a BLAST search with human (taxid 9606)
 excluded.
 
+### Leaks among reads that pass a quality filter
+
+The leak rates on all reads (`num_leak_tier<N>_<method>`, `leaks_per_million_tier<N>_<method>`) are not like for like
+between methods. Charon drops reads below its own length and quality limits before classifying (status `F`): they count
+in its denominator but can never leak. The other tools classify every read, and the reads they leak are mostly of
+very low quality (on the Hall et al. artificial nanopore reads, most human leaks had a mean quality of Q4-7, against
+Q15.7 for the microbial reads kept). A low-quality sample therefore makes the other tools look much worse than Charon,
+whether or not Charon classifies the reads it keeps any better.
+
+So the summary also counts leaks among the reads with a mean quality of at least `--min_eval_qual` (default 10) and a
+length of at least `--min_eval_length` (default 0), the same reads for every method:
+`num_reads_pass_<method>` (the denominator, every input read that passes, whatever the method did with it),
+`num_leak_tier<N>_pass_<method>` and `leaks_per_million_tier<N>_pass_<method>`, with the thresholds in
+`eval_min_qual` and `eval_min_length`. A read Charon filtered out but which passes counts as not leaked; its cost on
+the microbial side shows in Charon's other columns. The qualities come from the input reads (`read_qualities` in
+`modules/utils.nf`, once per sample): mean quality is the Phred score of the mean error probability, and a pair is one
+read with both mates' bases. Every read's `read_length` and `read_mean_q` are also in the per-read tables (`*_calls`,
+`*_leaks`), including reads which do not map.
+
 BLAST searches the reads which were called microbial and map to the human reference (`modules/blast.nf`, which takes any
-number of FASTA files). With `--blast_db` the search is local: give the database path without extensions, e.g.
+number of FASTA files). Reads which do not map to the reference at all are not searched, so a human read that
+does not map stays at tier 1. `blast_fasta.nf` runs the same BLAST step on FASTA files you choose (`--fasta_csv
+sample,label,fasta`), and `scripts/unmapped_human_reads.py` uses it to check those reads where there is a truth table. With `--blast_db` the search is local: give the database path without extensions, e.g.
 `--blast_db /db/blast/core_nt`, or a directory holding a database named after it (`/db/blast/core_nt/core_nt.*`), `core_nt` or `nt`. The taxonomy files (`taxdb.btd`, `taxdb.bti`,
-`taxonomy4blast.sqlite3`) must be in the same directory. `core_nt` is NCBI's default for web BLAST and much smaller than `nt`.
+`taxonomy4blast.sqlite3`) must be in the same directory: the run stops at the start if `taxonomy4blast.sqlite3`, which the
+non-human search needs, is missing, and warns if `taxdb` (organism names) is. `core_nt` is NCBI's default for web BLAST and much smaller than `nt`.
 Without `--blast_db` the search is remote, against NCBI's `nt`, which is slow and rate limited.
 
 Each search reads the whole database, so the time is set by the number of searches rather than the number of reads. The
@@ -85,11 +113,14 @@ reads of all samples and methods are therefore searched together, once every sam
 - a read is searched once per sample, however many methods let it through, and not at all if its result is already in the
   cache. Results are kept per read in `<store_dir>/blast_cache/<sample>` (`--blast_cache false` keeps them in the task
   instead). `--store_dir` should be an absolute path;
-- the reads are searched in chunks of `--blast_chunk_reads`: by default 5000 for a local search, and 20 for a remote one, sent one
-  chunk at a time. A local search uses `--blast_threads` threads (default 16), which split the database between them;
-- each search is tried up to five times with a growing wait. A remote search is abandoned after `--blast_remote_timeout` (default `20m`)
-  times the attempt number (20m, 40m, 60m, 80m, 100m), so a slow search gets longer on later attempts, and a search which
-  finished is not repeated;
+- the reads are searched in chunks of `--blast_chunk_reads`: by default 5000 for a local search (up to four chunks at once,
+  memory allowing: each asks for 64 GB), and 20 for a remote one, sent one chunk at a time. A local search uses
+  `--blast_threads` threads (default 16). Against `core_nt` BLAST splits the database between them, which keeps few
+  of them busy (~1.6 of 16); splitting the reads instead (`-mt_mode 1`) is only worthwhile for a database much smaller
+  than `core_nt`, so it is used for the `--blast_human_db` search only;
+- a local search has one attempt of up to 9 hours, so a chunk's two searches end within its 30-hour limit. A
+  remote search is tried up to five times with a growing wait, and abandoned after `--blast_remote_timeout` (default `20m`)
+  times the attempt number (20m, 40m, 60m, 80m, 100m). A search which finished is not repeated;
 - `--blast_max_reads` (default: all) searches a fixed random sample of that many reads per sample and method;
 - a read whose search still fails, or whose chunk task fails (killed, out of memory, out of time), is written as `failed` and gets
   `blast_failed = true` in the leak tables. It is counted in `num_microbial_map_host_blast_failed_<classifier>` and is neither
@@ -130,7 +161,8 @@ no relative threshold (`-a 1 -r 0`). nohuman has no equivalent mode.
 Charon's own defaults apply, which differ for single-end and paired reads. `--charon_args` passes extra options to
 `charon dehost`, e.g. `--charon_args "--confidence 10"`, for both charon runs.
 
-`--charon_host_only` runs charon again with an index of the host only (`--db_host_only`), so reads are called host or not host. Reads
+`--charon_host_only` runs charon again with an index of the host only (`--db_host_only`, by default the prebuilt
+`charon_big_host_only` index for `--read_type`, fetched from Zenodo), so reads are called host or not host. Reads
 which are not called host are kept, as for deacon and nohuman, and it is named `charon_host_only` in all outputs. It uses the same charon image
 as the normal run, set with `--charon_container`.
 The host-only index should be built from the same host sequences and k-mer settings as the full index, so that the only difference
