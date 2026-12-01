@@ -8,8 +8,6 @@ from pathlib import Path
 import pandas as pd
 import numpy as np
 from simplesam import Reader
-import gzip
-import math
 import re
 from collections import defaultdict
 
@@ -42,32 +40,7 @@ def is_human_ref(refs):
     """Whether each reference of a Series is a human contig (NaN, i.e. unmapped, is not)."""
     return refs.isin(set(human_contigs))
 
-def get_gc_ratio(inputStr):
-    if len(inputStr) == 0:
-        return 0
-    seq = inputStr.upper()
-    return (seq.count("G") + seq.count("C"))/len(seq)
-
-def get_kmer_ratio(inputStr, k):
-    kmers = set()
-    max_size = math.pow(4,k)
-    if len(inputStr) < k:
-        return 0
-    for i in range(len(inputStr) - k + 1):
-        kmers.add(inputStr[i:i+k])
-        if i%max_size == 0:
-            if len(kmers) == max_size:
-                break
-    return len(kmers)/max_size
-
-def get_mean_quality(qual):
-    """Mean Phred quality of a SAM QUAL string, averaged over error probabilities."""
-    if qual is None or qual == "*" or len(qual) == 0:
-        return np.nan
-    phred = np.frombuffer(qual.encode(), dtype=np.uint8).astype(float) - 33
-    return float(-10 * np.log10(np.mean(np.power(10, -phred / 10))))
-
-MAP_COLUMNS = ["read_id","ref","ref_name","pos","ref_start","ref_end","mapped_length","mismatches","identity","divergence","seq_length","gc_ratio","5mer_ratio","sam_mean_quality","A","C","G","T","mapped_prop","mates_mapped",
+MAP_COLUMNS = ["read_id","ref","ref_name","pos","ref_start","ref_end","mapped_length","mismatches","identity","divergence","seq_length","mapped_prop","mates_mapped",
                "mapq","strand","query_start","query_end","n_supplementary","supp_aligned_length","total_aligned_prop"]
 
 CIGAR_OPS = re.compile(r"(\d+)([MIDNSHP=X])")
@@ -89,7 +62,6 @@ def load_map_info_from_sam(sam):
     best = {}
     sys.stderr.write("LOAD MAP INFO FROM: " + sam + "\n")
     if (os.path.getsize(sam) > 0):
-        map_details = []
         # supplementary alignments (the other pieces of a read which maps in parts, e.g. a chimera) are not
         # reported as the read's mapping, but are counted: how many there are and how much of the read they cover
         supplementary = defaultdict(lambda: [0, 0])
@@ -109,11 +81,6 @@ def load_map_info_from_sam(sam):
             mismatches, divergence =  x.tags["NM"], x.tags["de"]
             entry={"read_id": read_id, "ref": ref, "ref_name":ref_name(ref), "pos":pos, "ref_start":ref_coords[0], "ref_end":ref_coords[-1], "mapped_length":int(mapped_length), "mismatches": int(mismatches), "identity": 1-(float(mismatches)/float(mapped_length)), "divergence":float(divergence)}
             entry["seq_length"] = len(x.seq)
-            entry["gc_ratio"] = get_gc_ratio(x.seq)
-            entry["5mer_ratio"] = get_kmer_ratio(x.seq, 5)
-            entry["sam_mean_quality"] = get_mean_quality(x.qual)
-            for motif in ["A","C","G","T"]:
-                entry[motif] = x.gapped('seq').count(motif)
             entry["mapped_prop"] = entry["mapped_length"] / entry["seq_length"]
             entry["mates_mapped"] = 1
             clip_left, clip_right, aligned = cigar_summary(x.cigar)
@@ -296,10 +263,8 @@ def collapse_mates(blast_df, min_blast_cov, min_blast_pident, bitscore_ratio):
 
 def load_both_sam(host_sam, microbial_sam):
     host_df = load_map_info_from_sam(host_sam)
-    #host_df["sam"] = "host"
     microbial_df = load_map_info_from_sam(microbial_sam)
     host_df.drop(host_df[host_df.read_id.isin(microbial_df.read_id)].index, inplace=True)
-    #microbial_df["sam"] = "microbial"
     sys.stderr.write("COMBINE DATAFRAMES\n")
     df = pd.concat([host_df, microbial_df], ignore_index=True)
     return df
@@ -341,17 +306,9 @@ def load_charon_output(path, classifier="charon"):
     # that every input read is accounted for, but they were never classified and have no compression, so keep them
     # out of the host/microbial/unclassified counts and of the distributions the other reads are compared to.
     classified = df["status"] != "F"
-    if classifier.endswith("_host_only"):
-        called_not_host = (df["status"] == "C") & df["classification"].notna() & (df["classification"] != "human")
-        if called_not_host.any():
-            # Charon v1.1.9 and later call a read non_host only when the evidence supports it (and extract only those);
-            # the rest are unclassified (U), as for the full index. Count the non_host calls as microbial.
-            df.loc[called_not_host, "classification"] = "microbial"
-        else:
-            # Charon up to v1.1.8 called only host with a host-only index: every other read is U and is kept, so
-            # treat it as microbial classified, as for the other host depletion tools.
-            df.loc[classified, "status"] = "C"
-            df.loc[classified, "classification"] = np.where(df.loc[classified, "classification"] == "human", "human", "microbial")
+    # With a host-only index (Charon v1.1.9 or later) the reads kept are those called non_host: count them as microbial.
+    # The rest are unclassified (U), as for the full index.
+    df.loc[(df["status"] == "C") & (df["classification"] == "non_host"), "classification"] = "microbial"
     df[classifier] = df["classification"].fillna("unclassified")
     df.loc[~classified, classifier] = "filtered"
     df['classification'] = df['classification'].fillna("")
@@ -475,37 +432,6 @@ def add_microbial_counts_to_summary(df, summary, classifier, prefix, microbial_m
     data_file = Path(f"{prefix}_microbial_data.csv")
     microbial_host_df.to_csv(data_file, index=False)
     return microbial_host_df
-
-def check_related_taxa(microbial_host_df, classifier, prefix):
-    #7. For reads which classify as microbial and minimap to host but do not have a blast human result, what taxa does blast return
-    related_taxa = set()
-    microbial_host_unverified_ids = microbial_host_df[microbial_host_df["blast_human"]==False]["taxids"]
-    for i in microbial_host_unverified_ids.dropna():
-        related_taxa.update([t for t in str(i).split(";") if t.isdigit() and t != "0"])
-
-    if len(related_taxa) > 0:
-        import taxoniq
-        taxa_file = Path(f"{prefix}_related_taxa.csv")
-        with open(taxa_file, "w") as f:
-            species_ids = []
-            species_names = []
-            for taxid in sorted(related_taxa):
-                try:
-                    t = taxoniq.Taxon(int(taxid))
-                    lineage = t.ranked_lineage
-                except KeyError:
-                    sys.stderr.write(f"Taxon {taxid} not found in taxoniq\n")
-                    continue
-                for s in lineage:
-                    if s.rank.name == "species":
-                        if s.tax_id not in species_ids:
-                            species_ids.append(s.tax_id)
-                            species_names.append(s.scientific_name)
-            species_ids = [str(id) for id in species_ids]
-            f.write(f"{','.join(sorted(related_taxa))}\n")
-            f.write(f"{','.join(species_ids)}\n")
-            f.write(f"{','.join(species_names)}\n")
-        sys.stderr.write(f"Found microbial taxa which are closely related to human for classifier {classifier}:\n{species_names}\n")
 
 def check_human_accs(microbial_host_df, classifier, prefix):
     #8. For reads which classify as microbial and map to host and have a blast human result, what human accessions
@@ -654,7 +580,6 @@ def generate_summary(df, prefix, classifier, quals, min_qual, min_length, host_m
     add_host_counts_to_summary(df, summary, classifier, prefix, host_mapped)
 
     microbial_host_df = add_microbial_counts_to_summary(df, summary, classifier, prefix, microbial_mapped)
-    check_related_taxa(microbial_host_df, classifier, prefix)
     check_human_accs(microbial_host_df, classifier, prefix)
 
     if classifier == "charon":
@@ -703,7 +628,7 @@ def main():
     parser.add_argument(
         "--host_sam",
         dest="host_sam",
-        required=False,
+        required=True,
         help="SAM file of mapping results from host-extracted file",
     )
     parser.add_argument(
@@ -727,13 +652,13 @@ def main():
     parser.add_argument(
         "--microbial_sam",
         dest="microbial_sam",
-        required=False,
+        required=True,
         help="SAM file of mapping results from microbial-extracted file",
     )
     parser.add_argument(
         "--blast_result",
         dest="blast_result",
-        required=False,
+        required=True,
         help="TAB separated result from blastn showing top blast hits for microbial reads which map to T2T reference",
     )
 
@@ -773,79 +698,51 @@ def main():
     time = now.strftime("%m/%d/%Y, %H:%M:%S")
     sys.stderr.write("PROGRAM START TIME: " + time + "\n")
 
-    full_file = Path(args.prefix + "_full.csv")
-    if not full_file.is_file():
-        if args.host_sam is None or args.microbial_sam is None or args.blast_result is None:
-            sys.stderr.write("If the full CSV file does not exist, then --host_sam, --microbial_sam and --blast_result must be provided\n")
-            sys.exit(1)
-            
-        mapped_df = load_both_sam(args.host_sam, args.microbial_sam)
-        mapped_df.to_csv("mapped_df.csv")
+    mapped_df = load_both_sam(args.host_sam, args.microbial_sam)
+    blast_df = collapse_mates(load_blast_info(args.blast_result), args.min_blast_cov, args.min_blast_pident,
+                              args.bitscore_ratio)
+    combined_df = mapped_df.merge(blast_df, how="left", on="read_id")
+    assert combined_df.shape[0] == mapped_df.shape[0], "The number of rows in the combined dataframe does not match the mapped dataframe."
 
-        blast_df = collapse_mates(load_blast_info(args.blast_result), args.min_blast_cov, args.min_blast_pident,
-                                  args.bitscore_ratio)
-        blast_df.to_csv("blast_df.csv")
+    classifier, classifier_df = load_output(args.input, args.classifier)
 
-        combined_df = mapped_df.merge(blast_df, how="left", on="read_id")
-        combined_df.to_csv("combined_df.csv")
-        assert combined_df.shape[0] == mapped_df.shape[0], "The number of rows in the combined dataframe does not match the mapped dataframe."
+    sys.stderr.write("COMBINE CLASSIFIER AND MAPPING DATA\n")
+    old_size = classifier_df.shape[0]
+    classifier_df = classifier_df.merge(combined_df, how="left", on="read_id")
+    assert classifier_df.shape[0] == old_size, "The number of rows in the classifier dataframe changed when combined with the mapping dataframe."
 
-        classifier, classifier_df = load_output(args.input, args.classifier)
+    classifier_df['ref_name'] = classifier_df['ref_name'].fillna("")
+    classifier_df["unmapped"] = classifier_df["mapped_length"].isna()
+    sampled_ids = load_sampled_ids(args.host_sampled_ids)
+    classifier_df["host_sampled"] = True if sampled_ids is None else classifier_df["read_id"].isin(sampled_ids)
+    if args.no_host_mapping:
+        classifier_df["host_sampled"] = False
+    # without microbial mapping, leak_tier is 1 for every microbial read because tiers 2-4 were not assessed
+    classifier_df["microbial_mapped"] = not args.no_microbial_mapping
+    for column in ["taxids", "names", "human_accs"]:
+        classifier_df[column] = classifier_df[column].fillna("")
+    for column in ["blast_human", "blast_nonhuman_run", "blast_failed", "blast_searched"]:
+        classifier_df[column] = classifier_df[column].fillna(False).astype(bool)
 
-        sys.stderr.write("COMBINE CLASSIFIER AND MAPPING DATA\n")
-        old_size = classifier_df.shape[0]
-        classifier_df = classifier_df.merge(combined_df, how="left", on="read_id")
-        assert classifier_df.shape[0] == old_size, "The number of rows in the charon dataframe changed when combined with mapping dataframe."
-        
-        classifier_df['ref_name'] = classifier_df['ref_name'].fillna("")
-        classifier_df["unmapped"] = classifier_df["mapped_length"].isna()
-        sampled_ids = load_sampled_ids(args.host_sampled_ids)
-        classifier_df["host_sampled"] = True if sampled_ids is None else classifier_df["read_id"].isin(sampled_ids)
-        if args.no_host_mapping:
-            classifier_df["host_sampled"] = False
-        # without microbial mapping, leak_tier is 1 for every microbial read because tiers 2-4 were not assessed
-        classifier_df["microbial_mapped"] = not args.no_microbial_mapping
-        for column in ["taxids", "names", "human_accs"]:
-            classifier_df[column] = classifier_df[column].fillna("")
-        classifier_df["blast_human"] = classifier_df["blast_human"].fillna(False).astype(bool)
-        classifier_df["blast_nonhuman_run"] = classifier_df["blast_nonhuman_run"].fillna(False).astype(bool)
-        classifier_df["blast_failed"] = classifier_df["blast_failed"].fillna(False).astype(bool)
-        classifier_df["blast_searched"] = classifier_df["blast_searched"].fillna(False).astype(bool)
-
-        classifier_df["sample_id"] = sample_id
-        classifier_df["classifier"] = classifier
-        classifier_df = add_leak_tiers(classifier_df, args.min_blast_cov, args.min_blast_pident, args.bitscore_ratio,
-                                       args.min_aligned_prop, args.min_mapq)
-        classifier_df.to_csv(full_file, index=False)
-    else:
-        classifier_df = pd.read_csv(full_file, index_col=None)
-        classifier = args.classifier
-        classifier_df['classification'] = classifier_df['classification'].fillna("")
-        classifier_df = add_leak_tiers(classifier_df, args.min_blast_cov, args.min_blast_pident, args.bitscore_ratio,
-                                       args.min_aligned_prop, args.min_mapq)
+    classifier_df["sample_id"] = sample_id
+    classifier_df["classifier"] = classifier
+    classifier_df = add_leak_tiers(classifier_df, args.min_blast_cov, args.min_blast_pident, args.bitscore_ratio,
+                                   args.min_aligned_prop, args.min_mapq)
+    classifier_df.to_csv(Path(args.prefix + "_full.csv"), index=False)
 
     quals = load_read_quals(args.read_quals)
     classifier_df = add_read_quals(classifier_df, quals)
 
     write_compact_tables(classifier_df, args.prefix)
 
-    summary = generate_summary(classifier_df, args.prefix, classifier, quals, args.min_eval_qual, args.min_eval_length,
-                               host_mapped=not args.no_host_mapping, microbial_mapped=not args.no_microbial_mapping)
-
-    # Save to CSV
-    fieldnames = ["sample_id"] + list(summary.keys())
-    summary["sample_id"] = sample_id
-
-    summary_file = Path(args.prefix + "_summary.csv")
-    writer = None
-    if summary_file.is_file():
-        out_handle = open(summary_file, 'a', newline='')
-        writer = csv.DictWriter(out_handle, fieldnames=fieldnames)
-    else:
-        out_handle = open(summary_file, 'w', newline='')
-        writer = csv.DictWriter(out_handle, fieldnames=fieldnames)
+    summary = {"sample_id": sample_id}
+    summary.update(generate_summary(classifier_df, args.prefix, classifier, quals, args.min_eval_qual,
+                                    args.min_eval_length, host_mapped=not args.no_host_mapping,
+                                    microbial_mapped=not args.no_microbial_mapping))
+    with open(Path(args.prefix + "_summary.csv"), "w", newline="") as out_handle:
+        writer = csv.DictWriter(out_handle, fieldnames=list(summary))
         writer.writeheader()
-    writer.writerow(summary)
+        writer.writerow(summary)
 
     now = datetime.now()
     time = now.strftime("%m/%d/%Y, %H:%M:%S")

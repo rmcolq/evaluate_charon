@@ -7,7 +7,7 @@ long chromosomes do not dominate; a uniform spread over the genome would give a 
 plot and `leak_by_chromosome.tsv` (counts, per-100Mb rates and a chi-square test against length-proportional
 expectation for each classifier).
 
-  scripts/plot_leak_by_chromosome.py --reads results/leak_regions/leak_reads.tsv --samples HG02583 \
+  analysis/plot_leak_by_chromosome.py --reads results/leak_regions/leak_reads.tsv --samples HG02583 \
       --classifiers charon deacon deacon_sensitive nohuman --ref_bed resources/T2T_ref.bed -o by_chromosome.png
 """
 import argparse

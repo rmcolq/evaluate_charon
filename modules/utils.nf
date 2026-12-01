@@ -511,7 +511,6 @@ process evaluate_summary {
     path "${unique_id}*_calls.*", emit: calls
     path "${unique_id}*_leaks.*", emit: leaks
     path "${unique_id}*_data.csv", emit: data
-    path "${unique_id}*_taxa.csv", emit: taxa, optional:true
     path "${unique_id}*_accs.csv", emit: accs, optional:true
 
     script:

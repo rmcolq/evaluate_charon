@@ -10,7 +10,7 @@ for the other tools but not for Charon makes the comparison unfair, so this repo
 
 Reads `<outdir>/<sample>/<sample>_<classifier>_calls.csv.gz`. Writes common_set_comparison.tsv.
 
-  scripts/compare_common.py --outdir out --samples HG02583 HG02922 NA18983 \
+  analysis/compare_common.py --outdir out --samples HG02583 HG02922 NA18983 \
       --classifiers charon deacon deacon_sensitive nohuman
 """
 import argparse

@@ -103,10 +103,10 @@ Charon fits its model on the first reads, so these manifests set `shuffle=true`:
 mates in step) before running the classifiers. Shuffling holds the file in memory, up to a few times its gzipped size.
 With `--keep_downloads true`, as `run_hall.sh` sets, the reads are downloaded once into `<store_dir>/downloads` and kept
 for later runs; otherwise reads given as URLs are staged in the work directory and removed by eager cleanup.
-`scripts/run_hall.sh` runs both:
+`analysis/run_hall.sh` runs both:
 
 ```bash
-BLAST_DB=/db/blast/core_nt scripts/run_hall.sh results/hall
+BLAST_DB=/db/blast/core_nt analysis/run_hall.sh results/hall
 ```
 
 By default it fetches the `charon_big` and `charon_big_host_only` indexes, pinned to the Zenodo records above
@@ -149,5 +149,5 @@ nextflow run main.nf -profile docker --bam_csv manifests/human_illumina_paired.c
 The Illumina CRAMs are CRAM 3.0 without an embedded reference, so they need the 1000 Genomes GRCh38 reference they
 were aligned to (`GRCh38_full_analysis_set_plus_decoy_hla.fa`, named in their `@SQ UR` tags).
 
-**Figures and tables.** The analysis scripts in `scripts/` run on the pipeline's output; see
-[scripts/README.md](scripts/README.md).
+**Figures and tables.** The analysis scripts in `analysis/` run on the pipeline's output; see
+[analysis/README.md](analysis/README.md).

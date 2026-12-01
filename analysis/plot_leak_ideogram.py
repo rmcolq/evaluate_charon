@@ -16,7 +16,7 @@ one scale shared by all classifiers and chromosomes). A classifier with no leake
 Also writes `enrichment.tsv`: for each classifier and annotation, the share of leaked-read aligned bases that fall
 in the annotation versus the share of the genome it covers (enrichment > 1: leaks are over-represented there).
 
-  scripts/plot_leak_ideogram.py --reads results/leak_regions/leak_reads.tsv \
+  analysis/plot_leak_ideogram.py --reads results/leak_regions/leak_reads.tsv \
       --samples HG02583 HG02922 NA18983 --classifiers charon deacon deacon_sensitive nohuman \
       --annotations resources/annotations --outdir results/ideogram_nanopore
 

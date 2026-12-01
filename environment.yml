@@ -16,7 +16,7 @@ dependencies:
   - nohuman=0.5.1
   # the Hall manifests' shuffle step (pinned: another version may give another order)
   - seqkit=2.14.0
-  # bin/ (in the pipeline) and scripts/ (analysis)
+  # bin/ (in the pipeline) and analysis/
   - python>=3.10,<3.13
   - numpy
   - pandas
@@ -27,4 +27,3 @@ dependencies:
   - pip
   - pip:
       - simplesam
-      - taxoniq
