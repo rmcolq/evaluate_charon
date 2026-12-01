@@ -1,10 +1,10 @@
 #!/usr/bin/env nextflow
 include { resolve_path; minimap2_microbial; minimap2_host; extract_blast_queries; is_paired; reads_prefix; reads_glob; publish_reads; minimap2_unclassified; alignment_table } from '../modules/utils'
 
-// Charon holds the index in memory plus ~7 GB (peak 14.2 GB with the 7.1 GB nanopore index) and is given 80% of the
-// request as --max-memory, which must stay above the peak
+// Charon holds the index in memory plus ~7 GB (peak 14.3 GB with the 7.1 GB nanopore index, 5.3 GB with the 1.3 GB
+// host-only one) and is given 80% of the request as --max-memory, which must stay above the peak: ~22.7 GB and ~13.9 GB
 def charon_memory(db, attempt) {
-    return new nextflow.util.MemoryUnit((db.size() * 1.5) as long + 8.GB.toBytes()) * attempt
+    return new nextflow.util.MemoryUnit((db.size() * 1.5) as long + 12.GB.toBytes()) * attempt
 }
 
 // A prebuilt Charon index from Zenodo, fetched once (already decompressed and md5-checked) into
@@ -58,8 +58,9 @@ workflow charon_index {
 // microbial_category is the category of reads kept: "microbial", or "non_host" for a host-only index
 process run_charon {
 
-    label "process_medium_plus_mem"
+    // no resource label: a label's memory in conf/base.config would override this one (config beats the process)
     label "process_long"
+    cpus { 6 * task.attempt }
     memory { charon_memory(db, task.attempt) }
     tag "${unique_id}"
     container params.charon_container 
