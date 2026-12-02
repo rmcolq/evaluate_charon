@@ -296,6 +296,25 @@ process kept_read_complexity {
     """
 }
 
+// Sequence complexity (gzip compression ratio, as Charon's) of every read a method kept (--kept_complexity)
+process kept_read_complexity {
+
+    label "process_single"
+    tag "${unique_id} ${method}"
+    container 'community.wave.seqera.io/library/simplesam_numpy_pandas_pip_taxoniq:3af1649bdaf86fca'
+
+    input:
+    tuple val(unique_id), val(method), path(kept_reads)
+
+    output:
+    tuple val(unique_id), val(method), path("${unique_id}.${method}.complexity.tsv.gz")
+
+    script:
+    """
+    read_complexity.py -o ${unique_id}.${method}.complexity.tsv.gz ${is_paired(kept_reads) ? "${kept_reads[0]} ${kept_reads[1]}" : kept_reads}
+    """
+}
+
 // One line per read, or per pair (from R1), for a method whose output is two FASTQ sets (deacon, nohuman)
 process collect_classifications {
 
