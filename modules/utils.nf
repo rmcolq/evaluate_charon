@@ -522,6 +522,7 @@ process evaluate_summary {
       --host_sampled_ids ${host_sampled_ids} \
       ${params.evaluate_host ? "" : "--no_host_mapping"} \
       ${params.evaluate_microbial ? "" : "--no_microbial_mapping"} \
+      ${params.blast_nonhuman ? "--blast_nonhuman" : ""} \
       --blast_result ${blast_result} \
       --classifier ${classifier} \
       --sample_id ${unique_id} \

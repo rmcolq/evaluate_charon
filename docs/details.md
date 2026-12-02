@@ -79,7 +79,9 @@ measured: the summary leaves the `*_microbial_unmapped/map_ebv/map_host/map_host
 `*_host_sampled/unmapped/map_ebv/map_host` columns are empty.
 
 Tier 4 needs `--evaluate_microbial` with `--blast_nonhuman` (the default), which adds a BLAST search with human (taxid 9606)
-excluded.
+excluded. A read searched that way with no non-human hit is human-specific. With `--blast_nonhuman false` the tier 4 columns
+of the summary are empty (not assessed), and the BLAST results are cached apart from those of runs with the non-human search
+(`<cache>_no-nonhuman/`), so neither is mistaken for the other.
 
 ### Leaks among reads that pass a quality filter
 

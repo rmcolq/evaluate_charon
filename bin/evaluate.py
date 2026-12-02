@@ -154,7 +154,6 @@ def load_blast_info(blast_results):
 
     details = {}
     seen = set()
-    nonhuman_run = False
     failed_ids = set()
     searched_ids = set()
     with open(blast_results, 'r') as f:
@@ -172,8 +171,6 @@ def load_blast_info(blast_results):
             hit_set, parts = parse_blast_line(line)
             qseqid,sacc,sscinames,staxids,sstart,send,evalue,pident,length,bitscore,qcovs = parts
             pident, bitscore, qcovs = float(pident), float(bitscore), float(qcovs)
-            if hit_set == "nonhuman":
-                nonhuman_run = True
             entry = details.setdefault(qseqid, {"read_id":qseqid, "taxids":[], "names":[], "human_accs":[], "blast_human":False,
                         "pident":0, "top_hit":None, "human_bitscore":np.nan, "human_qcov":np.nan, "human_pident":np.nan,
                         "nonhuman_bitscore":np.nan, "nonhuman_qcov":np.nan, "nonhuman_pident":np.nan,
@@ -228,7 +225,6 @@ def load_blast_info(blast_results):
         entry["taxids"] = ";".join(sorted(set(entry["taxids"])))
         entry["names"] = ";".join(sorted(set(entry["names"])))
         entry["human_accs"] = ";".join(sorted(set(entry["human_accs"])))
-        entry["blast_nonhuman_run"] = nonhuman_run
     df = pd.DataFrame(details.values(), columns=BLAST_COLUMNS)
     sys.stderr.write("Found " + str(df.shape)  + " entries\n")
     return df
@@ -270,14 +266,15 @@ def load_both_sam(host_sam, microbial_sam):
     return df
 
 def load_sampled_ids(path):
-    """Read ids of the host reads which were mapped, one per line. None means no sampling information
-    (no file, or an empty one), in which case all host reads are treated as sampled."""
+    """Read ids of the host reads which were mapped, one per line. None (no file given) means no sampling information,
+    and all host reads are treated as sampled. An empty file is an empty set: no host read was sampled (e.g. a random
+    sample of about --host_eval_reads which came out empty), so none is counted as mapped or unmapped."""
     if path is None:
         return None
     with open(path) as f:
         ids = {line.strip() for line in f if line.strip()}
     sys.stderr.write("Host reads sampled for mapping: " + str(len(ids)) + "\n")
-    return ids if ids else None
+    return ids
 
 CHARON_COLUMNS = ["status", "read_id", "classification", "length", "num_hashes", "mean_quality", "confidence", "compression"]
 
@@ -466,7 +463,8 @@ def add_leak_tiers(df, min_blast_cov, min_blast_pident, bitscore_ratio, min_alig
     3: 2 and a BLAST human hit with at least min_blast_cov % query coverage and min_blast_pident % identity
     4: 3 and the best human bitscore is at least bitscore_ratio times the best non-human bitscore
        (or there was no non-human hit), so the read is human-specific rather than a shared region.
-       Only assigned when the non-human BLAST search was run."""
+       Only assigned to reads searched with the non-human BLAST search (blast_nonhuman_run: --blast_nonhuman and
+       blast_searched), as without it a read with no non-human hit cannot be told from one never compared."""
     for column in BLAST_COLUMNS[1:]:
         if column not in df.columns:
             df[column] = np.nan
@@ -505,11 +503,12 @@ def add_read_quals(df, quals):
 def passes_eval_filter(df, min_qual, min_length):
     return (df["read_mean_q"] >= min_qual) & (df["read_length"] >= min_length)
 
-def add_counts_view(df, summary, classifier, num_reads, suffix="", microbial_mapped=True):
+def add_counts_view(df, summary, classifier, num_reads, suffix="", microbial_mapped=True, nonhuman_searched=True):
     """Counts, proportions and leak rates of one view of the reads: all of them (suffix "") or those passing the
     evaluation filter (suffix "_pass"). Every proportion and rate of a view has the same denominator, num_reads: every
     input read in the view, including those a method filtered out before classifying (Charon's F reads, which count as
-    not leaked). Column names are <name><suffix>_<classifier>."""
+    not leaked). Column names are <name><suffix>_<classifier>. Tiers 2-4 are left empty without microbial mapping, and
+    tier 4 without the non-human BLAST search (--blast_nonhuman false), as they were not assessed."""
     def col(name):
         return f"{name}{suffix}_{classifier}"
 
@@ -531,8 +530,8 @@ def add_counts_view(df, summary, classifier, num_reads, suffix="", microbial_map
     # leak tiers; each tier is a subset of the one above. The microbial reads are the reads a method keeps.
     tier2 = df["leak_tier"] >= 2
     for tier in [1, 2, 3, 4]:
-        if tier > 1 and not microbial_mapped:
-            # tiers 2-4 need the microbial reads mapped (and BLASTed), so they were not assessed
+        if (tier > 1 and not microbial_mapped) or (tier == 4 and not nonhuman_searched):
+            # tiers 2-4 need the microbial reads mapped (and BLASTed), and tier 4 the non-human search
             for name in ["num_leak_tier", "leaks_per_million_tier", "leaks_per_kept_tier"]:
                 summary[col(f"{name}{tier}")] = None
             continue
@@ -549,20 +548,23 @@ def add_counts_view(df, summary, classifier, num_reads, suffix="", microbial_map
         summary[col("num_tier2_blast_searched")] = n_searched
         summary[col("blast_complete")] = n_searched == n_tier2
         for tier in [3, 4]:
+            assessed = n_searched and (tier == 3 or nonhuman_searched)
             summary[col(f"prop_searched_leak_tier{tier}")] = \
-                int((df["leak_tier"] >= tier).sum()) / n_searched if n_searched else None
+                int((df["leak_tier"] >= tier).sum()) / n_searched if assessed else None
     else:
         for name in ["num_tier2_blast_searched", "blast_complete", "prop_searched_leak_tier3", "prop_searched_leak_tier4"]:
             summary[col(name)] = None
 
 
-def generate_summary(df, prefix, classifier, quals, min_qual, min_length, host_mapped=True, microbial_mapped=True):
+def generate_summary(df, prefix, classifier, quals, min_qual, min_length, host_mapped=True, microbial_mapped=True,
+                     nonhuman_searched=True):
     """The summary row: counts and leak rates on all reads and on the reads passing the evaluation filter (_pass),
     then the host and microbial mapping results."""
     sys.stderr.write("GENERATE SUMMARY\n")
     summary = {}
 
-    add_counts_view(df, summary, classifier, df.shape[0], microbial_mapped=microbial_mapped)
+    add_counts_view(df, summary, classifier, df.shape[0], microbial_mapped=microbial_mapped,
+                    nonhuman_searched=nonhuman_searched)
     if microbial_mapped and not summary[f"blast_complete_{classifier}"]:
         sys.stderr.write(f"WARNING: {summary[f'num_tier2_blast_searched_{classifier}']} of "
                          f"{summary[f'num_leak_tier2_{classifier}']} tier 2 reads of {classifier} were BLAST searched, so "
@@ -575,7 +577,7 @@ def generate_summary(df, prefix, classifier, quals, min_qual, min_length, host_m
     else:
         passing = df[passes_eval_filter(df, min_qual, min_length)]
         add_counts_view(passing, summary, classifier, int(passes_eval_filter(quals, min_qual, min_length).sum()),
-                        suffix="_pass", microbial_mapped=microbial_mapped)
+                        suffix="_pass", microbial_mapped=microbial_mapped, nonhuman_searched=nonhuman_searched)
 
     add_host_counts_to_summary(df, summary, classifier, prefix, host_mapped)
 
@@ -630,6 +632,12 @@ def main():
         dest="host_sam",
         required=True,
         help="SAM file of mapping results from host-extracted file",
+    )
+    parser.add_argument(
+        "--blast_nonhuman",
+        dest="blast_nonhuman",
+        action="store_true",
+        help="The BLAST search also ran with human excluded (the pipeline's --blast_nonhuman), so leak tier 4 can be assessed; without it tier 4 is left empty",
     )
     parser.add_argument(
         "--no_host_mapping",
@@ -721,8 +729,10 @@ def main():
     classifier_df["microbial_mapped"] = not args.no_microbial_mapping
     for column in ["taxids", "names", "human_accs"]:
         classifier_df[column] = classifier_df[column].fillna("")
-    for column in ["blast_human", "blast_nonhuman_run", "blast_failed", "blast_searched"]:
+    for column in ["blast_human", "blast_failed", "blast_searched"]:
         classifier_df[column] = classifier_df[column].fillna(False).astype(bool)
+    # a read was compared with non-human sequence if it was searched in a run with the non-human search
+    classifier_df["blast_nonhuman_run"] = classifier_df["blast_searched"] & args.blast_nonhuman
 
     classifier_df["sample_id"] = sample_id
     classifier_df["classifier"] = classifier
@@ -738,7 +748,8 @@ def main():
     summary = {"sample_id": sample_id}
     summary.update(generate_summary(classifier_df, args.prefix, classifier, quals, args.min_eval_qual,
                                     args.min_eval_length, host_mapped=not args.no_host_mapping,
-                                    microbial_mapped=not args.no_microbial_mapping))
+                                    microbial_mapped=not args.no_microbial_mapping,
+                                    nonhuman_searched=args.blast_nonhuman))
     with open(Path(args.prefix + "_summary.csv"), "w", newline="") as out_handle:
         writer = csv.DictWriter(out_handle, fieldnames=list(summary))
         writer.writeheader()

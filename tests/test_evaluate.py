@@ -153,7 +153,7 @@ class CountViews(unittest.TestCase):
 class EndToEnd(unittest.TestCase):
     """evaluate.py on a tiny Charon report: one human leak on chr1, one microbial read on a fungal contig."""
 
-    def test_run(self):
+    def run_evaluate(self, *extra):
         seq, qual = "A" * 200, "I" * 200
         sam = (f"@SQ\tSN:{CHR1}\tLN:248387328\n@SQ\tSN:{FUNGUS}\tLN:230218\n"
                f"leak\t0\t{CHR1}\t100\t60\t200M\t*\t0\t0\t{seq}\t{qual}\tNM:i:2\tde:f:0.01\n"
@@ -170,13 +170,16 @@ class EndToEnd(unittest.TestCase):
                 ("blast.txt", blast), ("quals.tsv", quals)]}
             subprocess.run([sys.executable, os.path.join(BIN, "evaluate.py"), "-i", files["report.out"],
                             "--microbial_sam", files["microbial.sam"], "--host_sam", files["host.sam"],
-                            "--host_sampled_ids", files["sampled.txt"], "--no_host_mapping",
+                            "--host_sampled_ids", files["sampled.txt"],
                             "--blast_result", files["blast.txt"], "--classifier", "charon", "--sample_id", "s",
                             "--ref_bed", REF_BED, "--min_blast_cov", "50", "--min_blast_pident", "70",
-                            "--read_quals", files["quals.tsv"], "--min_eval_qual", "10", "-p", "s_charon"],
+                            "--read_quals", files["quals.tsv"], "--min_eval_qual", "10", "-p", "s_charon", *extra],
                            cwd=tmp, check=True, capture_output=True)
             with open(os.path.join(tmp, "s_charon_summary.csv")) as f:
-                summary = next(csv.DictReader(f))
+                return next(csv.DictReader(f))
+
+    def test_run(self):
+        summary = self.run_evaluate("--no_host_mapping", "--blast_nonhuman")
         self.assertEqual(summary["num_reads_charon"], "4")
         self.assertEqual(summary["num_filtered_charon"], "1")
         self.assertEqual(summary["num_leak_tier1_charon"], "2")
@@ -186,6 +189,30 @@ class EndToEnd(unittest.TestCase):
         self.assertEqual(summary["num_microbial_map_host_charon"], "1")
         self.assertEqual(summary["num_reads_pass_charon"], "3")
         self.assertEqual(summary["num_leak_tier2_pass_charon"], "1")
+        # the non-human search ran and found nothing for the leak, so it is human-specific
+        self.assertEqual(summary["num_leak_tier4_charon"], "1")
+
+    def test_tier4_not_assessed_without_nonhuman_search(self):
+        summary = self.run_evaluate("--no_host_mapping")
+        self.assertEqual(summary["num_leak_tier3_charon"], "1")
+        self.assertEqual(summary["num_leak_tier4_charon"], "")
+        self.assertEqual(summary["prop_searched_leak_tier4_charon"], "")
+
+    def test_empty_host_sample(self):
+        # host mapping on, but the random sample of host reads came out empty: nothing was evaluated
+        summary = self.run_evaluate("--blast_nonhuman")
+        self.assertEqual(summary["num_host_charon"], "1")
+        self.assertEqual(summary["num_host_sampled_charon"], "0")
+        self.assertEqual(summary["num_host_unmapped_charon"], "0")
+        self.assertEqual(summary["prop_host_unmapped_charon"], "")
+
+
+class SampledIds(unittest.TestCase):
+    def test_omitted_and_empty_files_differ(self):
+        self.assertIsNone(evaluate.load_sampled_ids(None))
+        with tempfile.TemporaryDirectory() as tmp:
+            self.assertEqual(evaluate.load_sampled_ids(write(os.path.join(tmp, "empty.txt"), "")), set())
+            self.assertEqual(evaluate.load_sampled_ids(write(os.path.join(tmp, "two.txt"), "a\nb\n")), {"a", "b"})
 
 
 if __name__ == "__main__":
