@@ -77,7 +77,7 @@ down to the tier 3 identity (at most 85%). Cached BLAST results are kept per tas
 (`<store_dir>/blast_cache/<task>_pid<identity>[_human-<db>-<task>]/`), so changing any of them searches again.
 
 Tiers 2-4 need the microbial reads mapped, which `--evaluate_microbial` switches on. Without it only tier 1 is
-measured: the summary leaves the `*_microbial_unmapped/map_ebv/map_host/map_host_verified` and tier 2-4 columns empty
+measured: the summary leaves the `*_microbial_unmapped/map_ebv/map_host` and tier 2-4 columns empty
 (they are not zero), and `microbial_mapped` is `False` in the per-read tables. Likewise, without `--evaluate_host` the
 `*_host_sampled/unmapped/map_ebv/map_host` columns are empty.
 
@@ -99,15 +99,17 @@ So the summary gives every count twice, in two views with the same columns: on a
 quality of at least `--min_eval_qual` (default 10) and a length of at least `--min_eval_length` (default 0), the same
 reads for every method (the thresholds are in `eval_min_qual` and `eval_min_length`). Columns of the second view have
 `_pass` before the method name. In each view every proportion and rate has one denominator, `num_reads[_pass]_<method>`:
-every input read in the view, whatever the method did with it, including the reads Charon filtered out (which count as
-not leaked; their cost on the microbial side shows in the other columns).
+every input read in the view (counted from the input by `read_qualities`, the same for every method), whatever the
+method did with it, including the reads Charon filtered out and any missing from a method's output (which count as not
+leaked; their cost on the microbial side shows in the other columns). Without read qualities, the reads in the method's
+output are the denominator and the `_pass` columns are empty.
 
 | Column | Meaning |
 | --- | --- |
 | `num_reads[_pass]_<method>` | the denominator: input reads in the view |
-| `num_host`, `num_microbial`, `num_unclassified`, `num_filtered` | reads called host, called microbial (the reads the method keeps), left unclassified, filtered before classification (Charon's `F`) |
-| `num_not_filtered` | `num_reads` minus `num_filtered` |
-| `prop_host`, `prop_microbial`, `prop_unclassified`, `prop_filtered` | the counts over `num_reads` |
+| `num_host`, `num_microbial`, `num_unclassified`, `num_filtered`, `num_missing` | reads called host, called microbial (the reads the method keeps), left unclassified, filtered before classification (Charon's `F`), and input reads absent from the method's output; together they make `num_reads` |
+| `num_not_filtered` | `num_host` + `num_microbial` + `num_unclassified` |
+| `prop_host`, `prop_microbial`, `prop_unclassified`, `prop_filtered`, `prop_missing` | the counts over `num_reads` |
 | `num_leak_tier<N>`, `leaks_per_million_tier<N>` | reads at leak tier N or above, and per million reads of the view |
 | `leaks_per_kept_tier<N>` | reads at leak tier N or above over `num_microbial`, the share of what the method keeps that leaks |
 | `num_tier2_blast_searched`, `blast_complete` | tier 2 reads which were BLAST searched, and whether that is all of them |
@@ -150,7 +152,7 @@ reads of all samples and methods are therefore searched together, once every sam
   searches nothing new for those methods: only reads already in the BLAST cache count for their tiers 3 and 4;
 - a read whose search still fails, or whose chunk task fails (killed, out of memory, out of time), is written as `failed` and gets
   `blast_failed = true` in the leak tables. It is counted in `num_microbial_map_host_blast_failed_<classifier>` and is neither
-  verified nor shown to be non-human. The run does not stop and the summaries are still written;
+  shown to be human nor shown to be non-human. The run does not stop and the summaries are still written;
 - the summaries are written once the search is done, so with several samples they all come near the end of the run. A sample's
   slot (`--max_concurrent_samples`) is freed once every method has classified and mapped it, not when its summary is written;
 - the reads that BLAST is asked about (unique, before any `--blast_max_reads` cap) are published as
@@ -178,7 +180,9 @@ contaminant you add) is not human, with nothing else to configure. `ref_name` in
 
 Per sample and classifier the pipeline writes `*_calls.parquet` (every read and its classification) and `*_leaks.parquet`
 (every read called microbial, with features, mapping, BLAST and tier columns). If `pyarrow` is not in the container, gzipped
-CSV is written instead. Run time and peak memory per process are in `execution_trace.txt`.
+CSV is written instead. Run time and peak memory per process are in `execution_trace.txt`; each task's tag is
+`<sample> <method>`, so the methods that share a process (the full and host-only Charon indexes, deacon's two settings)
+are told apart, and `analysis/resources.py` summarises them per method.
 
 ## Classifiers compared
 

@@ -114,11 +114,11 @@ class CountViews(unittest.TestCase):
 
     def test_all_reads_view(self):
         summary = {}
-        evaluate.add_counts_view(self.frame(), summary, "m", 10)
+        evaluate.add_counts_view(self.frame(), summary, "m", 10, 0)
         self.assertEqual(summary["num_reads_m"], 10)
         self.assertEqual([summary[f"num_{c}_m"] for c in ["host", "microbial", "unclassified", "filtered"]], [3, 4, 1, 2])
         self.assertEqual(summary["num_not_filtered_m"], 8)
-        self.assertAlmostEqual(sum(summary[f"prop_{c}_m"] for c in ["host", "microbial", "unclassified", "filtered"]), 1)
+        self.assertAlmostEqual(sum(summary[f"prop_{c}_m"] for c in ["host", "microbial", "unclassified", "filtered", "missing"]), 1)
         self.assertEqual([summary[f"num_leak_tier{t}_m"] for t in [1, 2, 3, 4]], [4, 3, 2, 1])
         self.assertEqual(summary["leaks_per_million_tier2_m"], 3 / 10 * 1e6)
         self.assertEqual(summary["leaks_per_kept_tier2_m"], 3 / 4)
@@ -133,8 +133,8 @@ class CountViews(unittest.TestCase):
         quals = df[["read_mean_q", "read_length"]]
         passing = df[evaluate.passes_eval_filter(df, 10, 0)]
         all_view, pass_view = {}, {}
-        evaluate.add_counts_view(df, all_view, "m", 10)
-        evaluate.add_counts_view(passing, pass_view, "m", int(evaluate.passes_eval_filter(quals, 10, 0).sum()),
+        evaluate.add_counts_view(df, all_view, "m", 10, 0)
+        evaluate.add_counts_view(passing, pass_view, "m", int(evaluate.passes_eval_filter(quals, 10, 0).sum()), 0,
                                  suffix="_pass")
         self.assertEqual({k.removesuffix("_m") for k in all_view}, {k.removesuffix("_pass_m") for k in pass_view})
         self.assertEqual(pass_view["num_reads_pass_m"], 7)
@@ -144,16 +144,58 @@ class CountViews(unittest.TestCase):
 
     def test_not_mapped_leaves_tiers_2_to_4_empty(self):
         summary = {}
-        evaluate.add_counts_view(self.frame(), summary, "m", 10, microbial_mapped=False)
+        evaluate.add_counts_view(self.frame(), summary, "m", 10, 0, microbial_mapped=False)
         self.assertEqual(summary["num_leak_tier1_m"], 4)
         self.assertIsNone(summary["num_leak_tier2_m"])
         self.assertIsNone(summary["blast_complete_m"])
+
+    def test_missing_reads_are_in_the_denominator(self):
+        # 12 input reads, 2 of them not in the method's output
+        summary = {}
+        evaluate.add_counts_view(self.frame(), summary, "m", 12, 2)
+        self.assertEqual(summary["num_missing_m"], 2)
+        self.assertEqual(summary["leaks_per_million_tier1_m"], 4 / 12 * 1e6)
+        self.assertAlmostEqual(sum(summary[f"prop_{c}_m"] for c in ["host", "microbial", "unclassified", "filtered", "missing"]), 1)
+
+
+class PairedMapping(unittest.TestCase):
+    def test_supplementary_alignments_count_for_their_own_mate(self):
+        # mate 1 aligns 100 of 200 bases; mate 2 aligns 50 bases, plus a 150 base supplementary piece. The pair is
+        # described by mate 1 (the longer primary alignment), so only mate 1's pieces count: 0.5, not 1.25
+        evaluate.human_contigs.clear()
+        evaluate.human_contigs.update(evaluate.load_ref_bed(REF_BED))
+        seq, qual = "A" * 200, "I" * 200
+        sam = (f"@SQ\tSN:{CHR1}\tLN:248387328\n"
+               f"p\t65\t{CHR1}\t100\t60\t100M100S\t=\t5000\t0\t{seq}\t{qual}\tNM:i:0\tde:f:0\n"
+               f"p\t129\t{CHR1}\t5000\t60\t50M150S\t=\t100\t0\t{seq}\t{qual}\tNM:i:0\tde:f:0\n"
+               f"p\t2177\t{CHR1}\t9000\t60\t50H150M\t=\t100\t0\t{'A' * 150}\t{'I' * 150}\tNM:i:0\tde:f:0\n")
+        with tempfile.TemporaryDirectory() as tmp:
+            df = evaluate.load_map_info_from_sam(write(os.path.join(tmp, "p.sam"), sam))
+        self.assertEqual(df.shape[0], 1)
+        self.assertEqual(df["mates_mapped"].iloc[0], 2)
+        self.assertEqual(df["n_supplementary"].iloc[0], 0)
+        self.assertAlmostEqual(df["total_aligned_prop"].iloc[0], 0.5)
+
+
+class AlignmentTable(unittest.TestCase):
+    def test_ref_names_come_from_the_bed(self):
+        seq, qual = "A" * 100, "I" * 100
+        sam = (f"@SQ\tSN:{CHR1}\tLN:248387328\n@SQ\tSN:{EBV}\tLN:171823\n"
+               f"r1\t0\t{CHR1}\t100\t60\t100M\t*\t0\t0\t{seq}\t{qual}\tNM:i:0\tde:f:0\n"
+               f"r2\t0\t{EBV}\t100\t60\t100M\t*\t0\t0\t{seq}\t{qual}\tNM:i:0\tde:f:0\n")
+        with tempfile.TemporaryDirectory() as tmp:
+            subprocess.run([sys.executable, os.path.join(BIN, "alignment_table.py"), "--sam",
+                            write(os.path.join(tmp, "u.sam"), sam), "--ref_bed", REF_BED, "--out",
+                            os.path.join(tmp, "t.csv")], check=True, capture_output=True)
+            table = pd.read_csv(os.path.join(tmp, "t.csv")).set_index("read_id")
+        self.assertEqual(table.loc["r1", "ref_name"], "chr1")
+        self.assertEqual(table.loc["r2", "ref_name"], "EBV")
 
 
 class EndToEnd(unittest.TestCase):
     """evaluate.py on a tiny Charon report: one human leak on chr1, one microbial read on a fungal contig."""
 
-    def run_evaluate(self, *extra):
+    def run_evaluate(self, *extra, extra_quals="", use_quals=True):
         seq, qual = "A" * 200, "I" * 200
         sam = (f"@SQ\tSN:{CHR1}\tLN:248387328\n@SQ\tSN:{FUNGUS}\tLN:230218\n"
                f"leak\t0\t{CHR1}\t100\t60\t200M\t*\t0\t0\t{seq}\t{qual}\tNM:i:2\tde:f:0.01\n"
@@ -163,17 +205,18 @@ class EndToEnd(unittest.TestCase):
                   "C\thost\thuman\t200\t10\t20\t30\t0.4\thuman:9:0.9:0.9:1 microbial:1:0.1:0.1:0.01 \n"
                   "F\tshort\t\t100\t0\t5\t0\tNA\tfilter:too_short\n")
         blast = "searched\tleak\nall\t" + BlastSearched.HIT.format("leak") + "\n"
-        quals = "read_id\tlength\tmean_q\nleak\t200\t20\nfungal\t200\t20\nhost\t200\t20\nshort\t100\t5\n"
+        quals = "read_id\tlength\tmean_q\nleak\t200\t20\nfungal\t200\t20\nhost\t200\t20\nshort\t100\t5\n" + extra_quals
         with tempfile.TemporaryDirectory() as tmp:
             files = {name: write(os.path.join(tmp, name), text) for name, text in [
                 ("report.out", report), ("microbial.sam", sam), ("host.sam", ""), ("sampled.txt", ""),
                 ("blast.txt", blast), ("quals.tsv", quals)]}
+            quals_args = ["--read_quals", files["quals.tsv"]] if use_quals else []
             subprocess.run([sys.executable, os.path.join(BIN, "evaluate.py"), "-i", files["report.out"],
                             "--microbial_sam", files["microbial.sam"], "--host_sam", files["host.sam"],
                             "--host_sampled_ids", files["sampled.txt"],
                             "--blast_result", files["blast.txt"], "--classifier", "charon", "--sample_id", "s",
                             "--ref_bed", REF_BED, "--min_blast_cov", "50", "--min_blast_pident", "70",
-                            "--read_quals", files["quals.tsv"], "--min_eval_qual", "10", "-p", "s_charon", *extra],
+                            *quals_args, "--min_eval_qual", "10", "-p", "s_charon", *extra],
                            cwd=tmp, check=True, capture_output=True)
             with open(os.path.join(tmp, "s_charon_summary.csv")) as f:
                 return next(csv.DictReader(f))
@@ -197,6 +240,19 @@ class EndToEnd(unittest.TestCase):
         self.assertEqual(summary["num_leak_tier3_charon"], "1")
         self.assertEqual(summary["num_leak_tier4_charon"], "")
         self.assertEqual(summary["prop_searched_leak_tier4_charon"], "")
+
+    def test_input_read_missing_from_output(self):
+        summary = self.run_evaluate("--no_host_mapping", "--blast_nonhuman", extra_quals="lost\t500\t25\n")
+        self.assertEqual(summary["num_reads_charon"], "5")
+        self.assertEqual(summary["num_missing_charon"], "1")
+        self.assertEqual(summary["num_missing_pass_charon"], "1")
+        self.assertEqual(summary["num_reads_pass_charon"], "4")
+
+    def test_pass_columns_written_without_read_qualities(self):
+        summary = self.run_evaluate("--no_host_mapping", "--blast_nonhuman", use_quals=False)
+        self.assertEqual(summary["num_reads_charon"], "4")
+        self.assertEqual(summary["num_leak_tier2_pass_charon"], "")
+        self.assertEqual(summary["leaks_per_million_tier2_pass_charon"], "")
 
     def test_empty_host_sample(self):
         # host mapping on, but the random sample of host reads came out empty: nothing was evaluated

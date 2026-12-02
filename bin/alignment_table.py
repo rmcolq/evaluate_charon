@@ -5,15 +5,18 @@ unclassified reads) can be compared with the ones which were."""
 import argparse
 import sys
 
-from evaluate import load_map_info_from_sam
+import evaluate
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--sam", required=True, help="SAM file from minimap2")
+    parser.add_argument("--ref_bed", required=True, help="BED file of the human contigs of the reference, as for evaluate.py")
     parser.add_argument("--out", required=True, help="output CSV (gzipped if it ends in .gz)")
     args = parser.parse_args()
-    df = load_map_info_from_sam(args.sam)
+    # ref_name (chr1..chrY, chrM, EBV or non-human) comes from the human contigs
+    evaluate.human_contigs.update(evaluate.load_ref_bed(args.ref_bed))
+    df = evaluate.load_map_info_from_sam(args.sam)
     df.to_csv(args.out, index=False)
     sys.stderr.write(f"Wrote {df.shape[0]} reads to {args.out}\n")
 

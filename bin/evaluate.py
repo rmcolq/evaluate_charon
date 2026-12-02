@@ -63,18 +63,21 @@ def load_map_info_from_sam(sam):
     sys.stderr.write("LOAD MAP INFO FROM: " + sam + "\n")
     if (os.path.getsize(sam) > 0):
         # supplementary alignments (the other pieces of a read which maps in parts, e.g. a chimera) are not
-        # reported as the read's mapping, but are counted: how many there are and how much of the read they cover
+        # reported as the read's mapping, but are counted: how many there are and how much of the read they cover.
+        # They are kept per mate (flags 0x40 / 0x80; 0 for a single-end read), so that a pair's aligned fraction only
+        # adds the pieces of the mate it is described by.
         supplementary = defaultdict(lambda: [0, 0])
         in_file = open(sam, 'r')
         in_sam = Reader(in_file)
         for x in in_sam:
             read_id, status, ref, pos, ref_coords, mapped_length = x.qname, x.flag, x.rname, x.pos, x.coords, len(x)
+            mate = status & 0xC0
             # skip unmapped (0x4), secondary (0x100) and supplementary (0x800) alignments. For single-end reads
             # that leaves flags 0 and 16, as before; for pairs it keeps the primary alignment of each mate.
             if status & 0x800 and not status & 0x104:
                 supp_aligned = cigar_summary(x.cigar)[2]
-                supplementary[read_id][0] += 1
-                supplementary[read_id][1] += supp_aligned
+                supplementary[(read_id, mate)][0] += 1
+                supplementary[(read_id, mate)][1] += supp_aligned
                 continue
             if status & 0x904:
                 continue
@@ -90,6 +93,7 @@ def load_map_info_from_sam(sam):
             # reverse strand alignment runs the other way)
             entry["query_start"] = clip_right if status & 0x10 else clip_left
             entry["query_end"] = entry["query_start"] + aligned
+            entry["_mate"] = mate
             if read_id in best:
                 other = best[read_id]
                 if entry["mapped_length"] > other["mapped_length"]:
@@ -101,8 +105,9 @@ def load_map_info_from_sam(sam):
                 best[read_id] = entry
             if len(best) % 10000 == 0:
                 sys.stderr.write("Processed " + str(len(best)) + "\n")
+        in_file.close()
         for read_id, entry in best.items():
-            n_supp, supp_aligned = supplementary.get(read_id, (0, 0))
+            n_supp, supp_aligned = supplementary.get((read_id, entry.pop("_mate")), (0, 0))
             entry["n_supplementary"] = n_supp
             entry["supp_aligned_length"] = supp_aligned
             entry["total_aligned_prop"] = (entry["query_end"] - entry["query_start"] + supp_aligned) / entry["seq_length"]
@@ -391,9 +396,10 @@ def add_microbial_counts_to_summary(df, summary, classifier, prefix, microbial_m
     if not microbial_mapped:
         # Microbial reads were not mapped or BLASTed (--evaluate_microbial off), so there is no result to report:
         # every microbial read would show as unmapped. Leave the mapping columns empty instead of reporting that.
-        for name in ["unmapped", "map_ebv", "map_host", "map_host_verified"]:
+        for name in ["unmapped", "map_ebv", "map_host"]:
             summary[f"num_microbial_{name}_{classifier}"] = None
             summary[f"prop_microbial_{name}_{classifier}"] = None
+        summary[f"num_microbial_map_host_blast_failed_{classifier}"] = None
         empty = df_microbial.iloc[0:0]
         empty.to_csv(Path(f"{prefix}_microbial_data.csv"), index=False)
         return empty
@@ -409,22 +415,15 @@ def add_microbial_counts_to_summary(df, summary, classifier, prefix, microbial_m
     microbial_host_df = df_microbial[is_human_ref(df_microbial["ref"])]
     summary[f"num_microbial_map_host_{classifier}"] = microbial_host_df.shape[0]
 
-    microbial_host_verified_df = microbial_host_df[microbial_host_df["blast_human"]==True]
-    summary[f"num_microbial_map_host_verified_{classifier}"] = microbial_host_verified_df.shape[0]
-    # reads whose BLAST search could not be completed: they are not verified, but not shown to be non-human either
+    # reads whose BLAST search could not be completed: not shown to be human, but not shown to be non-human either.
+    # (BLAST confirmation of a human hit is leak tier 3, with its coverage and identity thresholds.)
     blast_failed = microbial_host_df["blast_failed"].fillna(False).astype(bool) if "blast_failed" in microbial_host_df else pd.Series(False, index=microbial_host_df.index)
     summary[f"num_microbial_map_host_blast_failed_{classifier}"] = int(blast_failed.sum())
 
-    if microbial_total > 0:
-        summary[f"prop_microbial_unmapped_{classifier}"] = summary[f"num_microbial_unmapped_{classifier}"]/microbial_total
-        summary[f"prop_microbial_map_ebv_{classifier}"] = summary[f"num_microbial_map_ebv_{classifier}"]/microbial_total
-        summary[f"prop_microbial_map_host_{classifier}"] = summary[f"num_microbial_map_host_{classifier}"]/microbial_total
-        summary[f"prop_microbial_map_host_verified_{classifier}"] = summary[f"num_microbial_map_host_verified_{classifier}"]/microbial_total
-    else:
-        summary[f"prop_microbial_unmapped_{classifier}"] = 0
-        summary[f"prop_microbial_map_ebv_{classifier}"] = 0
-        summary[f"prop_microbial_map_host_{classifier}"] = 0
-        summary[f"prop_microbial_map_host_verified_{classifier}"] = 0
+    # of the reads the method kept; undefined when it kept none
+    for name in ["unmapped", "map_ebv", "map_host"]:
+        summary[f"prop_microbial_{name}_{classifier}"] = \
+            summary[f"num_microbial_{name}_{classifier}"] / microbial_total if microbial_total else None
 
     data_file = Path(f"{prefix}_microbial_data.csv")
     microbial_host_df.to_csv(data_file, index=False)
@@ -503,12 +502,15 @@ def add_read_quals(df, quals):
 def passes_eval_filter(df, min_qual, min_length):
     return (df["read_mean_q"] >= min_qual) & (df["read_length"] >= min_length)
 
-def add_counts_view(df, summary, classifier, num_reads, suffix="", microbial_mapped=True, nonhuman_searched=True):
+def add_counts_view(df, summary, classifier, num_reads, num_missing, suffix="", microbial_mapped=True,
+                    nonhuman_searched=True):
     """Counts, proportions and leak rates of one view of the reads: all of them (suffix "") or those passing the
     evaluation filter (suffix "_pass"). Every proportion and rate of a view has the same denominator, num_reads: every
-    input read in the view, including those a method filtered out before classifying (Charon's F reads, which count as
-    not leaked). Column names are <name><suffix>_<classifier>. Tiers 2-4 are left empty without microbial mapping, and
-    tier 4 without the non-human BLAST search (--blast_nonhuman false), as they were not assessed."""
+    input read in the view, whatever the method did with it, including those it filtered out before classifying
+    (Charon's F reads) and any missing from its output (num_missing), which count as not leaked. Then
+    num_reads = num_host + num_microbial + num_unclassified + num_filtered + num_missing. Column names are
+    <name><suffix>_<classifier>. Tiers 2-4 are left empty without microbial mapping, and tier 4 without the non-human
+    BLAST search (--blast_nonhuman false), as they were not assessed."""
     def col(name):
         return f"{name}{suffix}_{classifier}"
 
@@ -518,13 +520,14 @@ def add_counts_view(df, summary, classifier, num_reads, suffix="", microbial_map
         "num_microbial": int(((status == "C") & (classification == "microbial")).sum()),
         "num_unclassified": int((status == "U").sum()),
         "num_filtered": int((status == "F").sum()),
+        "num_missing": num_missing,
     }
     summary[col("num_reads")] = num_reads
     for name, n in counts.items():
         summary[col(name)] = n
-    summary[col("num_not_filtered")] = num_reads - counts["num_filtered"]
+    summary[col("num_not_filtered")] = counts["num_host"] + counts["num_microbial"] + counts["num_unclassified"]
     denominator = max(num_reads, 1)
-    for name in ["host", "microbial", "unclassified", "filtered"]:
+    for name in ["host", "microbial", "unclassified", "filtered", "missing"]:
         summary[col(f"prop_{name}")] = counts[f"num_{name}"] / denominator
 
     # leak tiers; each tier is a subset of the one above. The microbial reads are the reads a method keeps.
@@ -563,8 +566,17 @@ def generate_summary(df, prefix, classifier, quals, min_qual, min_length, host_m
     sys.stderr.write("GENERATE SUMMARY\n")
     summary = {}
 
-    add_counts_view(df, summary, classifier, df.shape[0], microbial_mapped=microbial_mapped,
+    # The input reads (read_qualities.py) are the denominator, the same for every method; reads absent from a method's
+    # output count as missing. Without the table, the reads in the method's output are all there is to go on.
+    reported = set(df["read_id"])
+    if quals is not None:
+        num_reads, num_missing = quals.shape[0], int((~quals["read_id"].isin(reported)).sum())
+    else:
+        num_reads, num_missing = df.shape[0], 0
+    add_counts_view(df, summary, classifier, num_reads, num_missing, microbial_mapped=microbial_mapped,
                     nonhuman_searched=nonhuman_searched)
+    if num_missing:
+        sys.stderr.write(f"WARNING: {num_missing} input reads are missing from the output of {classifier}\n")
     if microbial_mapped and not summary[f"blast_complete_{classifier}"]:
         sys.stderr.write(f"WARNING: {summary[f'num_tier2_blast_searched_{classifier}']} of "
                          f"{summary[f'num_leak_tier2_{classifier}']} tier 2 reads of {classifier} were BLAST searched, so "
@@ -573,10 +585,14 @@ def generate_summary(df, prefix, classifier, quals, min_qual, min_length, host_m
     summary["eval_min_qual"] = min_qual
     summary["eval_min_length"] = min_length
     if quals is None:
-        summary[f"num_reads_pass_{classifier}"] = None
+        # no read qualities: the _pass view is not available, but its columns are written (empty) all the same
+        for key in [k for k in summary if k.endswith(f"_{classifier}")]:
+            summary[key[:-len(f"_{classifier}")] + f"_pass_{classifier}"] = None
     else:
         passing = df[passes_eval_filter(df, min_qual, min_length)]
-        add_counts_view(passing, summary, classifier, int(passes_eval_filter(quals, min_qual, min_length).sum()),
+        passing_quals = quals[passes_eval_filter(quals, min_qual, min_length)]
+        add_counts_view(passing, summary, classifier, passing_quals.shape[0],
+                        int((~passing_quals["read_id"].isin(reported)).sum()),
                         suffix="_pass", microbial_mapped=microbial_mapped, nonhuman_searched=nonhuman_searched)
 
     add_host_counts_to_summary(df, summary, classifier, prefix, host_mapped)

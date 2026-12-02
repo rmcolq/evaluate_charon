@@ -41,7 +41,7 @@ process run_charon {
     label "process_long"
     cpus { 6 * task.attempt }
     memory { charon_memory(db, task.attempt) }
-    tag "${unique_id}"
+    tag "${unique_id} ${name}"
     container params.charon_container
     maxForks 4
 
@@ -76,7 +76,7 @@ process extract_unclassified_reads {
 
     label "process_low"
     label "error_ignore"
-    tag "${unique_id}"
+    tag "${unique_id} ${name}"
     container "community.wave.seqera.io/library/samtools:1.21--1929a413d00e1d7a"
 
     input:
@@ -132,7 +132,7 @@ workflow charon {
             unclassified = extract_unclassified_reads.out
             if ( params.map_unclassified ) {
                 minimap2_unclassified(unclassified, refs)
-                alignment_table(minimap2_unclassified.out)
+                alignment_table(minimap2_unclassified.out, file(resolve_path(params.ref_bed), type: "file", checkIfExists: true))
             }
         } else {
             unclassified = channel.empty()

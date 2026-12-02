@@ -21,7 +21,7 @@ process download_deacon_index {
 process run_deacon {
 
     label "process_medium"
-    tag "${unique_id}"
+    tag "${unique_id} ${name}"
     container 'community.wave.seqera.io/library/deacon:0.20.0--903cc7096f1e9938'
     maxForks 2
 

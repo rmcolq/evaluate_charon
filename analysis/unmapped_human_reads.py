@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
 """Human reads that a classifier called microbial but that do not map to the reference, so the leak tiers never BLAST
 them: extract them for a BLAST search (main.nf --fasta_csv), then score what BLAST found. Needs a truth table, so it suits
-the Hall et al. metagenomes. Standard library only.
+the Hall et al. metagenomes.
 
-  extract: reads with truth "human", called microbial and unmapped in each <sample>_<classifier>_leaks.csv.gz
-           -> <outdir>/<classifier>.fasta and <outdir>/queries.csv (the --fasta_csv for main.nf)
+  extract: reads with truth "human", called microbial and unmapped in each <sample>_<classifier>_leaks table
+           (.parquet or .csv.gz) -> <outdir>/<classifier>.fasta and <outdir>/queries.csv (the --fasta_csv for main.nf)
   score:   for each <sample>.<classifier>.results_blastn.txt, how many of those reads have a human hit passing the tier 3
            coverage and identity thresholds, and how many of those pass tier 4 (human bitscore >= ratio x non-human)
 
-  unmapped_human_reads.py extract --leaks run/artificial_ont/artificial_ont_*_leaks.csv.gz \\
+  unmapped_human_reads.py extract --leaks run/artificial_ont/artificial_ont_*_leaks.parquet \\
       --truth read2truth.ont.tsv --fastq all.ont.fq.gz --sample unmapped_human --outdir unmapped_human
   nextflow run main.nf -profile docker --fasta_csv unmapped_human/queries.csv --blast_db /db/blast/core_nt \\
       --blast_human_db /db/blast/human_genome --read_type ont --outdir unmapped_human/blast_out
@@ -16,12 +16,11 @@ the Hall et al. metagenomes. Standard library only.
       --read_type ont
 """
 import argparse
-import csv
 import gzip
 import os
 import sys
 
-csv.field_size_limit(sys.maxsize)
+from tables import read_table
 
 
 def open_text(path):
@@ -38,18 +37,16 @@ def extract(args):
     wanted = {}  # read id -> classifiers
     classifiers = []
     for path in args.leaks:
-        classifier = None
-        n = 0
-        with open_text(path) as f:
-            for row in csv.DictReader(f):
-                classifier = classifier or row["classifier"]
-                if row["classification"] == "microbial" and row["unmapped"] == "True" and row["read_id"] in human:
-                    wanted.setdefault(row["read_id"], []).append(classifier)
-                    n += 1
-        if classifier is None:
+        df = read_table(path, columns=["read_id", "classifier", "classification", "unmapped"])
+        if df.empty:
             continue
+        classifier = str(df["classifier"].iloc[0])
+        unmapped = df["unmapped"].astype(str).str.lower() == "true"
+        hits = df[(df["classification"] == "microbial") & unmapped & df["read_id"].astype(str).isin(human)]
+        for read_id in hits["read_id"].astype(str):
+            wanted.setdefault(read_id, []).append(classifier)
         classifiers.append(classifier)
-        print(f"{classifier}: {n} human reads called microbial and unmapped", file=sys.stderr)
+        print(f"{classifier}: {len(hits)} human reads called microbial and unmapped", file=sys.stderr)
     os.makedirs(args.outdir, exist_ok=True)
     outs = {c: open(os.path.join(args.outdir, f"{c}.fasta"), "w") for c in classifiers}
     found = set()
@@ -108,16 +105,16 @@ def score(args):
         t3 = [r for r in reads.values() if "human" in r and r["human"][1] >= min_cov and r["human"][2] >= min_pident]
         t4 = [r for r in t3 if "nonhuman" not in r or r["human"][0] >= args.bitscore_ratio * r["nonhuman"][0]]
         print("\t".join(map(str, [os.path.basename(path), n, failed, any_hit, human_hit, len(t3), len(t4)])))
-    print(f"(reads: with any result line; tier3_like: best human hit >= {min_cov}% coverage and {min_pident}% identity; "
-          f"tier4_like: and human bitscore >= {args.bitscore_ratio} x best non-human. Reads with no hit at all have no "
-          f"result line, so compare with the counts from extract.)", file=sys.stderr)
+    print(f"(reads: searched or failed; tier3_like: best human hit >= {min_cov}% coverage and {min_pident}% identity; "
+          f"tier4_like: and human bitscore >= {args.bitscore_ratio} x best non-human. A searched read with no hit at all "
+          f"counts in reads but not any_hit.)", file=sys.stderr)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = parser.add_subparsers(dest="command", required=True)
     e = sub.add_parser("extract")
-    e.add_argument("--leaks", nargs="+", required=True, help="<sample>_<classifier>_leaks.csv(.gz) files")
+    e.add_argument("--leaks", nargs="+", required=True, help="<sample>_<classifier>_leaks.parquet (or .csv.gz) files")
     e.add_argument("--truth", required=True, help="read2truth TSV: read id, source ('human' for human reads)")
     e.add_argument("--fastq", nargs="+", required=True, help="FASTQ files (optionally gzipped) holding the reads, e.g. the sample's input")
     e.add_argument("--sample", default="unmapped_human", help="sample name for the BLAST run")

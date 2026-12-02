@@ -218,7 +218,7 @@ workflow mapping_index {
 process minimap2_microbial {
 
     label "process_medium"
-    tag "${unique_id}"
+    tag "${unique_id} ${method}"
     container "community.wave.seqera.io/library/minimap2:2.28--78db3d0b6e5cb797"
     publishDir path: { "${params.outdir}/${unique_id}/mapped/" }, mode: 'copy', pattern: "*.sam"
 
@@ -244,7 +244,7 @@ process minimap2_microbial {
 process collect_classifications {
 
     label "process_low"
-    tag "${unique_id}"
+    tag "${unique_id} ${method}"
     container "community.wave.seqera.io/library/samtools:1.21--1929a413d00e1d7a"
     publishDir path: { "${params.outdir}/${unique_id}/" }, mode: 'copy', pattern: "*.out"
 
@@ -268,7 +268,7 @@ process collect_classifications {
 process sample_host_reads {
 
     label "process_single"
-    tag "${unique_id}"
+    tag "${unique_id} ${method}"
     container "quay.io/biocontainers/seqkit:2.14.0--hb192632_0"
 
     input:
@@ -289,7 +289,7 @@ process sample_host_reads {
 process minimap2_host {
 
     label "process_medium"
-    tag "${unique_id}"
+    tag "${unique_id} ${method}"
 
     container "community.wave.seqera.io/library/minimap2:2.28--78db3d0b6e5cb797"
 
@@ -335,7 +335,7 @@ workflow map_host {
 process extract_microbial_host_hits {
 
     label "process_single"
-    tag "${unique_id}"
+    tag "${unique_id} ${method}"
     container "community.wave.seqera.io/library/samtools:1.21--1929a413d00e1d7a"
 
     input:
@@ -370,7 +370,7 @@ process minimap2_unclassified {
 
     label "process_medium"
     label "error_ignore"
-    tag "${unique_id}"
+    tag "${unique_id} ${method}"
     container "community.wave.seqera.io/library/minimap2:2.28--78db3d0b6e5cb797"
     publishDir path: { "${params.outdir}/${unique_id}/mapped/" }, mode: 'copy', pattern: "*.sam"
 
@@ -389,17 +389,18 @@ process alignment_table {
 
     label "process_low"
     label "error_ignore"
-    tag "${unique_id}"
+    tag "${unique_id} ${method}"
     container 'community.wave.seqera.io/library/simplesam_numpy_pandas_pip_taxoniq:3af1649bdaf86fca'
     publishDir path: { "${params.outdir}/${unique_id}/" }, mode: 'copy'
 
     input:
         tuple val(unique_id), val(method), path(sam)
+        path ref_bed
     output:
         path "${unique_id}_${method}_unclassified_alignments.csv.gz"
     script:
         """
-        alignment_table.py --sam ${sam} --out "${unique_id}_${method}_unclassified_alignments.csv.gz"
+        alignment_table.py --sam ${sam} --ref_bed ${ref_bed} --out "${unique_id}_${method}_unclassified_alignments.csv.gz"
         """
 }
 
@@ -407,7 +408,7 @@ process publish_reads {
 
     label "process_single"
     label "error_ignore"
-    tag "${unique_id}"
+    tag "${unique_id} ${method}"
     publishDir path: { "${params.outdir}/${unique_id}/reads/" }, mode: 'copy'
 
     input:
@@ -456,7 +457,7 @@ process read_qualities {
 process evaluate_summary {
 
     label "process_low"
-    tag "${unique_id}"
+    tag "${unique_id} ${classifier}"
     container 'community.wave.seqera.io/library/simplesam_numpy_pandas_pip_taxoniq:3af1649bdaf86fca'
     publishDir path: { "${params.outdir}/${unique_id}/" }, mode: 'copy'
 
