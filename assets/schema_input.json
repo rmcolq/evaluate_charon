@@ -2,7 +2,7 @@
     "$schema": "https://json-schema.org/draft/2020-12/schema",
     "$id": "https://raw.githubusercontent.com/rmcolq/evaluate_charon/main/assets/schema_input.json",
     "title": "evaluate_charon samplesheet (--input)",
-    "description": "One row per sample: FASTQ (fastq_1, and fastq_2 for read pairs) or a BAM/CRAM (bam, with paired true if it holds read pairs). Other columns are allowed and ignored.",
+    "description": "One row per sample: FASTQ (fastq_1, and fastq_2 for read pairs) or a BAM/CRAM (bam, with paired true if it holds read pairs). The pipeline reads the first six columns by position (sample_id to shuffle), so new columns go after them. The metadata columns of the HPRC manifests are declared, without a type, so they are not reported as unidentified; any other column is allowed but reported.",
     "type": "array",
     "items": {
         "type": "object",
@@ -36,7 +36,24 @@
                 "type": "boolean",
                 "default": false,
                 "description": "Shuffle the reads before classifying (for FASTQ grouped by source, as Charon fits its model on the first reads)"
-            }
+            },
+            "population": {"description": "Metadata of the HPRC manifests, ignored by the pipeline"},
+            "population_description": {"description": "Metadata, ignored"},
+            "superpopulation": {"description": "Metadata, ignored"},
+            "country_or_region": {"description": "Metadata, ignored"},
+            "hprc_release1": {"description": "Metadata, ignored"},
+            "filename": {"description": "Metadata, ignored"},
+            "size_gb": {"description": "Metadata, ignored"},
+            "total_gbp": {"description": "Metadata, ignored"},
+            "coverage": {"description": "Metadata, ignored"},
+            "whales": {"description": "Metadata, ignored"},
+            "basecaller": {"description": "Metadata, ignored"},
+            "basecaller_version": {"description": "Metadata, ignored"},
+            "instrument": {"description": "Metadata, ignored"},
+            "accession": {"description": "Metadata, ignored"},
+            "project": {"description": "Metadata, ignored"},
+            "format": {"description": "Metadata, ignored"},
+            "cram_reference": {"description": "Metadata, ignored (give the reference with --cram_ref)"}
         },
         "required": ["sample_id"],
         "oneOf": [
