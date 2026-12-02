@@ -45,26 +45,36 @@ reference to find mistakes, and confirms human reads left among the microbial ca
 
    Without `--blast_db`, BLAST runs remotely at NCBI, which is slow and sends your reads to NCBI.
 
-Any path option (`--refs`, `--db`, a CSV's reads) can also be a URL: it is downloaded once into `--store_dir`.
+Any path option (`--refs`, `--db`) can also be a URL: it is downloaded once into `--store_dir`. So can the samplesheet's
+reads with `--keep_downloads true`; otherwise they are staged in the work directory.
 
 ## Quick run
 
 ```bash
 nextflow run main.nf -profile docker \
-  --fastq reads.fq.gz --unique_id my_sample --read_type ont \
+  --input samples.csv --read_type ont \
   --charon true --deacon true --nohuman true \
   --evaluate_host true --evaluate_microbial true \
   --blast_db /db/blast/core_nt --store_dir $PWD/store_dir --outdir results
 ```
 
-Input, one of:
+`--input` is a samplesheet (CSV with a header), one row per sample. Other columns are allowed and ignored.
 
-| Option | Input |
+| Column | |
 | --- | --- |
-| `--fastq` (and `--fastq2` for a pair) | one sample; `--unique_id` names it |
-| `--fastq_csv` | `sample_id,fastq_1,fastq_2` (`fastq_2` empty for single-end reads), plus an optional `shuffle` column: `true` shuffles that sample's reads first |
-| `--bam_csv` | `sample_id,filepath` of BAM/CRAM files; add `--paired true` for read pairs and `--cram_ref` for CRAMs |
-| `--fastq_dir` | one single-end FASTQ per sample |
+| `sample_id` | names the sample in all outputs |
+| `fastq_1`, `fastq_2` | the reads: one FASTQ, or two for read pairs |
+| `bam` | instead of FASTQ, a BAM or CRAM (converted to FASTQ; give `--cram_ref` for a CRAM without an embedded reference) |
+| `paired` | `true` for a `bam` that holds read pairs (FASTQ pairs need no flag) |
+| `shuffle` | `true` shuffles that sample's reads first |
+
+```
+sample_id,fastq_1,fastq_2,shuffle
+my_sample,reads.fq.gz,,
+my_pairs,reads_R1.fq.gz,reads_R2.fq.gz,
+```
+
+All samples of a run must be single-end or all paired. Paths can be local, `s3://` or URLs.
 
 Main options:
 
@@ -125,22 +135,22 @@ The reads come from these Zenodo records:
 | Simulated, nanopore | [8339789](https://zenodo.org/records/8339789) | `metagenome.ont.fq.gz` |
 | Artificial, both | [10472796](https://zenodo.org/records/10472796) | `all_1.illumina.fq.gz`, `all_2.illumina.fq.gz`, `all.ont.fq.gz`, `read2truth.{illumina,ont}.tsv` |
 
-Add `shuffle=true` to your own `--fastq_csv` rows to shuffle other
-read files the same way.
+Set `shuffle` to `true` in your own samplesheet rows to shuffle other read files the same way.
 
 **Human samples (HPRC).** `manifests/human_nanopore.csv` (and a 10-sample `human_nanopore_mini.csv`) and
-`manifests/human_illumina_paired.csv` list public HPRC reads on S3. They are HPRC release 2 samples chosen so that none of
+`manifests/human_illumina_paired.csv` list public HPRC reads on S3 (the `bam` column; the Illumina CRAMs have
+`paired` set to `true`). They are HPRC release 2 samples chosen so that none of
 their assemblies is in the Charon index: the indexes are built from the
 [charon-index-build](https://github.com/rmcolq/charon-index-build) manifests (`manifests/<profile>/human_assemblies.tsv`),
 which leave these samples out. Reads from a sample whose assembly is in the index would test recall of sequence the
 index already holds, not of unseen human genomes.
 
 ```bash
-nextflow run main.nf -profile docker --bam_csv manifests/human_nanopore_mini.csv --s3_anonymous true \
+nextflow run main.nf -profile docker --input manifests/human_nanopore_mini.csv --s3_anonymous true \
   --read_type ont --charon true --deacon true --deacon_sensitive true --nohuman true \
   --evaluate_host true --evaluate_microbial true --blast_db /db/blast/core_nt --store_dir $PWD/store_dir --outdir results/hprc_ont
 
-nextflow run main.nf -profile docker --bam_csv manifests/human_illumina_paired.csv --paired true --s3_anonymous true \
+nextflow run main.nf -profile docker --input manifests/human_illumina_paired.csv --s3_anonymous true \
   --cram_ref GRCh38_full_analysis_set_plus_decoy_hla.fa --read_type illumina \
   --charon true --deacon true --deacon_sensitive true --nohuman true \
   --evaluate_host true --evaluate_microbial true --blast_db /db/blast/core_nt --store_dir $PWD/store_dir --outdir results/hprc_illumina

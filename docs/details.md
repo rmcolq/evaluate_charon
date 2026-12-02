@@ -4,15 +4,15 @@ Details behind the options and outputs in the [README](../README.md).
 
 ## Paired reads (Illumina)
 
-Give paired input, one of:
+Give paired input in the `--input` samplesheet, one of:
 
-| Input | Option |
+| Input | Samplesheet columns |
 | --- | --- |
-| BAM/CRAM of read pairs (e.g. 1000 Genomes high-coverage CRAM) | `--bam_csv` (`sample_id,filepath`) with `--paired true`, plus `--cram_ref <reference.fa>` for a CRAM |
-| FASTQ pairs | `--fastq_csv` (`sample_id,fastq_1,fastq_2`), or `--fastq` with `--fastq2` (and `--unique_id`; default the first file's name) |
+| BAM/CRAM of read pairs (e.g. 1000 Genomes high-coverage CRAM) | `bam`, with `paired` set to `true`, plus `--cram_ref <reference.fa>` for a CRAM |
+| FASTQ pairs | `fastq_1` and `fastq_2` |
 
-FASTQ pairs are recognised as pairs without `--paired`; a BAM/CRAM needs it, because the file does not say whether it
-holds pairs.
+FASTQ pairs are recognised as pairs by their second file; a BAM/CRAM needs `paired`, because the file does not say whether
+it holds pairs.
 
 A BAM/CRAM is converted to R1/R2 FASTQ (primary alignments, reads without a mate dropped). Paths can be local or
 `s3://`. Each pair travels through the pipeline as one item: charon, deacon and nohuman take both files and call
@@ -21,7 +21,10 @@ preset, so paired and `--read_type illumina` runs build and keep their own). `--
 that many of the reads each method calls host are sampled at random (`seqkit sample`, seed `--shuffle_seed`, the same
 pairs from both files) and mapped. In
 the evaluation a pair is described by its longer alignment, and `mates_mapped` records how many mates mapped.
-Mixed paired and single-end input in one run is not supported, and `--fastq_dir` does not take pairs.
+Mixed paired and single-end input in one run is not supported. For BLAST, both mates of a pair with an alignment in the
+human regions are searched (taken from the reads the method kept), whether or not the other mate mapped.
+
+The versions of the tools that ran are written to `<outdir>/pipeline_info/<date>/software_versions.yml`.
 
 ## Build and store minimap2 index of the reference
 
@@ -120,8 +123,8 @@ read with both mates' bases. Every read's `read_length` and `read_mean_q` are al
 
 BLAST searches the reads which were called microbial and map to the human reference (`modules/blast.nf`, which takes any
 number of FASTA files). Reads which do not map to the reference at all are not searched, so a human read that
-does not map stays at tier 1. `blast_fasta.nf` runs the same BLAST step on FASTA files you choose (`--fasta_csv
-sample,label,fasta`), and `analysis/unmapped_human_reads.py` uses it to check those reads where there is a truth table. With `--blast_db` the search is local: give the database path without extensions, e.g.
+does not map stays at tier 1. With `--fasta_csv sample,label,fasta`, `main.nf` runs only the same BLAST step, on FASTA
+files you choose (`workflows/blast_fasta.nf`), and `analysis/unmapped_human_reads.py` uses it to check those reads where there is a truth table. With `--blast_db` the search is local: give the database path without extensions, e.g.
 `--blast_db /db/blast/core_nt`, or a directory holding a database named after it (`/db/blast/core_nt/core_nt.*`), `core_nt` or `nt`. The taxonomy files (`taxdb.btd`, `taxdb.bti`,
 `taxonomy4blast.sqlite3`) must be in the same directory: the run stops at the start if `taxonomy4blast.sqlite3`, which the
 non-human search needs, is missing, and warns if `taxdb` (organism names) is. `core_nt` is NCBI's default for web BLAST and much smaller than `nt`.

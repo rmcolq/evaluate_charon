@@ -1,0 +1,51 @@
+{
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "$id": "https://raw.githubusercontent.com/rmcolq/evaluate_charon/main/assets/schema_input.json",
+    "title": "evaluate_charon samplesheet (--input)",
+    "description": "One row per sample: FASTQ (fastq_1, and fastq_2 for read pairs) or a BAM/CRAM (bam, with paired true if it holds read pairs). Other columns are allowed and ignored.",
+    "type": "array",
+    "items": {
+        "type": "object",
+        "properties": {
+            "sample_id": {
+                "type": ["string", "integer"],
+                "pattern": "^\\S+$",
+                "errorMessage": "sample_id must be given, without spaces (a number such as 123 is fine)"
+            },
+            "fastq_1": {
+                "type": "string",
+                "pattern": "^\\S+$",
+                "errorMessage": "fastq_1 is a path or URL without spaces"
+            },
+            "fastq_2": {
+                "type": "string",
+                "pattern": "^\\S+$",
+                "errorMessage": "fastq_2 is a path or URL without spaces"
+            },
+            "bam": {
+                "type": "string",
+                "pattern": "^\\S+\\.(bam|cram)$",
+                "errorMessage": "bam is a path or URL of a .bam or .cram file"
+            },
+            "paired": {
+                "type": "boolean",
+                "default": false,
+                "description": "For a bam row: the file holds read pairs"
+            },
+            "shuffle": {
+                "type": "boolean",
+                "default": false,
+                "description": "Shuffle the reads before classifying (for FASTQ grouped by source, as Charon fits its model on the first reads)"
+            }
+        },
+        "required": ["sample_id"],
+        "oneOf": [
+            {"required": ["fastq_1"]},
+            {"required": ["bam"]}
+        ],
+        "dependentRequired": {
+            "fastq_2": ["fastq_1"]
+        }
+    },
+    "uniqueEntries": ["sample_id"]
+}

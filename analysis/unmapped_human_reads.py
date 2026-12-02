@@ -1,16 +1,16 @@
 #!/usr/bin/env python3
 """Human reads that a classifier called microbial but that do not map to the reference, so the leak tiers never BLAST
-them: extract them for a BLAST search (blast_fasta.nf), then score what BLAST found. Needs a truth table, so it suits
+them: extract them for a BLAST search (main.nf --fasta_csv), then score what BLAST found. Needs a truth table, so it suits
 the Hall et al. metagenomes. Standard library only.
 
   extract: reads with truth "human", called microbial and unmapped in each <sample>_<classifier>_leaks.csv.gz
-           -> <outdir>/<classifier>.fasta and <outdir>/queries.csv (the --fasta_csv for blast_fasta.nf)
+           -> <outdir>/<classifier>.fasta and <outdir>/queries.csv (the --fasta_csv for main.nf)
   score:   for each <sample>.<classifier>.results_blastn.txt, how many of those reads have a human hit passing the tier 3
            coverage and identity thresholds, and how many of those pass tier 4 (human bitscore >= ratio x non-human)
 
   unmapped_human_reads.py extract --leaks run/artificial_ont/artificial_ont_*_leaks.csv.gz \\
       --truth read2truth.ont.tsv --fastq all.ont.fq.gz --sample unmapped_human --outdir unmapped_human
-  nextflow run blast_fasta.nf -profile docker --fasta_csv unmapped_human/queries.csv --blast_db /db/blast/core_nt \\
+  nextflow run main.nf -profile docker --fasta_csv unmapped_human/queries.csv --blast_db /db/blast/core_nt \\
       --blast_human_db /db/blast/human_genome --read_type ont --outdir unmapped_human/blast_out
   unmapped_human_reads.py score --results unmapped_human/blast_out/unmapped_human/blast/*.results_blastn.txt \\
       --read_type ont
@@ -123,7 +123,7 @@ def main():
     e.add_argument("--sample", default="unmapped_human", help="sample name for the BLAST run")
     e.add_argument("--outdir", required=True)
     s = sub.add_parser("score")
-    s.add_argument("--results", nargs="+", required=True, help="*.results_blastn.txt from blast_fasta.nf")
+    s.add_argument("--results", nargs="+", required=True, help="*.results_blastn.txt from main.nf --fasta_csv")
     s.add_argument("--read_type", default="ont", choices=["ont", "illumina"])
     s.add_argument("--min_cov", type=float)
     s.add_argument("--min_pident", type=float)

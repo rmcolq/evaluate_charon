@@ -1,12 +1,11 @@
-include { bam_to_fastq } from './modules/utils'
-include { stage_fastq; shuffle_fastq; resolve_path; paired_input; csv_rows } from './modules/utils'
-include { evaluate_dehosting } from './modules/evaluate_dehosting'
+include { bam_to_fastq; stage_fastq; shuffle_fastq; resolve_path; paired_input; input_rows } from './modules/utils'
+include { evaluate_dehosting; enabled_methods } from './modules/evaluate_dehosting'
 include { throttle_samples; release_finished_samples } from './modules/gate'
+include { blast_fasta } from './workflows/blast_fasta'
 
 // Without a declared type, a command-line value is a string (`--charon false` would be true). Defaults are in
 // conf/params.config.
 params {
-    paired: Boolean
     charon: Boolean
     charon_host_only: Boolean
     deacon: Boolean
@@ -25,7 +24,6 @@ params {
     max_cpus: Integer
     shuffle_seed: Integer
     host_eval_reads: Integer
-    chunk_size: Integer
     max_concurrent_samples: Integer
     slot_timeout: Integer
     blast_max_targets: Integer
@@ -43,9 +41,9 @@ params {
     blast_bitscore_ratio: Float
 }
 
-// A --fastq_csv read file. With --keep_downloads a URL is downloaded once into <store_dir>/downloads and kept,
+// A FASTQ of the samplesheet. With --keep_downloads a URL is downloaded once into <store_dir>/downloads and kept,
 // rather than staged in the work directory (where eager cleanup removes it).
-def csv_read(String f) {
+def input_fastq(String f) {
     return file(params.keep_downloads ? resolve_path(f) : f, type: "file", checkIfExists: true)
 }
 
@@ -66,7 +64,7 @@ workflow stage_remote {
     out
 }
 
-// Shuffles the samples in shuffle_ids (the --fastq_csv rows with shuffle=true) and passes the rest through
+// Shuffles the samples in shuffle_ids (the samplesheet rows with shuffle true) and passes the rest through
 workflow shuffle_selected {
     take:
     fastq_ch
@@ -85,71 +83,68 @@ workflow shuffle_selected {
     out
 }
 
-// Leftover slots from a killed run would block this one. Use a separate --slot_dir per concurrent pipeline.
-workflow {
+// The pipeline: every enabled method on every sample of --input, then the evaluation
+workflow evaluate_samples {
     main:
-    if (params.reset_slots) file(params.slot_dir).deleteDir()
-
+    if (!params.input) {
+        error "Give a samplesheet with --input: sample_id, then fastq_1 (and fastq_2 for pairs) or bam (a BAM/CRAM, with paired true if it holds pairs), and optionally shuffle (see README.md)."
+    }
     // without --db / --db_host_only, the prebuilt indexes are fetched from Zenodo
     if (params.charon && !params.db && !(params.charon_index in ["big", "small"])) {
         error "--charon_index must be big or small (the prebuilt index fetched when --db is not given)."
-    }
-
-    // FASTQ pairs are recognised by having a second file; a BAM/CRAM of pairs (--bam_csv) needs --paired
-    if (params.paired && !params.bam_csv) {
-        error "--paired is only for --bam_csv: FASTQ pairs are recognised by their second file (--fastq2, or fastq_2 in --fastq_csv)."
     }
     if (paired_input() && params.read_type != "illumina") {
         log.info "Paired reads are mapped as short reads (the sr preset), whatever --read_type is."
     }
 
-    if (params.bam_csv){
-        channel.fromPath("${params.bam_csv}")
-            .splitCsv( header: true, quote: '"' )
-            .map{ row -> [row.sample_id,file(row.filepath, type: "file", checkIfExists:true)]}
-            .set{ bam_ch }
-        cram_ref = params.cram_ref ? file(resolve_path(params.cram_ref), type: "file", checkIfExists: true) : file("${projectDir}/assets/NO_FILE", checkIfExists: true)
-        throttle_samples(bam_ch)
-        bam_to_fastq(throttle_samples.out, cram_ref)
-        evaluate_dehosting(bam_to_fastq.out)
-        done_ch = evaluate_dehosting.out.done
-    } else if (params.fastq_csv){
-        def rows = csv_rows()
-        def shuffle_ids = rows.findAll{ row -> row.shuffle?.toString()?.toLowerCase() in ["true", "yes", "1"] }
-                              .collect{ row -> row.sample_id.toString() }
-        channel.fromList(rows)
-            .map{ row ->
-                def r1 = csv_read(row.fastq_1)
-                [row.sample_id, row.fastq_2 ? [r1, csv_read(row.fastq_2)] : r1]
-            }
-            .set{ fastq_csv_ch }
-        throttle_samples(fastq_csv_ch)
-        stage_remote(throttle_samples.out)
-        shuffle_selected(stage_remote.out, shuffle_ids)
-        evaluate_dehosting(shuffle_selected.out)
-        done_ch = evaluate_dehosting.out.done
-    } else if (params.fastq_dir){
-        fastq_ch = channel.fromPath("${params.fastq_dir}/*.f*q*", type: "file", checkIfExists: true).map { [it.baseName.replace(".fq","").replace(".fastq",""), it] }
-        throttle_samples(fastq_ch)
-        stage_remote(throttle_samples.out)
-        evaluate_dehosting(stage_remote.out)
-        done_ch = evaluate_dehosting.out.done
-    } else if (params.fastq){
-        fastq = file(params.fastq, type: "file", checkIfExists:true)
-        // a String, as a GString key would not match in joins
-        unique_id = params.unique_id ? params.unique_id.toString() : fastq.name.replaceAll(/\.(fq|fastq)(\.gz)?$/, '')
-        reads = params.fastq2 ? [fastq, file(params.fastq2, type: "file", checkIfExists:true)] : fastq
-        fastq_ch = channel.from([[unique_id, reads]])
-        throttle_samples(fastq_ch)
-        stage_remote(throttle_samples.out)
-        evaluate_dehosting(stage_remote.out)
-        done_ch = evaluate_dehosting.out.done
+    def rows = input_rows()
+    def is_bam = rows.collectEntries{ row -> [row.id, row.bam != null] }
+    def paired = rows.collectEntries{ row -> [row.id, row.paired] }
+    def shuffle_ids = rows.findAll{ row -> row.shuffle }.collect{ row -> row.id }
+
+    channel.fromList(rows)
+        .map{ row ->
+            def reads = row.bam ? file(row.bam, type: "file", checkIfExists: true) :
+                        row.fastq_2 ? [input_fastq(row.fastq_1), input_fastq(row.fastq_2)] : input_fastq(row.fastq_1)
+            [row.id, reads]
+        }
+        .set{ sample_ch }
+    throttle_samples(sample_ch)
+    throttle_samples.out
+        .branch{ id, f ->
+            bam: is_bam[id]
+            fastq: true
+        }
+        .set{ gated }
+
+    // a BAM/CRAM is converted to FASTQ and FASTQ given as URLs are downloaded once; then any sample, whatever its
+    // input, is shuffled if its row asks
+    cram_ref = params.cram_ref ? file(resolve_path(params.cram_ref), type: "file", checkIfExists: true) : file("${projectDir}/assets/NO_FILE", checkIfExists: true)
+    bam_to_fastq(gated.bam.map{ id, bam -> [id, bam, paired[id]] }, cram_ref)
+    stage_remote(gated.fastq)
+    shuffle_selected(bam_to_fastq.out.fastq.mix(stage_remote.out), shuffle_ids)
+
+    evaluate_dehosting(shuffle_selected.out)
+    release_finished_samples(evaluate_dehosting.out.done, enabled_methods().size())
+}
+
+// With --fasta_csv, only the BLAST step on the FASTA files it lists (workflows/blast_fasta.nf); otherwise the pipeline.
+// Leftover slots from a killed run would block this one. Use a separate --slot_dir per concurrent pipeline.
+workflow {
+    main:
+    if (params.reset_slots) file(params.slot_dir).deleteDir()
+
+    if (params.fasta_csv) {
+        blast_fasta()
     } else {
-        error "Please either provide a CSV with --bam_csv (specifying sample_id,filepath), a CSV of FASTQ with --fastq_csv (sample_id,fastq_1[,fastq_2]), a directory of fastq with --fastq_dir (each file for sample) or --fastq (and --fastq2), with --unique_id to name the sample"
+        evaluate_samples()
     }
 
-    n_methods = [params.charon, params.charon_host_only, params.deacon, params.deacon_sensitive, params.nohuman].count{ it }
-    release_finished_samples(done_ch, n_methods)
+    // the version of each tool, as reported by the processes that ran it
+    channel.topic("versions")
+        .map{ process, tool, version -> "${tool}: ${version.toString().trim()}".toString() }
+        .unique()
+        .collectFile(name: "software_versions.yml", storeDir: params.tracedir, newLine: true, sort: true)
 
     onComplete:
     if (params.reset_slots) file(params.slot_dir).deleteDir()

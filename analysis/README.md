@@ -9,7 +9,7 @@ per run (nanopore or illumina).
 | `leak_regions.py` | Positions of microbial-called reads that map to the human reference (from `<sample>/mapped/*.microbial.sam`): per-read, per-locus, per-bin tables and a summary. |
 | `compare_common.py` | Host / microbial / unclassified calls on the reads every classifier processed, with 95% Wilson intervals. Reports reads Charon filtered out (below its min quality / length) separately. |
 | `plot_leak_ideogram.py` | One figure per chromosome (chr1-22, X, Y, M) and a PDF: repeat-content and gene tracks, CenSat/rDNA and segdups, then a read-density heatmap per classifier. Also writes `enrichment.tsv`. |
-| `unmapped_human_reads.py` | Where there is a truth table (Hall et al.): `extract` writes the truly human reads each classifier called microbial that do not map to the reference (so BLAST never saw them) as FASTA, with a `--fasta_csv` for `blast_fasta.nf`; `score` counts how many of them BLAST then finds human (tier 3 and tier 4 thresholds). See its `--help`. |
+| `unmapped_human_reads.py` | Where there is a truth table (Hall et al.): `extract` writes the truly human reads each classifier called microbial that do not map to the reference (so BLAST never saw them) as FASTA, with a `--fasta_csv` for `main.nf` (which then runs only the BLAST step); `score` counts how many of them BLAST then finds human (tier 3 and tier 4 thresholds). See its `--help`. |
 | `plot_leak_by_chromosome.py` | Leaked reads per chromosome for each classifier, raw and per 100 Mb, with a chi-square test against length-proportional spread. |
 
 ```
