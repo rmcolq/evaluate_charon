@@ -215,14 +215,18 @@ Charon's own defaults apply, which differ for single-end and paired reads. `--ch
 
 `--charon_host_only` runs charon again with an index of the host only (`--db_host_only`, by default the prebuilt
 `charon_big_host_only` index for `--read_type`, fetched from Zenodo), and it is named `charon_host_only` in all outputs.
-From Charon v1.1.9 (the default `--charon_container`) a read is called host, called not host (`non_host`, only when the
-evidence supports it; these are the reads kept and counted as microbial), or left unclassified, as with the full index.
-Up to v1.1.8 every read not called host was unclassified and kept, so all of them counted as microbial; `evaluate.py`
-recognises which kind of output it has.
+From Charon v1.1.9 a read is called host, called not host (`non_host`, only when the evidence supports it; these are
+the reads kept and counted as microbial), or left unclassified, as with the full index. Up to v1.1.8 every read not
+called host was unclassified and kept; `evaluate.py` reads only the v1.1.9 form, so the pipeline needs v1.1.9 or later.
 
 Charon v1.1.9 also measures a read's mean quality as the Phred score of its mean error probability (the same as
 `--min_eval_qual`), with a default `--min_quality` of 7; earlier versions took the arithmetic mean of the Phred scores
-(default minimum 15), about 14 higher on nanopore reads, so their quality columns are not comparable. It uses the same charon image
-as the normal run, set with `--charon_container`.
+(default minimum 15), about 14 higher on nanopore reads, so their quality columns are not comparable.
+
+The default `--charon_container` is v1.2.0, which adds a low-complexity guard: a read with gzip compression below
+`--low_complexity_compression` (0.25; 0.3 for pairs) is called non-host only if at least `--low_complexity_unique_prop`
+(0.3) of its k-mers are unique to the non-host category, and is otherwise left unclassified. It catches long AT-rich human
+repeats that were called microbial. Give those options in `--charon_args` to change them (`--low_complexity_compression 0`
+for the v1.1.9 behaviour). The host-only run uses the same image, and the guard does not apply to it.
 The host-only index should be built from the same host sequences and k-mer settings as the full index, so that the only difference
 between the two is the microbial category.

@@ -25,8 +25,8 @@ reference to find mistakes, and confirms human reads left among the microbial ca
    `--charon_index` size (`big`, the default, or `small`) for `--read_type`, and for `--charon_host_only` the big
    host-only index. `charon fetch` decompresses and md5-checks it, and it is kept in `<store_dir>/charon_indexes` for
    later runs. It follows each record to its latest version; `--charon_index_record <record>` pins one. The prebuilt
-   indexes were built with Charon v1.1.7 (from charon-index-build v1.0.0); `charon fetch` needs v1.1.8 or later, the
-   default `--charon_container`:
+   indexes were built with Charon v1.1.7 (from charon-index-build v1.0.0) and are read by later versions; the default
+   `--charon_container` is Charon v1.2.0 (`rmcolq/charon:v1.2.0`), and the pipeline needs v1.1.9 or later:
 
    | Read type | Zenodo record | Indexes |
    |---|---|---|
