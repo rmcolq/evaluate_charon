@@ -240,6 +240,25 @@ process minimap2_microbial {
         }
 }
 
+// Sequence complexity (gzip compression ratio, as Charon's) of every read a method kept (--kept_complexity)
+process kept_read_complexity {
+
+    label "process_single"
+    tag "${unique_id} ${method}"
+    container 'community.wave.seqera.io/library/simplesam_numpy_pandas_pip_taxoniq:3af1649bdaf86fca'
+
+    input:
+    tuple val(unique_id), val(method), path(kept_reads)
+
+    output:
+    tuple val(unique_id), val(method), path("${unique_id}.${method}.complexity.tsv.gz")
+
+    script:
+    """
+    read_complexity.py -o ${unique_id}.${method}.complexity.tsv.gz ${is_paired(kept_reads) ? "${kept_reads[0]} ${kept_reads[1]}" : kept_reads}
+    """
+}
+
 // One line per read, or per pair (from R1), for a method whose output is two FASTQ sets (deacon, nohuman)
 process collect_classifications {
 
@@ -332,6 +351,17 @@ workflow map_host {
         minimap2_host.out
 }
 
+// Shell commands appending reads of a FASTQ (or both files of a pair, as /1 and /2) to a FASTA: those whose id is
+// (keep "(id in ids)") or is not (keep "!(id in ids)") in the file of names `list`, or every read (list null, keep "1")
+def fasta_of_reads(reads, out, list, keep) {
+    def files = is_paired(reads) ? reads : [reads]
+    return files.withIndex().collect{ f, i ->
+        def suffix = files.size() > 1 ? "/${i + 1}" : ""
+        def ids = list ? "NR==FNR {ids[\$1]; next} " : ""
+        "zcat -f ${f} | awk -v suffix='${suffix}' '${ids}FNR%4==1 {id=substr(\$1, 2); sub(/\\/[12]\$/, \"\", id); keep=${keep}; if (keep) print \">\" id suffix} FNR%4==2 && keep' ${list ?: ''} - >> ${out}"
+    }.join("\n    ")
+}
+
 process extract_microbial_host_hits {
 
     label "process_single"
@@ -350,18 +380,24 @@ process extract_microbial_host_hits {
     // The reads with an alignment in the human regions, taken from the kept FASTQ rather than the SAM: for a pair the
     // other mate may be unmapped (and so not in the SAM, --sam-hit-only) or map elsewhere, and it can carry the human
     // evidence. Both mates are written, as /1 and /2; evaluate.py takes the more human one.
-    def files = is_paired(kept_reads) ? kept_reads : [kept_reads]
-    def extract = files.withIndex().collect{ f, i ->
-        def suffix = files.size() > 1 ? "/${i + 1}" : ""
-        "zcat -f ${f} | awk -v suffix='${suffix}' 'NR==FNR {ids[\$1]; next} FNR%4==1 {id=substr(\$1, 2); sub(/\\/[12]\$/, \"\", id); keep=(id in ids); if (keep) print \">\" id suffix} FNR%4==2 && keep' names.txt - >> ${unique_id}.${method}.query.fasta"
-    }
+    // With --blast_unmapped, also the reads which map nowhere in the reference (not in the SAM at all, so neither human
+    // nor EBV/fungi/Mycoplasma), for leak tier 1a.
+    def out = "${unique_id}.${method}.query.fasta"
+    def unmapped = params.blast_unmapped ? """
+    samtools view ${sam_file} | cut -f1 | sed 's#/[12]\$##' | sort -u > mapped.txt
+    if [ -s mapped.txt ]; then
+    ${fasta_of_reads(kept_reads, out, "mapped.txt", "!(id in ids)")}
+    else
+    ${fasta_of_reads(kept_reads, out, null, "1")}
+    fi""" : ""
     """
     samtools view -L ${ref_bed} ${sam_file} | cut -f1 | sed 's#/[12]\$##' | sort -u > names.txt
-    : > ${unique_id}.${method}.query.fasta
+    : > ${out}
     # with no names, awk's NR==FNR would read the whole FASTQ into memory as names: there is nothing to extract
     if [ -s names.txt ]; then
-    ${extract.join("\n    ")}
+    ${fasta_of_reads(kept_reads, out, "names.txt", "(id in ids)")}
     fi
+    ${unmapped}
     """
 }
 
@@ -462,7 +498,7 @@ process evaluate_summary {
     publishDir path: { "${params.outdir}/${unique_id}/" }, mode: 'copy'
 
     input:
-    tuple val(unique_id), val(classifier), path(report), path(host_sam), path(host_sampled_ids), path(microbial_sam), path(blast_result), path(read_quals)
+    tuple val(unique_id), val(classifier), path(report), path(host_sam), path(host_sampled_ids), path(microbial_sam), path(blast_result), path(complexity), path(read_quals)
     path(ref_bed)
 
     output:
@@ -484,6 +520,8 @@ process evaluate_summary {
       ${params.evaluate_host ? "" : "--no_host_mapping"} \
       ${params.evaluate_microbial ? "" : "--no_microbial_mapping"} \
       ${params.blast_nonhuman ? "--blast_nonhuman" : ""} \
+      ${params.blast_unmapped && params.evaluate_microbial ? "--blast_unmapped" : ""} \
+      ${complexity.name == "NO_FILE" ? "" : "--complexity ${complexity}"} \
       --blast_result ${blast_result} \
       --classifier ${classifier} \
       --sample_id ${unique_id} \

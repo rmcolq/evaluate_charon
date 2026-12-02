@@ -16,6 +16,8 @@ params {
     publish_reads: Boolean
     map_unclassified: Boolean
     blast_nonhuman: Boolean
+    blast_unmapped: Boolean
+    kept_complexity: Boolean
     blast_cache: Boolean
     reset_slots: Boolean
     eager_cleanup: Boolean

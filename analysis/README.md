@@ -13,7 +13,8 @@ per run (nanopore or illumina). They read the per-sample tables as Parquet or gz
 | | `plot_leak_ideogram.py` | One figure per chromosome (chr1-22, X, Y, M) and a PDF: repeat-content and gene tracks, CenSat/rDNA and segdups, then a read-density heatmap per classifier. Also writes `enrichment.tsv`. Input: `leak_reads.tsv`. |
 | | `plot_leak_by_chromosome.py` | Leaked reads per chromosome for each classifier, raw and per 100 Mb, with a chi-square test against length-proportional spread. Input: `leak_reads.tsv`. |
 | How long does each method take, and how much memory? | `resources.py` | From `execution_trace.txt`: per method, the median and maximum wall time, CPU use and peak memory per sample (`method_resources.tsv`). |
-| | `run_hall.sh` | Runs the pipeline on the Hall et al. datasets (`manifests/hall_ont.csv`, `manifests/hall_illumina.csv`), as in our analysis. |
+| | `run_hall.sh` | Runs the pipeline on the Hall et al. datasets (`manifests/hall_ont.csv`, `manifests/hall_illumina.csv`), as in our analysis (without read complexity). |
+| | `run_hprc.sh` | Runs the pipeline on the HPRC human samples (`manifests/human_nanopore*.csv`, `manifests/human_illumina_paired.csv`), with BLAST against `core_nt` and `human_genome`; `BLAST_UNMAPPED=true` adds tier 1a. |
 
 ```
 analysis/combine_summaries.py --outdir out --results results/summary

@@ -55,15 +55,35 @@ Each tier is a subset of the one above:
 | 3 | Tier 2 and a BLAST human hit with `--blast_min_cov` query coverage and `--blast_min_pident` identity (defaults 80% and 90% for Illumina, 50% and 70% for nanopore) |
 | 4 | Tier 3 and the best human bitscore is at least `--blast_bitscore_ratio` times the best non-human bitscore (human-specific, not a shared region) |
 
+The tiers are nested by construction: tier 3 counts only tier 2 reads, so it can never exceed tier 2. BLAST is asked about
+more reads than tier 2 holds: every kept read with an alignment touching a human contig, at any MAPQ and including
+supplementary alignments, with both mates of a pair. The extra reads keep their BLAST results in the per-read tables but
+do not count in tiers 3 and 4.
+
+**Tier 1a** (`--blast_unmapped`, off by default) sits beside the chain. The reads a method kept which map nowhere in the
+reference (neither to a human contig nor to EBV, fungi or Mycoplasma) are added to the same pooled, cached BLAST search.
+A read is tier 1a if it then has a human hit passing the tier 3 thresholds, and `leak_tier1a` is 2 if it also passes the
+tier 4 test. The summary gives `num_kept_unmapped`, `num_kept_unmapped_blast_searched`, `blast_unmapped_complete`,
+`num_leak_tier1a[_specific]`, `leaks_per_million_tier1a[_specific]` and `prop_searched_leak_tier1a[_specific]`, in both
+views. They are empty without `--blast_unmapped`. On low-quality samples the unmapped reads can be many, so it adds BLAST
+time. Reads mapped only to a confounder are in neither the tier 2 search nor the tier 1a one.
+
+**Complexity.** With `--kept_complexity` (the default; `analysis/run_hall.sh` turns it off), every read a method kept gets
+`read_compression`: the gzip-compressed size of its sequence over its length, Charon's own measure, so the methods can be
+compared on it. For a pair it is over both mates. Low values are low-complexity sequence. The summary gives the median for
+the kept reads and for tiers 2, 4 and 1a (`median_compression_kept/tier2/tier4/tier1a`).
+
 The tier 2 alignment filter matters because the reference holds no bacteria: on the Hall et al. artificial nanopore
 reads, microbial reads called microbial often had a short, low-MAPQ hit to T2T (median 6% of the read aligned, MAPQ 1),
 while human reads left in the microbial output aligned along most of their length (median 95%, MAPQ 60). Identity
 does not separate them, as nanopore reads that leak are often of low quality (~75% identity).
 
 `core_nt` leaves out eukaryotic chromosomes, so its human hits are only clones and short records, and a long human
-read rarely gets a hit covering most of it. With `--blast_human_db` (e.g. NCBI's `human_genome`, fetched with
-`update_blastdb.pl --decompress human_genome`; a path as for `--blast_db`) each read is also searched against that
-database, and its best hit there is the read's human hit for tiers 3 and 4. `--blast_db` is then searched only with
+read rarely gets a hit covering most of it. So each read is also searched against a human genome database, by default NCBI's
+`human_genome` beside `--blast_db` (fetched there with `update_blastdb.pl --decompress human_genome`), or the one
+`--blast_human_db` gives (a path as for `--blast_db`). Its best hit there is the read's human hit for tiers 3 and 4. A
+local run with no `human_genome` beside `--blast_db` and no `--blast_human_db` stops at the start; `--blast_human_db none`
+runs without one. A remote search has none. `--blast_db` is then searched only with
 human excluded, for the best non-human hit: the unfiltered `--blast_db` search, which without a human database gives the
 human hits, would add a third slow pass over `core_nt` for nothing the other two lack. The taxa columns (`taxids`,
 `names`, `top_hit`) then come from the non-human hits plus human, and the top hit is whichever of the best human and

@@ -471,15 +471,29 @@ def add_leak_tiers(df, min_blast_cov, min_blast_pident, bitscore_ratio, min_alig
     t2 = microbial & ~df["unmapped"] & is_human_ref(df["ref"])
     t2 = t2 & (pd.to_numeric(df["total_aligned_prop"], errors="coerce") >= min_aligned_prop) \
             & (pd.to_numeric(df["mapq"], errors="coerce") >= min_mapq)
+    human_hit = good_human_hit(df, min_blast_cov, min_blast_pident)
+    t3 = t2 & human_hit
+    t4 = t3 & human_specific(df, bitscore_ratio)
+    df["leak_tier"] = microbial.astype(int) + t2.astype(int) + t3.astype(int) + t4.astype(int)
+    # Tier 1a, beside the chain: a kept read which maps nowhere in the reference (searched with --blast_unmapped) and
+    # has a human BLAST hit passing the tier 3 thresholds (1); 2 if it is also human-specific by the tier 4 test
+    t1a = microbial & df["unmapped"] & human_hit
+    df["leak_tier1a"] = t1a.astype(int) + (t1a & human_specific(df, bitscore_ratio)).astype(int)
+    return df
+
+def good_human_hit(df, min_blast_cov, min_blast_pident):
+    """A BLAST human hit with at least min_blast_cov % query coverage and min_blast_pident % identity."""
     human_hit = df["blast_human"].fillna(False).astype(bool)
     if df["human_qcov"].notna().any():
         human_hit = human_hit & (df["human_qcov"] >= min_blast_cov) & (df["human_pident"] >= min_blast_pident)
-    t3 = t2 & human_hit
+    return human_hit
+
+def human_specific(df, bitscore_ratio):
+    """Searched with the non-human search, and the best human bitscore is at least bitscore_ratio times the best
+    non-human one (or there was no non-human hit)."""
     nonhuman_run = df["blast_nonhuman_run"].fillna(False).astype(bool)
-    better_than_nonhuman = df["nonhuman_bitscore"].isna() | (df["human_bitscore"] >= bitscore_ratio * df["nonhuman_bitscore"])
-    t4 = t3 & nonhuman_run & better_than_nonhuman
-    df["leak_tier"] = microbial.astype(int) + t2.astype(int) + t3.astype(int) + t4.astype(int)
-    return df
+    return nonhuman_run & (df["nonhuman_bitscore"].isna()
+                           | (df["human_bitscore"] >= bitscore_ratio * df["nonhuman_bitscore"]))
 
 def load_read_quals(path):
     """read_id, length and mean quality of every input read (read_qualities.py), or None without a table."""
@@ -499,11 +513,23 @@ def add_read_quals(df, quals):
     assert df.shape[0] == old_size, "The number of rows changed when adding the read qualities."
     return df
 
+def add_complexity(df, path):
+    """Add read_compression (read_complexity.py) for the reads the method kept; empty for the others."""
+    if path is None or os.path.basename(path) == "NO_FILE":
+        return df
+    complexity = pd.read_csv(path, sep="\t", dtype={"read_id": str})
+    complexity["read_id"] = complexity["read_id"].str.replace(r"/[12]$", "", regex=True)
+    complexity = complexity.drop_duplicates("read_id").rename(columns={"compression": "read_compression"})
+    old_size = df.shape[0]
+    df = df.drop(columns=["read_compression"], errors="ignore").merge(complexity, how="left", on="read_id")
+    assert df.shape[0] == old_size, "The number of rows changed when adding the read complexity."
+    return df
+
 def passes_eval_filter(df, min_qual, min_length):
     return (df["read_mean_q"] >= min_qual) & (df["read_length"] >= min_length)
 
 def add_counts_view(df, summary, classifier, num_reads, num_missing, suffix="", microbial_mapped=True,
-                    nonhuman_searched=True):
+                    nonhuman_searched=True, blast_unmapped=False):
     """Counts, proportions and leak rates of one view of the reads: all of them (suffix "") or those passing the
     evaluation filter (suffix "_pass"). Every proportion and rate of a view has the same denominator, num_reads: every
     input read in the view, whatever the method did with it, including those it filtered out before classifying
@@ -558,9 +584,44 @@ def add_counts_view(df, summary, classifier, num_reads, num_missing, suffix="", 
         for name in ["num_tier2_blast_searched", "blast_complete", "prop_searched_leak_tier3", "prop_searched_leak_tier4"]:
             summary[col(name)] = None
 
+    # Tier 1a (--blast_unmapped): kept reads which map nowhere in the reference, with a human BLAST hit; _specific if
+    # they also pass the tier 4 test. Left empty without that search.
+    kept = (status == "C") & (classification == "microbial")
+    unmapped = df["unmapped"].astype(bool) if "unmapped" in df.columns else pd.Series(False, index=df.index)
+    tier1a = df["leak_tier1a"] if "leak_tier1a" in df.columns else pd.Series(0, index=df.index)
+    kept_unmapped = kept & unmapped
+    names_1a = ["num_kept_unmapped", "num_kept_unmapped_blast_searched", "blast_unmapped_complete"] + \
+        [f"{name}tier1a{specific}" for specific in ("", "_specific")
+         for name in ("num_leak_", "leaks_per_million_", "prop_searched_leak_")]
+    if blast_unmapped and microbial_mapped:
+        n_unmapped = int(kept_unmapped.sum())
+        n_searched = int((kept_unmapped & df["blast_searched"].astype(bool)).sum())
+        summary[col("num_kept_unmapped")] = n_unmapped
+        summary[col("num_kept_unmapped_blast_searched")] = n_searched
+        summary[col("blast_unmapped_complete")] = n_searched == n_unmapped
+        for specific, level in (("", 1), ("_specific", 2)):
+            if specific and not nonhuman_searched:
+                for name in ("num_leak_", "leaks_per_million_", "prop_searched_leak_"):
+                    summary[col(f"{name}tier1a{specific}")] = None
+                continue
+            n = int((tier1a >= level).sum())
+            summary[col(f"num_leak_tier1a{specific}")] = n
+            summary[col(f"leaks_per_million_tier1a{specific}")] = n / denominator * 1e6
+            summary[col(f"prop_searched_leak_tier1a{specific}")] = n / n_searched if n_searched else None
+    else:
+        for name in names_1a:
+            summary[col(name)] = None
+
+    # sequence complexity (gzip compression ratio) of the reads kept, and of the leaks (--kept_complexity)
+    compression = df["read_compression"] if "read_compression" in df.columns else None
+    for name, selected in (("kept", kept), ("tier2", df["leak_tier"] >= 2), ("tier4", df["leak_tier"] >= 4),
+                           ("tier1a", tier1a >= 1)):
+        summary[col(f"median_compression_{name}")] = \
+            compression[selected].median() if compression is not None and selected.any() else None
+
 
 def generate_summary(df, prefix, classifier, quals, min_qual, min_length, host_mapped=True, microbial_mapped=True,
-                     nonhuman_searched=True):
+                     nonhuman_searched=True, blast_unmapped=False):
     """The summary row: counts and leak rates on all reads and on the reads passing the evaluation filter (_pass),
     then the host and microbial mapping results."""
     sys.stderr.write("GENERATE SUMMARY\n")
@@ -574,13 +635,17 @@ def generate_summary(df, prefix, classifier, quals, min_qual, min_length, host_m
     else:
         num_reads, num_missing = df.shape[0], 0
     add_counts_view(df, summary, classifier, num_reads, num_missing, microbial_mapped=microbial_mapped,
-                    nonhuman_searched=nonhuman_searched)
+                    nonhuman_searched=nonhuman_searched, blast_unmapped=blast_unmapped)
     if num_missing:
         sys.stderr.write(f"WARNING: {num_missing} input reads are missing from the output of {classifier}\n")
     if microbial_mapped and not summary[f"blast_complete_{classifier}"]:
         sys.stderr.write(f"WARNING: {summary[f'num_tier2_blast_searched_{classifier}']} of "
                          f"{summary[f'num_leak_tier2_{classifier}']} tier 2 reads of {classifier} were BLAST searched, so "
                          f"its tier 3 and 4 counts are a lower bound; prop_searched_leak_tier3/4 are among the searched\n")
+    if blast_unmapped and microbial_mapped and not summary[f"blast_unmapped_complete_{classifier}"]:
+        sys.stderr.write(f"WARNING: {summary[f'num_kept_unmapped_blast_searched_{classifier}']} of "
+                         f"{summary[f'num_kept_unmapped_{classifier}']} unmapped kept reads of {classifier} were BLAST "
+                         f"searched, so its tier 1a counts are a lower bound\n")
 
     summary["eval_min_qual"] = min_qual
     summary["eval_min_length"] = min_length
@@ -593,7 +658,8 @@ def generate_summary(df, prefix, classifier, quals, min_qual, min_length, host_m
         passing_quals = quals[passes_eval_filter(quals, min_qual, min_length)]
         add_counts_view(passing, summary, classifier, passing_quals.shape[0],
                         int((~passing_quals["read_id"].isin(reported)).sum()),
-                        suffix="_pass", microbial_mapped=microbial_mapped, nonhuman_searched=nonhuman_searched)
+                        suffix="_pass", microbial_mapped=microbial_mapped, nonhuman_searched=nonhuman_searched,
+                        blast_unmapped=blast_unmapped)
 
     add_host_counts_to_summary(df, summary, classifier, prefix, host_mapped)
 
@@ -620,7 +686,7 @@ def write_compact_tables(df, prefix):
     _leaks: every read called microbial, with all features, mapping, BLAST and tier columns."""
     columns = ["read_id", "sample_id", "classifier", "classification", "status"]
     calls = df[columns].astype(str)
-    for column in ["read_length", "read_mean_q"]:
+    for column in ["read_length", "read_mean_q", "read_compression"]:
         if column in df.columns:
             calls[column] = df[column]
     write_table(calls, f"{prefix}_calls")
@@ -654,6 +720,18 @@ def main():
         dest="blast_nonhuman",
         action="store_true",
         help="The BLAST search also ran with human excluded (the pipeline's --blast_nonhuman), so leak tier 4 can be assessed; without it tier 4 is left empty",
+    )
+    parser.add_argument(
+        "--blast_unmapped",
+        dest="blast_unmapped",
+        action="store_true",
+        help="The kept reads which map nowhere in the reference were BLAST searched too (the pipeline's --blast_unmapped), so leak tier 1a can be assessed; without it the tier 1a columns are left empty",
+    )
+    parser.add_argument(
+        "--complexity",
+        dest="complexity",
+        default=None,
+        help="read_id and compression (read_complexity.py) of the reads the method kept, added to the per-read tables as read_compression",
     )
     parser.add_argument(
         "--no_host_mapping",
@@ -725,15 +803,15 @@ def main():
     mapped_df = load_both_sam(args.host_sam, args.microbial_sam)
     blast_df = collapse_mates(load_blast_info(args.blast_result), args.min_blast_cov, args.min_blast_pident,
                               args.bitscore_ratio)
-    combined_df = mapped_df.merge(blast_df, how="left", on="read_id")
-    assert combined_df.shape[0] == mapped_df.shape[0], "The number of rows in the combined dataframe does not match the mapped dataframe."
 
     classifier, classifier_df = load_output(args.input, args.classifier)
 
-    sys.stderr.write("COMBINE CLASSIFIER AND MAPPING DATA\n")
+    # The mapping and the BLAST results are each joined to the classifier's reads, not to each other: a read which
+    # maps nowhere (searched with --blast_unmapped) has a BLAST result but no mapping
+    sys.stderr.write("COMBINE CLASSIFIER, MAPPING AND BLAST DATA\n")
     old_size = classifier_df.shape[0]
-    classifier_df = classifier_df.merge(combined_df, how="left", on="read_id")
-    assert classifier_df.shape[0] == old_size, "The number of rows in the classifier dataframe changed when combined with the mapping dataframe."
+    classifier_df = classifier_df.merge(mapped_df, how="left", on="read_id").merge(blast_df, how="left", on="read_id")
+    assert classifier_df.shape[0] == old_size, "The number of rows in the classifier dataframe changed when combined with the mapping and BLAST data."
 
     classifier_df['ref_name'] = classifier_df['ref_name'].fillna("")
     classifier_df["unmapped"] = classifier_df["mapped_length"].isna()
@@ -758,6 +836,7 @@ def main():
 
     quals = load_read_quals(args.read_quals)
     classifier_df = add_read_quals(classifier_df, quals)
+    classifier_df = add_complexity(classifier_df, args.complexity)
 
     write_compact_tables(classifier_df, args.prefix)
 
@@ -765,7 +844,7 @@ def main():
     summary.update(generate_summary(classifier_df, args.prefix, classifier, quals, args.min_eval_qual,
                                     args.min_eval_length, host_mapped=not args.no_host_mapping,
                                     microbial_mapped=not args.no_microbial_mapping,
-                                    nonhuman_searched=args.blast_nonhuman))
+                                    nonhuman_searched=args.blast_nonhuman, blast_unmapped=args.blast_unmapped))
     with open(Path(args.prefix + "_summary.csv"), "w", newline="") as out_handle:
         writer = csv.DictWriter(out_handle, fieldnames=list(summary))
         writer.writeheader()

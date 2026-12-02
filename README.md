@@ -122,8 +122,9 @@ BLAST_DB=/db/blast/core_nt analysis/run_hall.sh results/hall
 By default it fetches the `charon_big` and `charon_big_host_only` indexes, pinned to the Zenodo records above
 (`ONT_RECORD`, `ILLUMINA_RECORD`); set `CHARON_DB_ONT`, `CHARON_DB_ILLUMINA`, `CHARON_DB_HOST_ONLY_ONT` and
 `CHARON_DB_HOST_ONLY_ILLUMINA` to use other indexes (uncompressed local paths), and `REFS` to use a local copy of the
-reference instead of downloading it. `BLAST_HUMAN_DB` adds a human BLAST database (`--blast_human_db`, e.g. NCBI's
-`human_genome`), since `core_nt` has no human chromosomes. The script keeps the work directory (`--eager_cleanup false`) and
+reference instead of downloading it. The human BLAST database is NCBI's `human_genome` beside `BLAST_DB` unless
+`BLAST_HUMAN_DB` gives another (`--blast_human_db`), since `core_nt` has no human chromosomes. Read complexity is not
+computed for these runs (`--kept_complexity false`). The script keeps the work directory (`--eager_cleanup false`) and
 runs with `-resume`, so running it again reuses every task whose inputs have not changed. `READ_TYPES=ont` (or `illumina`) runs only one of
 the two.
 
@@ -145,16 +146,16 @@ their assemblies is in the Charon index: the indexes are built from the
 which leave these samples out. Reads from a sample whose assembly is in the index would test recall of sequence the
 index already holds, not of unseen human genomes.
 
-```bash
-nextflow run main.nf -profile docker --input manifests/human_nanopore_mini.csv --s3_anonymous true \
-  --read_type ont --charon true --deacon true --deacon_sensitive true --nohuman true \
-  --evaluate_host true --evaluate_microbial true --blast_db /db/blast/core_nt --store_dir $PWD/store_dir --outdir results/hprc_ont
+`analysis/run_hprc.sh` runs both, with every method, host and microbial evaluation, and BLAST against `core_nt` and
+NCBI's `human_genome` beside it (or `BLAST_HUMAN_DB`):
 
-nextflow run main.nf -profile docker --input manifests/human_illumina_paired.csv --s3_anonymous true \
-  --cram_ref GRCh38_full_analysis_set_plus_decoy_hla.fa --read_type illumina \
-  --charon true --deacon true --deacon_sensitive true --nohuman true \
-  --evaluate_host true --evaluate_microbial true --blast_db /db/blast/core_nt --store_dir $PWD/store_dir --outdir results/hprc_illumina
+```bash
+BLAST_DB=/db/blast/core_nt CRAM_REF=/ref/GRCh38_full_analysis_set_plus_decoy_hla.fa analysis/run_hprc.sh results/hprc
 ```
+
+`ONT_MANIFEST=human_nanopore_mini.csv` runs the 10-sample set, `READ_TYPES=ont` (or `illumina`) only one of the two, and
+`BLAST_UNMAPPED=true` also BLASTs the kept reads which map nowhere (leak tier 1a). The inputs are large, so eager cleanup
+stays on and `MAX_SAMPLES` (default 1) samples are in flight at once. The other variables are as for `run_hall.sh`.
 
 The Illumina CRAMs are CRAM 3.0 without an embedded reference, so they need the 1000 Genomes GRCh38 reference they
 were aligned to (`GRCh38_full_analysis_set_plus_decoy_hla.fa`, named in their `@SQ UR` tags).
