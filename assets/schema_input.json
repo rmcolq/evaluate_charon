@@ -8,9 +8,9 @@
         "type": "object",
         "properties": {
             "sample_id": {
-                "type": "string",
+                "type": ["string", "integer"],
                 "pattern": "^\\S+$",
-                "errorMessage": "sample_id must be given, without spaces"
+                "errorMessage": "sample_id must be given, without spaces (a number such as 123 is fine)"
             },
             "fastq_1": {
                 "type": "string",

@@ -117,13 +117,14 @@ workflow evaluate_samples {
         }
         .set{ gated }
 
-    // a BAM/CRAM is converted to FASTQ; FASTQ given as URLs are downloaded once, then shuffled if asked
+    // a BAM/CRAM is converted to FASTQ and FASTQ given as URLs are downloaded once; then any sample, whatever its
+    // input, is shuffled if its row asks
     cram_ref = params.cram_ref ? file(resolve_path(params.cram_ref), type: "file", checkIfExists: true) : file("${projectDir}/assets/NO_FILE", checkIfExists: true)
     bam_to_fastq(gated.bam.map{ id, bam -> [id, bam, paired[id]] }, cram_ref)
     stage_remote(gated.fastq)
-    shuffle_selected(stage_remote.out, shuffle_ids)
+    shuffle_selected(bam_to_fastq.out.fastq.mix(stage_remote.out), shuffle_ids)
 
-    evaluate_dehosting(bam_to_fastq.out.fastq.mix(shuffle_selected.out))
+    evaluate_dehosting(shuffle_selected.out)
     release_finished_samples(evaluate_dehosting.out.done, enabled_methods().size())
 }
 

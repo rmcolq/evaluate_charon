@@ -358,7 +358,10 @@ process extract_microbial_host_hits {
     """
     samtools view -L ${ref_bed} ${sam_file} | cut -f1 | sed 's#/[12]\$##' | sort -u > names.txt
     : > ${unique_id}.${method}.query.fasta
+    # with no names, awk's NR==FNR would read the whole FASTQ into memory as names: there is nothing to extract
+    if [ -s names.txt ]; then
     ${extract.join("\n    ")}
+    fi
     """
 }
 

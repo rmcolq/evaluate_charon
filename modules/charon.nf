@@ -87,13 +87,18 @@ process extract_unclassified_reads {
 
     script:
     def files = fastq instanceof List ? fastq : [fastq]
-    def extract = files.withIndex().collect{ f, i ->
-        def out = "${unique_id}_${name}_unclassified${files.size() > 1 ? '_' + (i + 1) : ''}.fastq.gz"
+    def outs = files.withIndex().collect{ f, i -> "${unique_id}_${name}_unclassified${files.size() > 1 ? '_' + (i + 1) : ''}.fastq.gz" }
+    def extract = [files, outs].transpose().collect{ f, out ->
         "zcat -f ${f} | awk 'NR==FNR {ids[\$1]; next} FNR%4==1 {id=substr(\$1, 2); sub(/\\/[12]\$/, \"\", id); keep=(id in ids)} keep' ids.txt - | gzip > ${out}"
     }
     """
     awk -F'\t' '\$1 == "U" {print \$2}' ${report} | sed 's#/[12]\$##' > ids.txt
+    # with no ids, awk's NR==FNR would read the whole FASTQ into memory as ids: write empty files instead
+    if [ -s ids.txt ]; then
     ${extract.join("\n    ")}
+    else
+    ${outs.collect{ out -> "printf '' | gzip > ${out}" }.join("\n    ")}
+    fi
     """
 }
 
