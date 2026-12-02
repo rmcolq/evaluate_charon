@@ -9,12 +9,26 @@
 
 include { blast_task; blast_db_task; blast_search_pident } from './utils'
 
+// The human genome database for the best human hit: --blast_human_db; none with "--blast_human_db none"; unset, the
+// human_genome database beside --blast_db if there is one (null otherwise, which the blast workflow refuses for a local
+// search). A remote search has none.
+def human_db() {
+    if (params.blast_human_db == "none")
+        return null
+    if (params.blast_human_db)
+        return params.blast_human_db.toString()
+    if (!params.blast_db)
+        return null
+    def dir = blast_db_parts()[0]
+    return blast_db_exists(dir, "human_genome") ? "${dir}/human_genome".toString() : null
+}
+
 // The cache is outside the task directory, so containers need it mounted (created first, or docker creates it as root)
 def blast_cache_root() {
     // one cache per search setting, so results from other settings are not reused. Results without the non-human search
     // (--blast_nonhuman false) are kept apart, as a read's lack of non-human hits means something else there; the
     // default (with it) keeps the path it always had.
-    def human = params.blast_human_db ? "_human-${file(params.blast_human_db).name}-${blast_task()}" : ""
+    def human = human_db() ? "_human-${file(human_db()).name}-${blast_task()}" : ""
     def nonhuman = params.blast_nonhuman ? "" : "_no-nonhuman"
     return file(params.store_dir).toAbsolutePath().normalize().toString() + "/blast_cache/${blast_db_task()}_pid${blast_search_pident()}${human}${nonhuman}"
 }
@@ -115,9 +129,9 @@ process blastn_chunk {
     blast_args = "${dbopts} -task ${blast_db_task()} ${search_opts}"
     search_all = "timeout \$((attempt * ${limit_secs})) blastn ${blast_args} -out all.tmp"
     search_nonhuman = "timeout \$((attempt * ${limit_secs})) blastn ${blast_args} -negative_taxids 9606 -out nonhuman.tmp"
-    // with --blast_human_db, the best human hit comes from a human genome database (core_nt has no eukaryotic
-    // chromosomes, so its human hits are clones and short records)
-    human_db = params.blast_human_db ? true : false
+    // with a human genome database (--blast_human_db, or human_genome beside --blast_db), the best human hit comes from
+    // it (core_nt has no eukaryotic chromosomes, so its human hits are clones and short records)
+    human_db = human_db() ? true : false
     search_human = human_db ? "timeout \$((attempt * ${limit_secs})) blastn -db ${human_db_dir}/${human_db_name} ${threads} -mt_mode 1 -task ${blast_task()} ${search_opts} -out human.tmp" : "true"
     // the unfiltered search is only needed for the human hits when there is no human database: with one, the human and
     // non-human searches give the best hit of each, and the unfiltered one would add a third pass over --blast_db
@@ -185,10 +199,18 @@ workflow blast {
             file(blast_cache_root()).mkdirs()
         // a remote search needs no database, but the input must be a file
         db = params.blast_db ? blast_db_parts() : [file("${projectDir}/assets/NO_FILE", checkIfExists: true), "nt"]
-        if (params.blast_human_db && !params.blast_db)
+        def explicit_human = params.blast_human_db && params.blast_human_db != "none"
+        if (explicit_human && !params.blast_db)
             error "--blast_human_db needs a local --blast_db for the other searches"
-        human = params.blast_human_db ? blast_db_parts(params.blast_human_db, ["human_genome"]) : [file("${projectDir}/assets/NO_FILE", checkIfExists: true), "none"]
-        if (params.blast_human_db && !blast_db_exists(human[0], human[1]))
+        // The human search is the default: without one, core_nt's human hits are only clones and short records
+        if (params.blast_db && !params.blast_human_db && !human_db())
+            error "No human_genome BLAST database beside --blast_db (${blast_db_parts()[0]}). Fetch it there (update_blastdb.pl --decompress human_genome), give its path with --blast_human_db, or run without it with --blast_human_db none"
+        if (!params.blast_db && !params.blast_human_db)
+            log.warn "Remote BLAST has no human genome database, so the best human hits come from nt (clones and short records)"
+        if (human_db())
+            log.info "Human BLAST database: ${human_db()}"
+        human = human_db() ? blast_db_parts(human_db(), ["human_genome"]) : [file("${projectDir}/assets/NO_FILE", checkIfExists: true), "none"]
+        if (human_db() && !blast_db_exists(human[0], human[1]))
             error "No BLAST database ${human[1]} in ${human[0]} (--blast_human_db ${params.blast_human_db}): give the database path without extensions"
         if (params.blast_db && !blast_db_exists(db[0], db[1]))
             error "No BLAST database ${db[1]} in ${db[0]} (--blast_db ${params.blast_db}): give the database path without extensions, e.g. /db/blast/core_nt for /db/blast/core_nt.*.nsq"

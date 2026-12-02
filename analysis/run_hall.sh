@@ -16,7 +16,7 @@ CHARON_DB_ONT=${CHARON_DB_ONT:-}
 CHARON_DB_ILLUMINA=${CHARON_DB_ILLUMINA:-}
 CHARON_DB_HOST_ONLY_ONT=${CHARON_DB_HOST_ONLY_ONT:-}
 CHARON_DB_HOST_ONLY_ILLUMINA=${CHARON_DB_HOST_ONLY_ILLUMINA:-}
-BLAST_HUMAN_DB=${BLAST_HUMAN_DB:-}   # optional human BLAST database (e.g. /db/blast/human_genome) for the best human hit
+BLAST_HUMAN_DB=${BLAST_HUMAN_DB:-}   # human BLAST database for the best human hit; unset: human_genome beside BLAST_DB
 READ_TYPES=${READ_TYPES:-ont illumina}   # which runs, in order: ont, illumina or both
 REFS=${REFS:-}   # a local copy of T2T_ref_plus_EBV_fungi_mycoplasma.fa.gz; unset: downloaded from Zenodo once
 BLAST_DB=${BLAST_DB:?set to the BLAST database path without extensions, e.g. /db/blast/core_nt}
@@ -41,7 +41,7 @@ run() {
         --input "$pipeline/manifests/$manifest" \
         "${opts[@]}" --read_type "$read_type" \
         --charon true --charon_host_only true --deacon true --deacon_sensitive true --nohuman true \
-        --evaluate_host true --evaluate_microbial true --keep_downloads true \
+        --evaluate_host true --evaluate_microbial true --keep_downloads true --kept_complexity false \
         --blast_db "$BLAST_DB" --store_dir "$STORE_DIR" \
         --outdir "$outdir/$name" --slot_dir "$outdir/$name/.charon_slots" \
         --eager_cleanup false -resume -ansi-log false "$@" &> "$outdir/$name/nextflow.log"

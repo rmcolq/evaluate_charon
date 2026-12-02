@@ -195,7 +195,7 @@ class AlignmentTable(unittest.TestCase):
 class EndToEnd(unittest.TestCase):
     """evaluate.py on a tiny Charon report: one human leak on chr1, one microbial read on a fungal contig."""
 
-    def run_evaluate(self, *extra, extra_quals="", use_quals=True):
+    def run_evaluate(self, *extra, extra_quals="", use_quals=True, extra_report="", extra_blast="", complexity=None):
         seq, qual = "A" * 200, "I" * 200
         sam = (f"@SQ\tSN:{CHR1}\tLN:248387328\n@SQ\tSN:{FUNGUS}\tLN:230218\n"
                f"leak\t0\t{CHR1}\t100\t60\t200M\t*\t0\t0\t{seq}\t{qual}\tNM:i:2\tde:f:0.01\n"
@@ -203,14 +203,16 @@ class EndToEnd(unittest.TestCase):
         report = ("C\tleak\tmicrobial\t200\t10\t20\t30\t0.4\thuman:1:0.1:0.1:0.01 microbial:9:0.9:0.9:1 \n"
                   "C\tfungal\tmicrobial\t200\t10\t20\t30\t0.4\thuman:1:0.1:0.1:0.01 microbial:9:0.9:0.9:1 \n"
                   "C\thost\thuman\t200\t10\t20\t30\t0.4\thuman:9:0.9:0.9:1 microbial:1:0.1:0.1:0.01 \n"
-                  "F\tshort\t\t100\t0\t5\t0\tNA\tfilter:too_short\n")
-        blast = "searched\tleak\nall\t" + BlastSearched.HIT.format("leak") + "\n"
+                  "F\tshort\t\t100\t0\t5\t0\tNA\tfilter:too_short\n") + extra_report
+        blast = "searched\tleak\nall\t" + BlastSearched.HIT.format("leak") + "\n" + extra_blast
         quals = "read_id\tlength\tmean_q\nleak\t200\t20\nfungal\t200\t20\nhost\t200\t20\nshort\t100\t5\n" + extra_quals
         with tempfile.TemporaryDirectory() as tmp:
             files = {name: write(os.path.join(tmp, name), text) for name, text in [
                 ("report.out", report), ("microbial.sam", sam), ("host.sam", ""), ("sampled.txt", ""),
                 ("blast.txt", blast), ("quals.tsv", quals)]}
             quals_args = ["--read_quals", files["quals.tsv"]] if use_quals else []
+            if complexity is not None:
+                quals_args += ["--complexity", write(os.path.join(tmp, "complexity.tsv"), complexity)]
             subprocess.run([sys.executable, os.path.join(BIN, "evaluate.py"), "-i", files["report.out"],
                             "--microbial_sam", files["microbial.sam"], "--host_sam", files["host.sam"],
                             "--host_sampled_ids", files["sampled.txt"],
@@ -241,6 +243,42 @@ class EndToEnd(unittest.TestCase):
         self.assertEqual(summary["num_leak_tier4_charon"], "")
         self.assertEqual(summary["prop_searched_leak_tier4_charon"], "")
 
+    # a kept read which maps nowhere, searched with --blast_unmapped, with a human hit and no non-human one
+    UNMAPPED = dict(extra_report="C\tnowhere\tmicrobial\t200\t10\t20\t30\t0.4\thuman:1:0.1:0.1:0.01 microbial:9:0.9:0.9:1 \n",
+                    extra_quals="nowhere\t200\t20\n")
+
+    def test_tier1a_with_blast_unmapped(self):
+        blast = "searched\tnowhere\nall\t" + BlastSearched.HIT.format("nowhere") + "\n"
+        summary = self.run_evaluate("--no_host_mapping", "--blast_nonhuman", "--blast_unmapped", extra_blast=blast,
+                                    **self.UNMAPPED)
+        self.assertEqual(summary["num_kept_unmapped_charon"], "1")
+        self.assertEqual(summary["num_kept_unmapped_blast_searched_charon"], "1")
+        self.assertEqual(summary["blast_unmapped_complete_charon"], "True")
+        self.assertEqual(summary["num_leak_tier1a_charon"], "1")
+        self.assertEqual(summary["num_leak_tier1a_specific_charon"], "1")
+        # beside the chain: the tier 2-4 counts are those of the mapped leak only
+        self.assertEqual(summary["num_leak_tier2_charon"], "1")
+        self.assertEqual(summary["num_leak_tier1_charon"], "3")
+
+    def test_tier1a_empty_without_blast_unmapped(self):
+        summary = self.run_evaluate("--no_host_mapping", "--blast_nonhuman", **self.UNMAPPED)
+        self.assertEqual(summary["num_kept_unmapped_charon"], "")
+        self.assertEqual(summary["num_leak_tier1a_charon"], "")
+
+    def test_tier1a_incomplete_search(self):
+        summary = self.run_evaluate("--no_host_mapping", "--blast_nonhuman", "--blast_unmapped", **self.UNMAPPED)
+        self.assertEqual(summary["num_kept_unmapped_charon"], "1")
+        self.assertEqual(summary["num_kept_unmapped_blast_searched_charon"], "0")
+        self.assertEqual(summary["blast_unmapped_complete_charon"], "False")
+        self.assertEqual(summary["num_leak_tier1a_charon"], "0")
+
+    def test_complexity_of_kept_reads(self):
+        summary = self.run_evaluate("--no_host_mapping", "--blast_nonhuman",
+                                    complexity="read_id\tcompression\nleak\t0.2\nfungal\t0.4\n")
+        self.assertAlmostEqual(float(summary["median_compression_kept_charon"]), 0.3)
+        self.assertAlmostEqual(float(summary["median_compression_tier2_charon"]), 0.2)
+        self.assertEqual(summary["median_compression_tier1a_charon"], "")
+
     def test_input_read_missing_from_output(self):
         summary = self.run_evaluate("--no_host_mapping", "--blast_nonhuman", extra_quals="lost\t500\t25\n")
         self.assertEqual(summary["num_reads_charon"], "5")
@@ -261,6 +299,23 @@ class EndToEnd(unittest.TestCase):
         self.assertEqual(summary["num_host_sampled_charon"], "0")
         self.assertEqual(summary["num_host_unmapped_charon"], "0")
         self.assertEqual(summary["prop_host_unmapped_charon"], "")
+
+
+class ReadComplexity(unittest.TestCase):
+    def test_low_complexity_compresses_more(self):
+        import random
+        random.seed(1)
+        diverse = "".join(random.choice("ACGT") for _ in range(1000))
+        with tempfile.TemporaryDirectory() as tmp:
+            fq = write(os.path.join(tmp, "k.fq"), f"@low/1\n{'A' * 1000}\n+\n{'I' * 1000}\n"
+                                                    f"@high/1\n{diverse}\n+\n{'I' * 1000}\n")
+            out = os.path.join(tmp, "c.tsv.gz")
+            subprocess.run([sys.executable, os.path.join(BIN, "read_complexity.py"), "-o", out, fq],
+                           check=True, capture_output=True)
+            table = pd.read_csv(out, sep="\t").set_index("read_id")
+        self.assertEqual(sorted(table.index), ["high", "low"])
+        self.assertLess(table.loc["low", "compression"], 0.1)
+        self.assertGreater(table.loc["high", "compression"], 0.25)
 
 
 class SampledIds(unittest.TestCase):

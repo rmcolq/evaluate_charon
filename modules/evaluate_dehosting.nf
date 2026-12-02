@@ -2,7 +2,7 @@ include { charon } from '../modules/charon'
 include { deacon } from '../modules/deacon'
 include { nohuman } from '../modules/nohuman'
 include { evaluate_summary; mapping_index; read_qualities; resolve_path; collect_classifications; publish_reads;
-          minimap2_microbial; map_host; extract_microbial_host_hits } from '../modules/utils'
+          minimap2_microbial; map_host; extract_microbial_host_hits; kept_read_complexity } from '../modules/utils'
 include { blast } from '../modules/blast'
 
 // The methods enabled, by the name that labels them in all outputs
@@ -65,8 +65,18 @@ workflow evaluate_dehosting {
         blast_results = reports.map{ id, method, report -> [id, method, no_blast] }
     }
 
-    // [id, method, report, host_sam, host_sampled_ids, microbial_sam, blast_result, read_quals]
-    evaluate_summary(mapped.join(blast_results, by: [0, 1]).combine(read_qualities.out, by: 0), ref_bed)
+    // sequence complexity of the reads each method kept, or a placeholder
+    if (params.kept_complexity) {
+        kept_read_complexity(classified.map{ id, method, kept, host, report -> [id, method, kept] })
+        complexity = kept_read_complexity.out
+    } else {
+        def no_file = file("${projectDir}/assets/NO_FILE", checkIfExists: true)
+        complexity = reports.map{ id, method, report -> [id, method, no_file] }
+    }
+
+    // [id, method, report, host_sam, host_sampled_ids, microbial_sam, blast_result, complexity, read_quals]
+    evaluate_summary(mapped.join(blast_results, by: [0, 1]).join(complexity, by: [0, 1])
+                        .combine(read_qualities.out, by: 0), ref_bed)
 
     emit:
     // [id, method] once a method has classified and mapped a sample. Slots are freed on this, not on the summary,
