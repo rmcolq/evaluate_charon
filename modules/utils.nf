@@ -103,7 +103,6 @@ process bam_to_fastq {
     label "process_medium"
     tag "${unique_id}"
     container "community.wave.seqera.io/library/samtools:1.21--1929a413d00e1d7a"
-    maxForks 2
 
     input:
     tuple val(unique_id), path(bam), val(paired)
@@ -139,7 +138,6 @@ process stage_fastq {
     // downloads a remote input once, rather than once per classifier
     label "process_single"
     tag "${unique_id}"
-    maxForks 2
 
     input:
     tuple val(unique_id), path(fastq)

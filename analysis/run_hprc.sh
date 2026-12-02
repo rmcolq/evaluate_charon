@@ -7,8 +7,9 @@
 # The Charon indexes default to charon_big and charon_big_host_only, fetched by `charon fetch` from the Zenodo records
 # below (pinned, so reruns use the same version). CHARON_DB_* override them with local uncompressed indexes, and REFS
 # with a local copy of the reference. The Illumina CRAMs need the reference they were aligned to (CRAM_REF).
-# The inputs are large, so eager cleanup stays on and MAX_SAMPLES samples are in flight at once (disk use); -resume
-# reuses the tasks which were not cleaned up. BLAST_UNMAPPED=true also BLASTs the kept reads which map nowhere (tier 1a).
+# The inputs are large, so eager cleanup stays on and MAX_SAMPLES samples are in flight at once (disk use; the per-step
+# task limits follow it, and memory decides what starts); -resume reuses the tasks which were not cleaned up.
+# BLAST_UNMAPPED=true also BLASTs the kept reads which map nowhere (tier 1a).
 # Each run has its own --slot_dir, so it does not clash with another pipeline run started from the same directory.
 set -euo pipefail
 

@@ -85,7 +85,7 @@ Main options:
 | `--charon_args` | | extra options for `charon dehost`, e.g. `"--confidence 10"` |
 | `--evaluate_host`, `--evaluate_microbial` | `false` | map the host and microbial calls to find mistakes |
 | `--blast_db` | remote | BLAST database path without extensions |
-| `--max_concurrent_samples` | `1` | samples in flight at once, to limit disk use |
+| `--max_concurrent_samples` | `1` | samples in flight at once, to limit disk use. The per-step task limits follow it (one task per sample for BAM conversion, staging and nohuman; two for Charon and deacon, which run twice per sample), so give it on the command line (or in `-params-file`), not in a `-c` config, which is read too late to change them. Memory still decides which tasks start |
 | `--blast_threads` | `16` | threads for each local BLAST task; at most `--max_cpus`, so raise both on a large machine |
 | `--min_eval_qual`, `--min_eval_length` | `10`, `0` | the summary also gives leak rates on the reads passing these, the same reads for every method (see [docs/details.md](docs/details.md)) |
 | `--max_cpus`, `--max_memory` | `16`, `128.GB` | caps for any one task; `-profile local` suits a laptop |
