@@ -1,5 +1,5 @@
 #!/usr/bin/env nextflow
-include { minimap2_microbial; map_host; extract_blast_queries; publish_reads; is_paired; reads_prefix; reads_glob; first_file } from '../modules/utils'
+include { is_paired } from '../modules/utils'
 
 process download_nohuman_index {
     label "process_single"
@@ -15,6 +15,7 @@ process download_nohuman_index {
     nohuman --download --db-version HPRC.r2 --db nohuman_v0.5.1.idx
     """
 }
+
 process run_nohuman {
 
     label "process_medium_plus_mem"
@@ -28,9 +29,8 @@ process run_nohuman {
     path(nohuman_index)
 
     output:
-    tuple val(unique_id), val("nohuman"), path("${nohuman_out(unique_id, 'microbial', fastq)}"), emit: microbial_fastq
-    tuple val(unique_id), val("nohuman"), path("${nohuman_out(unique_id, 'human', fastq)}"), emit: human_fastq
-    tuple val(unique_id), path("${nohuman_out(unique_id, 'microbial', fastq)}"), path("${nohuman_out(unique_id, 'human', fastq)}"),  emit: combined
+    tuple val(unique_id), val("nohuman"), path("${nohuman_out(unique_id, 'microbial', fastq)}"), path("${nohuman_out(unique_id, 'human', fastq)}"), emit: classified
+    tuple val("${task.process}"), val('nohuman'), eval('nohuman --version | cut -d" " -f2'), topic: versions
 
     script:
     """
@@ -49,57 +49,15 @@ def nohuman_out(unique_id, category, reads) {
     return is_paired(reads) ? "nohuman_${unique_id}_${category}_?.fq.gz" : "nohuman_${unique_id}_${category}.fq.gz"
 }
 
-process collect_classifications {
-
-    label "process_low"
-    tag "${unique_id}"
-    container 'community.wave.seqera.io/library/nohuman:0.5.1--69df84d3602dde50'
-
-    publishDir path: { "${params.outdir}/${unique_id}/" }, mode: 'copy', pattern: "*.out"
-
-    input:
-    tuple val(unique_id), path(microbial_fastq), path(host_fastq)
-
-    output:
-    tuple val(unique_id), val("nohuman"), path("${unique_id}.nohuman.out"),  emit: result
-
-    script:
-    """
-    # one line per read, or per pair (from R1)
-    echo -e "read_id\tclassification" > "${unique_id}.nohuman.out"
-    zcat -f ${first_file(microbial_fastq)} | awk 'NR%4==1 {id=substr(\$1,2); sub(/\\/[12]\$/, "", id); print id "\tmicrobial"}' >> "${unique_id}.nohuman.out"
-    zcat -f ${first_file(host_fastq)} | awk 'NR%4==1 {id=substr(\$1,2); sub(/\\/[12]\$/, "", id); print id "\thuman"}' >> "${unique_id}.nohuman.out"
-    """
-}
-
-workflow evaluate_nohuman {
+// nohuman, emitting [id, "nohuman", kept reads, host reads]
+workflow nohuman {
     take:
         fastq_ch
-        refs
+
     main:
-
-    download_nohuman_index()
-
-    run_nohuman(fastq_ch, download_nohuman_index.out)
-    if ( params.publish_reads ) {
-        publish_reads(run_nohuman.out.microbial_fastq.map{ id, method, reads -> [id, method, "microbial", reads] })
-    }
-    collect_classifications(run_nohuman.out.combined)
-    minimap2_microbial(run_nohuman.out.microbial_fastq, refs)
-    map_host(run_nohuman.out.human_fastq, refs)
-
-    // BLAST runs once for all samples and methods, in evaluate_dehosting
-    if ( params.evaluate_microbial ){
-        extract_blast_queries(minimap2_microbial.out.chunk_sam_ch)
-        query_ch = extract_blast_queries.out.queries
-    } else {
-        query_ch = channel.empty()
-    }
+        download_nohuman_index()
+        run_nohuman(fastq_ch, download_nohuman_index.out)
 
     emit:
-        report = collect_classifications.out.result
-        microbial_sam = minimap2_microbial.out.sam_ch
-        host_sam = map_host.out
-        blast_queries = query_ch
-        no_reads = minimap2_microbial.out.no_reads
+        run_nohuman.out.classified
 }

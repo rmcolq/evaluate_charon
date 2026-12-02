@@ -38,7 +38,7 @@ run() {
     [[ -n $BLAST_HUMAN_DB ]] && opts+=(--blast_human_db "$BLAST_HUMAN_DB")
     mkdir -p "$outdir/$name"
     nextflow run "$pipeline/main.nf" -profile "$PROFILE" \
-        --fastq_csv "$pipeline/manifests/$manifest" \
+        --input "$pipeline/manifests/$manifest" \
         "${opts[@]}" --read_type "$read_type" \
         --charon true --charon_host_only true --deacon true --deacon_sensitive true --nohuman true \
         --evaluate_host true --evaluate_microbial true --keep_downloads true \

@@ -1,4 +1,5 @@
 #!/usr/bin/env nextflow
+include { samplesheetToList } from 'plugin/nf-schema'
 
 // A path parameter: relative to the launch directory, else to the pipeline (resources/). A URL is downloaded once into
 // <store_dir>/downloads.
@@ -19,17 +20,27 @@ def resolve_path(String path) {
     return (path.startsWith('/') || local.exists()) ? local : file("${projectDir}/${path}")
 }
 
-// All rows must be single-end or all paired: a run maps with one minimap2 preset
-def csv_rows() {
-    def rows = file(params.fastq_csv, checkIfExists: true).splitCsv(header: true, quote: '"')
-    def paired = rows.collect{ row -> row.fastq_2 ? true : false }.unique()
-    if (paired.size() > 1)
-        error "--fastq_csv mixes single-end and paired samples: run them separately"
+// A samplesheet cell: an absent or empty value is null
+def cell(value) {
+    return (value == null || value == [] || value == '') ? null : value
+}
+
+// The --input samplesheet (checked against assets/schema_input.json), one map per sample:
+// [id, fastq_1, fastq_2, bam, paired, shuffle]. A sample is read pairs if it has fastq_2, or is a BAM/CRAM with paired
+// true. All samples must be single-end or all paired: a run maps with one minimap2 preset.
+def input_rows() {
+    def rows = samplesheetToList(params.input, "${projectDir}/assets/schema_input.json").collect{ row ->
+        def (id, fastq_1, fastq_2, bam, paired, shuffle) = row
+        [id: id.toString(), fastq_1: cell(fastq_1), fastq_2: cell(fastq_2), bam: cell(bam),
+         paired: cell(fastq_2) != null || (cell(bam) != null && paired == true), shuffle: shuffle == true]
+    }
+    if (rows.collect{ row -> row.paired }.unique().size() > 1)
+        error "--input mixes single-end and paired samples: run them separately"
     return rows
 }
 
 def paired_input() {
-    return params.paired || params.fastq2 || (params.fastq_csv && csv_rows().any{ row -> row.fastq_2 })
+    return input_rows().any{ row -> row.paired }
 }
 
 def minimap2_preset() {
@@ -94,15 +105,16 @@ process bam_to_fastq {
     maxForks 2
 
     input:
-    tuple val(unique_id), path(bam)
+    tuple val(unique_id), path(bam), val(paired)
     path(cram_ref)
 
     output:
-    tuple val(unique_id), path(params.paired ? "${unique_id}_R*.fastq.gz" : "${bam.baseName}.fastq.gz")
+    tuple val(unique_id), path(paired ? "${unique_id}_R*.fastq.gz" : "${bam.baseName}.fastq.gz"), emit: fastq
+    tuple val("${task.process}"), val('samtools'), eval('samtools --version | head -1 | cut -d" " -f2'), topic: versions
 
     script:
     def ref = cram_ref.name == "NO_FILE" ? "" : "--reference ${cram_ref}"
-    if (params.paired) {
+    if (paired) {
         """
         # primary alignments only, grouped by read name so that mates are adjacent
         samtools view -u ${ref} -F 0x900 ${bam} \
@@ -200,79 +212,53 @@ workflow mapping_index {
     index = index_ch
 }
 
-process minimap2_microbial_chunk {
+// Map the reads a method keeps (calls microbial) to the reference. A method that keeps no reads gets a SAM with only a
+// header, which every later step reads as no alignments. Without --evaluate_microbial, an empty placeholder.
+process minimap2_microbial {
 
     label "process_medium"
     tag "${unique_id}"
-
     container "community.wave.seqera.io/library/minimap2:2.28--78db3d0b6e5cb797"
+    publishDir path: { "${params.outdir}/${unique_id}/mapped/" }, mode: 'copy', pattern: "*.sam"
 
     input:
         tuple val(unique_id), val(method), path(fastq)
         path refs
     output:
-        tuple val(unique_id), val(method), path("microbial.${reads_name(fastq)}.mmp.sam")
+        tuple val(unique_id), val(method), path("${unique_id}.${method}.microbial.sam"), emit: sam
+        tuple val("${task.process}"), val('minimap2'), eval('minimap2 --version'), topic: versions
     script:
         if ( params.evaluate_microbial ) {
-            preset = minimap2_preset()
             """
-            minimap2 -ax ${preset} ${refs} ${fastq} --secondary=no -N 1 -t ${task.cpus} --sam-hit-only > microbial.${reads_name(fastq)}.mmp.sam
+            minimap2 -ax ${minimap2_preset()} ${refs} ${fastq} --secondary=no -N 1 -t ${task.cpus} --sam-hit-only > "${unique_id}.${method}.microbial.sam"
             """
         } else {
             """
-            touch "microbial.${reads_name(fastq)}.mmp.sam"
+            touch "${unique_id}.${method}.microbial.sam"
             """
         }
-
 }
 
-// R1 and R2 are split the same way, so chunk i of each holds the same pairs
-def split_reads(reads) {
-    if (!is_paired(reads))
-        return reads.splitFastq(by: params.chunk_size, file: true)
-    def r1 = reads[0].splitFastq(by: params.chunk_size, file: true)
-    def r2 = reads[1].splitFastq(by: params.chunk_size, file: true)
-    return [r1, r2].transpose()
-}
+// One line per read, or per pair (from R1), for a method whose output is two FASTQ sets (deacon, nohuman)
+process collect_classifications {
 
-workflow minimap2_microbial {
-    take:
-    fastq_ch
-    refs
+    label "process_low"
+    tag "${unique_id}"
+    container "community.wave.seqera.io/library/samtools:1.21--1929a413d00e1d7a"
+    publishDir path: { "${params.outdir}/${unique_id}/" }, mode: 'copy', pattern: "*.out"
 
-    main:
-    def empty_sam = file("${projectDir}/resources/empty.sam", type: "file", checkIfExists: true)
+    input:
+    tuple val(unique_id), val(method), path(microbial_fastq), path(host_fastq)
 
-    // a sample with no microbial reads has no chunks, so it gets an empty result or it would never finish
-    fastq_ch.map{unique_id, method, fastq -> [unique_id, method, split_reads(fastq)]}
-            .branch{ unique_id, method, chunks ->
-                with_reads: chunks.size() > 0
-                no_reads: true
-            }
-            .set{ split_ch }
-    // groupKey lets groupTuple emit a sample when its own chunks are done; waiting for the channel to close would
-    // deadlock with the sample gate
-    split_ch.with_reads
-        .map{ unique_id, method, chunks -> [groupKey(unique_id, chunks.size()), method, chunks] }
-        .transpose()
-        .set{chunked_fastq_ch}
-    minimap2_microbial_chunk(chunked_fastq_ch, refs)
-    minimap2_microbial_chunk.out.set{ chunk_sam_ch }
-    minimap2_microbial_chunk.out
-        .groupTuple()
-        .map{ unique_id, methods, sams -> [unique_id, methods[0], sams] }
-        .set{collected_sam}
-    cat_all_microbial_sam_files(collected_sam)
-    cat_all_microbial_sam_files.out
-        .map{ unique_id, sam -> [unique_id.toString(), sam] }
-        .mix( split_ch.no_reads.map{ unique_id, method, chunks -> [unique_id, empty_sam] } )
-        .set{ sam_ch }
-    split_ch.no_reads.map{ unique_id, method, chunks -> [unique_id, method] }.set{ no_reads }
+    output:
+    tuple val(unique_id), val(method), path(microbial_fastq), path(host_fastq), path("${unique_id}.${method}.out")
 
-    emit:
-    chunk_sam_ch
-    sam_ch
-    no_reads
+    script:
+    """
+    echo -e "read_id\tclassification" > "${unique_id}.${method}.out"
+    zcat -f ${first_file(microbial_fastq)} | awk 'NR%4==1 {id=substr(\$1,2); sub(/\\/[12]\$/, "", id); print id "\tmicrobial"}' >> "${unique_id}.${method}.out"
+    zcat -f ${first_file(host_fastq)} | awk 'NR%4==1 {id=substr(\$1,2); sub(/\\/[12]\$/, "", id); print id "\thuman"}' >> "${unique_id}.${method}.out"
+    """
 }
 
 // A random sample of about --host_eval_reads of the reads a method calls host, for mapping. The first reads of a file
@@ -312,7 +298,7 @@ process minimap2_host {
         tuple val(unique_id), val(method), path(fastq)
         path refs
     output:
-        tuple val(unique_id), path("${unique_id}.${method}.host.sam"), path("${unique_id}.${method}.host_sampled.txt")
+        tuple val(unique_id), val(method), path("${unique_id}.${method}.host.sam"), path("${unique_id}.${method}.host_sampled.txt")
     script:
         if ( params.evaluate_host == true ) {
             preset = minimap2_preset()
@@ -352,17 +338,26 @@ process extract_microbial_host_hits {
     container "community.wave.seqera.io/library/samtools:1.21--1929a413d00e1d7a"
 
     input:
-    tuple val(unique_id), val(method), path(sam_file)
+    tuple val(unique_id), val(method), path(sam_file), path(kept_reads)
     path ref_bed
 
     output:
     // unique names, as the files of all samples and methods are staged together for BLAST
-    tuple val(unique_id), val(method), path("${unique_id}.${method}.${sam_file.baseName}.query.fasta")
+    tuple val(unique_id), val(method), path("${unique_id}.${method}.query.fasta")
 
     script:
+    // The reads with an alignment in the human regions, taken from the kept FASTQ rather than the SAM: for a pair the
+    // other mate may be unmapped (and so not in the SAM, --sam-hit-only) or map elsewhere, and it can carry the human
+    // evidence. Both mates are written, as /1 and /2; evaluate.py takes the more human one.
+    def files = is_paired(kept_reads) ? kept_reads : [kept_reads]
+    def extract = files.withIndex().collect{ f, i ->
+        def suffix = files.size() > 1 ? "/${i + 1}" : ""
+        "zcat -f ${f} | awk -v suffix='${suffix}' 'NR==FNR {ids[\$1]; next} FNR%4==1 {id=substr(\$1, 2); sub(/\\/[12]\$/, \"\", id); keep=(id in ids); if (keep) print \">\" id suffix} FNR%4==2 && keep' names.txt - >> ${unique_id}.${method}.query.fasta"
+    }
     """
-    # both mates of a pair are kept, as /1 and /2; evaluate.py takes the more human one
-    samtools view -u -L ${ref_bed} ${sam_file} | samtools fasta - > "${unique_id}.${method}.${sam_file.baseName}.query.fasta"
+    samtools view -L ${ref_bed} ${sam_file} | cut -f1 | sed 's#/[12]\$##' | sort -u > names.txt
+    : > ${unique_id}.${method}.query.fasta
+    ${extract.join("\n    ")}
     """
 }
 
@@ -429,45 +424,6 @@ process publish_reads {
     """
 }
 
-process cat_all_microbial_sam_files {
-
-    label "process_low"
-    tag "${unique_id}"
-    container "community.wave.seqera.io/library/samtools:1.21--1929a413d00e1d7a"
-    publishDir path: { "${params.outdir}/${unique_id}/mapped/" }, mode: 'copy', pattern: "*.sam"
-
-    input:
-    tuple val(unique_id), val(method), path(sam_files)
-
-    output:
-    tuple val(unique_id), path("${unique_id}.${method}.microbial.sam")
-
-    script:
-    """
-    cat \$(ls *.mmp.sam | head -n1) > "${unique_id}.${method}.microbial.sam"
-    for sam in \$(ls *.mmp.sam | tail -n+2)
-      do
-        grep -v '^@' \$sam >> "${unique_id}.${method}.microbial.sam" || true
-      done
-    """
-}
-
-
-workflow extract_blast_queries {
-    take:
-        chunk_sam_ch
-
-    main:
-        ref_bed = file(resolve_path(params.ref_bed), type: "file", checkIfExists:true)
-        extract_microbial_host_hits(chunk_sam_ch, ref_bed)
-        // the sample id arrives as a groupKey from the chunking; later joins need plain String keys
-        extract_microbial_host_hits.out
-            .map{ unique_id, method, query -> [unique_id.toString(), method, query] }
-            .set{ queries }
-
-    emit:
-        queries
-}
 
 // Length and mean quality of every read, for leak rates on the reads passing --min_eval_qual and --min_eval_length
 process read_qualities {

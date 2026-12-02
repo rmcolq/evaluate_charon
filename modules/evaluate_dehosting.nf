@@ -1,114 +1,75 @@
-include { evaluate_charon; charon_index } from '../modules/charon'
-include { charon_index as charon_index_host_only } from '../modules/charon'
-include { evaluate_charon as evaluate_charon_host_only } from '../modules/charon'
-include { evaluate_deacon; download_deacon_index } from '../modules/deacon'
-include { evaluate_deacon as evaluate_deacon_sensitive } from '../modules/deacon'
-include { evaluate_nohuman } from '../modules/nohuman'
-include { evaluate_summary; mapping_index; read_qualities; resolve_path } from '../modules/utils'
+include { charon } from '../modules/charon'
+include { deacon } from '../modules/deacon'
+include { nohuman } from '../modules/nohuman'
+include { evaluate_summary; mapping_index; read_qualities; resolve_path; collect_classifications; publish_reads;
+          minimap2_microbial; map_host; extract_microbial_host_hits } from '../modules/utils'
 include { blast } from '../modules/blast'
 
-// [id, classifier, report, host_sam, host_sampled_ids, microbial_sam, blast_result] for evaluate_summary (which also
-// gets the sample's read qualities). A sample
-// with no microbial reads, or a run without BLAST, gets an empty BLAST result.
-def build_eval_ch(method, name, blast_results) {
-    def no_blast = file("${projectDir}/resources/NO_BLAST", checkIfExists: true)
-    def eval_ch = method.report
-                    .combine(method.host_sam, by: 0)
-                    .combine(method.microbial_sam, by: 0)
-    if (params.evaluate_microbial) {
-        def blast_ch = blast_results
-                    .filter{ row -> row[1] == name }
-                    .map{ id, m, result -> [id, result] }
-                    .mix(method.no_reads.map{ id, m -> [id, no_blast] })
-        eval_ch = eval_ch.combine(blast_ch, by: 0)
-    } else {
-        eval_ch = eval_ch.map{ id, classifier, report, host, host_ids, microbial -> [id, classifier, report, host, host_ids, microbial, no_blast] }
-    }
-    return eval_ch
+// The methods enabled, by the name that labels them in all outputs
+def enabled_methods() {
+    return ["charon", "charon_host_only", "deacon", "deacon_sensitive", "nohuman"].findAll{ name -> params[name] }
 }
 
-// [id, classifier] once a method has classified and mapped a sample. Slots are freed on this, not on the summary,
-// which waits for the pooled BLAST of all samples and so for every sample to pass the gate.
-def reads_done(method) {
-    return method.report
-                .combine(method.host_sam, by: 0)
-                .combine(method.microbial_sam, by: 0)
-                .map{ row -> [row[0], row[1]] }
-}
-
+// Runs every enabled method on every sample, then evaluates them all the same way. Each method gives
+// [id, method, kept reads, host reads, report]; everything after that is one call per step for all methods, with
+// results joined on [id, method].
 workflow evaluate_dehosting {
     take:
     fastq_ch
 
     main:
-    query_ch = channel.empty()
-    done_ch = channel.empty()
-
     mapping_index()
     refs = mapping_index.out.index
+    ref_bed = file(resolve_path(params.ref_bed), type: "file", checkIfExists: true)
     // every read's length and quality, shared by all methods, for the leak rates on reads passing a quality filter
     read_qualities(fastq_ch)
 
-    if (params.charon){
-      charon_index(false)
-      evaluate_charon(fastq_ch, charon_index.out, "charon", "microbial", refs)
-      query_ch = query_ch.mix(evaluate_charon.out.blast_queries)
-      done_ch = done_ch.mix(reads_done(evaluate_charon.out))
+    classified = channel.empty()
+    unclassified = channel.empty()
+    if (params.charon || params.charon_host_only) {
+        charon(fastq_ch, refs)
+        classified = classified.mix(charon.out.classified)
+        unclassified = charon.out.unclassified
+    }
+    // deacon and nohuman write two FASTQ sets; their report is made from those
+    two_sets = channel.empty()
+    if (params.deacon || params.deacon_sensitive) {
+        deacon(fastq_ch)
+        two_sets = two_sets.mix(deacon.out)
+    }
+    if (params.nohuman) {
+        nohuman(fastq_ch)
+        two_sets = two_sets.mix(nohuman.out)
+    }
+    collect_classifications(two_sets)
+    classified = classified.mix(collect_classifications.out)
+
+    if (params.publish_reads) {
+        publish_reads(classified.map{ id, method, kept, host, report -> [id, method, "microbial", kept] }
+                        .mix(unclassified.map{ id, method, reads -> [id, method, "unclassified", reads] }))
     }
 
-    if (params.charon_host_only){
-      charon_index_host_only(true)
-      evaluate_charon_host_only(fastq_ch, charon_index_host_only.out, "charon_host_only", "non_host", refs)
-      query_ch = query_ch.mix(evaluate_charon_host_only.out.blast_queries)
-      done_ch = done_ch.mix(reads_done(evaluate_charon_host_only.out))
-    }
+    reports = classified.map{ id, method, kept, host, report -> [id, method, report] }
+    minimap2_microbial(classified.map{ id, method, kept, host, report -> [id, method, kept] }, refs)
+    map_host(classified.map{ id, method, kept, host, report -> [id, method, host] }, refs)
+    mapped = reports.join(map_host.out, by: [0, 1]).join(minimap2_microbial.out.sam, by: [0, 1])
 
-    if (params.deacon || params.deacon_sensitive){
-      download_deacon_index()
-    }
-
-    if (params.deacon){
-      evaluate_deacon(fastq_ch, download_deacon_index.out, "deacon", "", refs)
-      query_ch = query_ch.mix(evaluate_deacon.out.blast_queries)
-      done_ch = done_ch.mix(reads_done(evaluate_deacon.out))
-    }
-
-    if (params.deacon_sensitive){
-      // deacon's high sensitivity settings
-      evaluate_deacon_sensitive(fastq_ch, download_deacon_index.out, "deacon_sensitive", "-a 1 -r 0", refs)
-      query_ch = query_ch.mix(evaluate_deacon_sensitive.out.blast_queries)
-      done_ch = done_ch.mix(reads_done(evaluate_deacon_sensitive.out))
-    }
-
-    if (params.nohuman){
-      evaluate_nohuman(fastq_ch, refs)
-      query_ch = query_ch.mix(evaluate_nohuman.out.blast_queries)
-      done_ch = done_ch.mix(reads_done(evaluate_nohuman.out))
-    }
-
+    // BLAST runs once for all samples and methods; every [id, method] gets a result file, empty if it had no queries
     if (params.evaluate_microbial) {
-        blast(query_ch, read_qualities.out)
+        kept_reads = classified.map{ id, method, kept, host, report -> [id, method, kept] }
+        extract_microbial_host_hits(minimap2_microbial.out.sam.join(kept_reads, by: [0, 1]), ref_bed)
+        blast(extract_microbial_host_hits.out, read_qualities.out)
         blast_results = blast.out.results
     } else {
-        blast_results = channel.empty()
+        def no_blast = file("${projectDir}/resources/NO_BLAST", checkIfExists: true)
+        blast_results = reports.map{ id, method, report -> [id, method, no_blast] }
     }
 
-    eval_ch = channel.empty()
-    if (params.charon)
-        eval_ch = eval_ch.mix(build_eval_ch(evaluate_charon.out, "charon", blast_results))
-    if (params.charon_host_only)
-        eval_ch = eval_ch.mix(build_eval_ch(evaluate_charon_host_only.out, "charon_host_only", blast_results))
-    if (params.deacon)
-        eval_ch = eval_ch.mix(build_eval_ch(evaluate_deacon.out, "deacon", blast_results))
-    if (params.deacon_sensitive)
-        eval_ch = eval_ch.mix(build_eval_ch(evaluate_deacon_sensitive.out, "deacon_sensitive", blast_results))
-    if (params.nohuman)
-        eval_ch = eval_ch.mix(build_eval_ch(evaluate_nohuman.out, "nohuman", blast_results))
-
-    // a process can only be invoked once per workflow, so all methods share this call
-    ref_bed = file(resolve_path(params.ref_bed), type: "file", checkIfExists: true)
-    evaluate_summary(eval_ch.combine(read_qualities.out, by: 0), ref_bed)
+    // [id, method, report, host_sam, host_sampled_ids, microbial_sam, blast_result, read_quals]
+    evaluate_summary(mapped.join(blast_results, by: [0, 1]).combine(read_qualities.out, by: 0), ref_bed)
 
     emit:
-    done = done_ch
+    // [id, method] once a method has classified and mapped a sample. Slots are freed on this, not on the summary,
+    // which waits for the pooled BLAST of all samples and so for every sample to pass the gate.
+    done = mapped.map{ row -> [row[0], row[1]] }
 }
