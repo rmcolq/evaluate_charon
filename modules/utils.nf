@@ -39,8 +39,9 @@ def input_rows() {
     return rows
 }
 
+// Without a samplesheet (the --fasta_csv BLAST mode) there are no read pairs: --read_type decides the settings
 def paired_input() {
-    return input_rows().any{ row -> row.paired }
+    return params.input ? input_rows().any{ row -> row.paired } : false
 }
 
 def minimap2_preset() {

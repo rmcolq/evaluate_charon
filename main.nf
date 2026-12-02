@@ -1,6 +1,7 @@
 include { bam_to_fastq; stage_fastq; shuffle_fastq; resolve_path; paired_input; input_rows } from './modules/utils'
 include { evaluate_dehosting; enabled_methods } from './modules/evaluate_dehosting'
 include { throttle_samples; release_finished_samples } from './modules/gate'
+include { blast_fasta } from './workflows/blast_fasta'
 
 // Without a declared type, a command-line value is a string (`--charon false` would be true). Defaults are in
 // conf/params.config.
@@ -82,11 +83,9 @@ workflow shuffle_selected {
     out
 }
 
-// Leftover slots from a killed run would block this one. Use a separate --slot_dir per concurrent pipeline.
-workflow {
+// The pipeline: every enabled method on every sample of --input, then the evaluation
+workflow evaluate_samples {
     main:
-    if (params.reset_slots) file(params.slot_dir).deleteDir()
-
     if (!params.input) {
         error "Give a samplesheet with --input: sample_id, then fastq_1 (and fastq_2 for pairs) or bam (a BAM/CRAM, with paired true if it holds pairs), and optionally shuffle (see README.md)."
     }
@@ -126,6 +125,19 @@ workflow {
 
     evaluate_dehosting(bam_to_fastq.out.fastq.mix(shuffle_selected.out))
     release_finished_samples(evaluate_dehosting.out.done, enabled_methods().size())
+}
+
+// With --fasta_csv, only the BLAST step on the FASTA files it lists (workflows/blast_fasta.nf); otherwise the pipeline.
+// Leftover slots from a killed run would block this one. Use a separate --slot_dir per concurrent pipeline.
+workflow {
+    main:
+    if (params.reset_slots) file(params.slot_dir).deleteDir()
+
+    if (params.fasta_csv) {
+        blast_fasta()
+    } else {
+        evaluate_samples()
+    }
 
     // the version of each tool, as reported by the processes that ran it
     channel.topic("versions")
