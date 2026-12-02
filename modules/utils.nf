@@ -99,6 +99,12 @@ def reads_name(reads) {
     return is_paired(reads) ? reads[0].baseName : reads.baseName
 }
 
+// The command a process runs to report its tool's version (the versions topic). A stub run (-stub) reports "stub",
+// so it does not need the tool, which is only in the process's container.
+def tool_version(String command) {
+    return workflow.stubRun ? "echo stub" : command
+}
+
 process bam_to_fastq {
     label "process_medium"
     tag "${unique_id}"
@@ -110,7 +116,7 @@ process bam_to_fastq {
 
     output:
     tuple val(unique_id), path(paired ? "${unique_id}_R*.fastq.gz" : "${bam.baseName}.fastq.gz"), emit: fastq
-    tuple val("${task.process}"), val('samtools'), eval('samtools --version | head -1 | cut -d" " -f2'), topic: versions
+    tuple val("${task.process}"), val('samtools'), eval(tool_version('samtools --version | head -1 | cut -d" " -f2')), topic: versions
 
     script:
     def ref = cram_ref.name == "NO_FILE" ? "" : "--reference ${cram_ref}"
@@ -132,6 +138,12 @@ process bam_to_fastq {
         fi | bgzip -@ ${task.cpus} > "${bam.baseName}.fastq.gz"
         """
     }
+
+    stub:
+    def outs = paired ? ["${unique_id}_R1.fastq.gz", "${unique_id}_R2.fastq.gz"] : ["${bam.baseName}.fastq.gz"]
+    """
+    ${outs.collect{ out -> "printf '@r1\\nACGT\\n+\\nIIII\\n' | gzip > ${out}" }.join("\n    ")}
+    """
 }
 
 process stage_fastq {
@@ -148,6 +160,11 @@ process stage_fastq {
     script:
     """
     for f in ${fastq}; do mv "\$f" "staged_\$f"; done
+    """
+
+    stub:
+    """
+    for f in ${fastq}; do cp -L "\$f" "staged_\$f"; done
     """
 }
 
@@ -174,6 +191,14 @@ process shuffle_fastq {
     """
     ${cmds}
     """
+
+    stub:
+    def copies = (fastq instanceof List ? fastq : [fastq]).collect{ f ->
+        "cp -L \"${f}\" \"shuffled_${f.name.replaceFirst(/^staged_/, '')}\""
+    }.join("\n    ")
+    """
+    ${copies}
+    """
 }
 
 // Built once into the store dir. The reference size is in the name, so a changed reference is indexed again.
@@ -192,6 +217,11 @@ process minimap2_index {
     script:
         """
         minimap2 -x ${minimap2_preset()} -t ${task.cpus} -d "${index_name}" ${refs}
+        """
+
+    stub:
+        """
+        touch "${index_name}"
         """
 }
 
@@ -218,14 +248,13 @@ process minimap2_microbial {
     label "process_medium"
     tag "${unique_id} ${method}"
     container "community.wave.seqera.io/library/minimap2:2.28--78db3d0b6e5cb797"
-    publishDir path: { "${params.outdir}/${unique_id}/mapped/" }, mode: 'copy', pattern: "*.sam"
 
     input:
         tuple val(unique_id), val(method), path(fastq)
         path refs
     output:
         tuple val(unique_id), val(method), path("${unique_id}.${method}.microbial.sam"), emit: sam
-        tuple val("${task.process}"), val('minimap2'), eval('minimap2 --version'), topic: versions
+        tuple val("${task.process}"), val('minimap2'), eval(tool_version('minimap2 --version')), topic: versions
     script:
         if ( params.evaluate_microbial ) {
             """
@@ -236,6 +265,11 @@ process minimap2_microbial {
             touch "${unique_id}.${method}.microbial.sam"
             """
         }
+
+    stub:
+        """
+        printf '@HD\\tVN:1.6\\n' > "${unique_id}.${method}.microbial.sam"
+        """
 }
 
 // Sequence complexity (gzip compression ratio, as Charon's) of every read a method kept (--kept_complexity)
@@ -255,6 +289,11 @@ process kept_read_complexity {
     """
     read_complexity.py -o ${unique_id}.${method}.complexity.tsv.gz ${is_paired(kept_reads) ? "${kept_reads[0]} ${kept_reads[1]}" : kept_reads}
     """
+
+    stub:
+    """
+    printf 'read_id\\tcompression\\n' | gzip > ${unique_id}.${method}.complexity.tsv.gz
+    """
 }
 
 // One line per read, or per pair (from R1), for a method whose output is two FASTQ sets (deacon, nohuman)
@@ -263,7 +302,6 @@ process collect_classifications {
     label "process_low"
     tag "${unique_id} ${method}"
     container "community.wave.seqera.io/library/samtools:1.21--1929a413d00e1d7a"
-    publishDir path: { "${params.outdir}/${unique_id}/" }, mode: 'copy', pattern: "*.out"
 
     input:
     tuple val(unique_id), val(method), path(microbial_fastq), path(host_fastq)
@@ -276,6 +314,11 @@ process collect_classifications {
     echo -e "read_id\tclassification" > "${unique_id}.${method}.out"
     zcat -f ${first_file(microbial_fastq)} | awk 'NR%4==1 {id=substr(\$1,2); sub(/\\/[12]\$/, "", id); print id "\tmicrobial"}' >> "${unique_id}.${method}.out"
     zcat -f ${first_file(host_fastq)} | awk 'NR%4==1 {id=substr(\$1,2); sub(/\\/[12]\$/, "", id); print id "\thuman"}' >> "${unique_id}.${method}.out"
+    """
+
+    stub:
+    """
+    printf 'read_id\\tclassification\\n' > "${unique_id}.${method}.out"
     """
 }
 
@@ -301,6 +344,12 @@ process sample_host_reads {
         """
         ${cmds}
         """
+
+    stub:
+        def outs = is_paired(fastq) ? ["small_1.fq", "small_2.fq"] : ["small.fq"]
+        """
+        ${outs.collect{ out -> "printf '@r1\\nACGT\\n+\\nIIII\\n' > ${out}" }.join("\n        ")}
+        """
 }
 
 process minimap2_host {
@@ -310,7 +359,6 @@ process minimap2_host {
 
     container "community.wave.seqera.io/library/minimap2:2.28--78db3d0b6e5cb797"
 
-    publishDir path: { "${params.outdir}/${unique_id}/mapped/" }, mode: 'copy', pattern: "*.sam"
 
     input:
         tuple val(unique_id), val(method), path(fastq)
@@ -330,6 +378,12 @@ process minimap2_host {
             touch "${unique_id}.${method}.host.sam" "${unique_id}.${method}.host_sampled.txt"
             """
         }
+
+    stub:
+        """
+        printf '@HD\\tVN:1.6\\n' > "${unique_id}.${method}.host.sam"
+        touch "${unique_id}.${method}.host_sampled.txt"
+        """
 }
 
 // Map a random sample of the reads a method calls host (or, without --evaluate_host, write empty placeholders)
@@ -397,6 +451,11 @@ process extract_microbial_host_hits {
     fi
     ${unmapped}
     """
+
+    stub:
+    """
+    touch "${unique_id}.${method}.query.fasta"
+    """
 }
 
 // Maps all the reads charon leaves unclassified, not a sample
@@ -406,7 +465,6 @@ process minimap2_unclassified {
     label "error_ignore"
     tag "${unique_id} ${method}"
     container "community.wave.seqera.io/library/minimap2:2.28--78db3d0b6e5cb797"
-    publishDir path: { "${params.outdir}/${unique_id}/mapped/" }, mode: 'copy', pattern: "*.sam"
 
     input:
         tuple val(unique_id), val(method), path(fastq)
@@ -417,6 +475,11 @@ process minimap2_unclassified {
         """
         minimap2 -ax ${minimap2_preset()} ${refs} ${fastq} --secondary=no -N 1 -t ${task.cpus} --sam-hit-only > "${unique_id}.${method}.unclassified.sam"
         """
+
+    stub:
+        """
+        printf '@HD\\tVN:1.6\\n' > "${unique_id}.${method}.unclassified.sam"
+        """
 }
 
 process alignment_table {
@@ -425,7 +488,6 @@ process alignment_table {
     label "error_ignore"
     tag "${unique_id} ${method}"
     container 'community.wave.seqera.io/library/simplesam_numpy_pandas_pip_taxoniq:3af1649bdaf86fca'
-    publishDir path: { "${params.outdir}/${unique_id}/" }, mode: 'copy'
 
     input:
         tuple val(unique_id), val(method), path(sam)
@@ -436,6 +498,11 @@ process alignment_table {
         """
         alignment_table.py --sam ${sam} --ref_bed ${ref_bed} --out "${unique_id}_${method}_unclassified_alignments.csv.gz"
         """
+
+    stub:
+        """
+        printf 'read_id\\n' | gzip > "${unique_id}_${method}_unclassified_alignments.csv.gz"
+        """
 }
 
 process publish_reads {
@@ -443,7 +510,6 @@ process publish_reads {
     label "process_single"
     label "error_ignore"
     tag "${unique_id} ${method}"
-    publishDir path: { "${params.outdir}/${unique_id}/reads/" }, mode: 'copy'
 
     input:
     tuple val(unique_id), val(method), val(category), path(reads, stageAs: "in/*")
@@ -460,6 +526,14 @@ process publish_reads {
     }
     """
     ${copies.join("\n    ")}
+    """
+
+    stub:
+    def outs = (reads instanceof List ? reads : [reads]).withIndex().collect{ f, i ->
+        "${unique_id}_${method}_${category}${reads instanceof List && reads.size() > 1 ? '_' + (i + 1) : ''}.fastq.gz"
+    }
+    """
+    ${outs.collect{ out -> "printf '' | gzip > ${out}" }.join("\n    ")}
     """
 }
 
@@ -493,7 +567,6 @@ process evaluate_summary {
     label "process_low"
     tag "${unique_id} ${classifier}"
     container 'community.wave.seqera.io/library/simplesam_numpy_pandas_pip_taxoniq:3af1649bdaf86fca'
-    publishDir path: { "${params.outdir}/${unique_id}/" }, mode: 'copy'
 
     input:
     tuple val(unique_id), val(classifier), path(report), path(host_sam), path(host_sampled_ids), path(microbial_sam), path(blast_result), path(complexity), path(read_quals)
@@ -533,5 +606,15 @@ process evaluate_summary {
       --min_eval_qual ${params.min_eval_qual} \
       --min_eval_length ${params.min_eval_length} \
       -p "${unique_id}_${classifier}"
+    """
+
+    stub:
+    def prefix = "${unique_id}_${classifier}"
+    """
+    printf 'sample_id\\n${unique_id}\\n' > ${prefix}_summary.csv
+    printf 'read_id\\n' > ${prefix}_full.csv
+    printf 'read_id\\n' | gzip > ${prefix}_calls.csv.gz
+    printf 'read_id\\n' | gzip > ${prefix}_leaks.csv.gz
+    printf 'read_id\\n' > ${prefix}_microbial_data.csv
     """
 }

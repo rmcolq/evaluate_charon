@@ -1,5 +1,5 @@
 #!/usr/bin/env nextflow
-include { resolve_path; is_paired; reads_prefix; reads_glob; minimap2_unclassified; alignment_table } from '../modules/utils'
+include { resolve_path; is_paired; reads_prefix; reads_glob; tool_version; minimap2_unclassified; alignment_table } from '../modules/utils'
 
 // Charon holds the index in memory plus ~7 GB (peak 14.3 GB with the 7.1 GB nanopore index, 5.3 GB with the 1.3 GB
 // host-only one) and is given 80% of the request as --max-memory, which must stay above the peak: ~22.7 GB and ~13.9 GB
@@ -44,7 +44,6 @@ process run_charon {
     tag "${unique_id} ${name}"
     container params.charon_container
 
-    publishDir path: { "${params.outdir}/${unique_id}/" }, mode: 'copy', pattern: "*.out"
 
     input:
     tuple val(unique_id), path(fastq), val(name), path(db), val(kept_category)
@@ -54,7 +53,7 @@ process run_charon {
           path("${reads_glob(reads_prefix(unique_id, fastq), kept_category, fastq)}"),
           path("${reads_glob(reads_prefix(unique_id, fastq), 'human', fastq)}"),
           path("${unique_id}_${name}.out"), emit: classified
-    tuple val("${task.process}"), val('charon'), eval('charon --version | sed "s/Charon version: //"'), topic: versions
+    tuple val("${task.process}"), val('charon'), eval(tool_version('charon --version | sed "s/Charon version: //"')), topic: versions
 
     script:
     """
@@ -67,6 +66,15 @@ process run_charon {
       -t ${task.cpus} \
       --max-memory ${(task.memory.toGiga() * 0.8) as int} \
       > ${unique_id}_${name}.out
+    """
+
+    stub:
+    def prefix = reads_prefix(unique_id, fastq)
+    def suffixes = is_paired(fastq) ? ["_1", "_2"] : [""]
+    def outs = [kept_category, "human"].collectMany{ category -> suffixes.collect{ s -> "${prefix}_${category}${s}.fq.gz" } }
+    """
+    ${outs.collect{ out -> "printf '' | gzip > ${out}" }.join("\n    ")}
+    touch ${unique_id}_${name}.out
     """
 }
 
@@ -98,6 +106,13 @@ process extract_unclassified_reads {
     else
     ${outs.collect{ out -> "printf '' | gzip > ${out}" }.join("\n    ")}
     fi
+    """
+
+    stub:
+    def stub_outs = (fastq instanceof List ? fastq : [fastq]).withIndex().collect{ f, i ->
+        "${unique_id}_${name}_unclassified${fastq instanceof List && fastq.size() > 1 ? '_' + (i + 1) : ''}.fastq.gz" }
+    """
+    ${stub_outs.collect{ out -> "printf '' | gzip > ${out}" }.join("\n    ")}
     """
 }
 

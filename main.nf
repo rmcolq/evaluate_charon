@@ -2,10 +2,12 @@ include { bam_to_fastq; stage_fastq; shuffle_fastq; resolve_path; paired_input; 
 include { evaluate_dehosting; enabled_methods } from './modules/evaluate_dehosting'
 include { throttle_samples; release_finished_samples } from './modules/gate'
 include { blast_fasta } from './workflows/blast_fasta'
+include { validateParameters; paramsHelp } from 'plugin/nf-schema'
 
 // Without a declared type, a command-line value is a string (`--charon false` would be true). Defaults are in
 // conf/params.config.
 params {
+    help: Boolean
     charon: Boolean
     charon_host_only: Boolean
     deacon: Boolean
@@ -134,12 +136,19 @@ workflow evaluate_samples {
 // Leftover slots from a killed run would block this one. Use a separate --slot_dir per concurrent pipeline.
 workflow {
     main:
-    if (params.reset_slots) file(params.slot_dir).deleteDir()
-
-    if (params.fasta_csv) {
-        blast_fasta()
+    if (params.help) {
+        // the parameters, from nextflow_schema.json
+        log.info paramsHelp([command: "nextflow run main.nf -profile docker --input samples.csv --charon true --deacon true --nohuman true --evaluate_host true --evaluate_microbial true --blast_db /db/blast/core_nt --store_dir \$PWD/store_dir --outdir results"])
     } else {
-        evaluate_samples()
+        // the parameters against nextflow_schema.json (types, choices, files), before anything starts
+        validateParameters()
+        if (params.reset_slots) file(params.slot_dir).deleteDir()
+
+        if (params.fasta_csv) {
+            blast_fasta()
+        } else {
+            evaluate_samples()
+        }
     }
 
     // the version of each tool, as reported by the processes that ran it

@@ -90,6 +90,23 @@ Main options:
 | `--min_eval_qual`, `--min_eval_length` | `10`, `0` | the summary also gives leak rates on the reads passing these, the same reads for every method (see [docs/details.md](docs/details.md)) |
 | `--max_cpus`, `--max_memory` | `16`, `128.GB` | caps for any one task; `-profile local` suits a laptop |
 
+`nextflow run main.nf --help` lists every parameter (from `nextflow_schema.json`). Parameters are checked against it
+before anything starts, so a wrong value or type stops the run with a message. Where each process publishes its outputs
+is set in `conf/modules.config`.
+
+## Testing
+
+Every process has a stub, so a stub run checks the whole workflow (channels, joins, outputs) in a minute without
+containers, tools or data. Give it a scratch `--store_dir`, as stub runs write placeholder indexes there:
+
+```bash
+nextflow run main.nf -stub -profile local --input samples.csv --charon true --charon_host_only true --deacon true \
+  --deacon_sensitive true --nohuman true --evaluate_host true --evaluate_microbial true --blast_unmapped true \
+  --refs <any small FASTA> --store_dir /tmp/stub_store --outdir /tmp/stub_out
+```
+
+The Python in `bin/` and `analysis/` has unit and end-to-end tests: `python -m unittest discover -s tests`.
+
 ## Outputs
 
 Per sample, in `<outdir>/<sample>/`:

@@ -69,7 +69,6 @@ process pool_blast_queries {
     tag "all samples"
     container 'community.wave.seqera.io/library/simplesam_numpy_pandas_pip_taxoniq:3af1649bdaf86fca'
     containerOptions { blast_cache_mount() }
-    publishDir path: { params.outdir }, mode: 'copy', pattern: "published/**", saveAs: { fn -> fn.replaceFirst(/^published\//, '') }
 
     input:
     // one "sample<TAB>label" line per file, in the order of the files
@@ -91,6 +90,19 @@ ${manifest.join('\n')}
 END_OF_MANIFEST
     pool_blast_queries.py --manifest manifest.tsv --queries queries --cache "${cache}" --max_reads ${params.blast_max_reads ?: 0} --chunk_reads ${blast_chunk_reads()} \
       --read_quals read_quals --min_qual ${params.min_eval_qual} --skip_methods "${params.blast_skip_methods ?: ''}"
+    """
+
+    stub:
+    // no chunks to search: one empty query file per sample and method, and the groups for split_blast_results
+    """
+    cat > groups.tsv <<'END_OF_MANIFEST'
+${manifest.join('\n')}
+END_OF_MANIFEST
+    touch map.tsv selected.tsv
+    while IFS=\$'\\t' read -r sample method; do
+      mkdir -p "published/\$sample"
+      printf '' | gzip > "published/\$sample/\${sample}_\${method}_blast_queries.fasta.gz"
+    done < groups.tsv
     """
 }
 
@@ -163,6 +175,11 @@ process blastn_chunk {
     fi
     mv result.tmp ${out_name}
     """
+
+    stub:
+    """
+    touch results_${chunk.baseName}.txt
+    """
 }
 
 process split_blast_results {
@@ -171,7 +188,6 @@ process split_blast_results {
     tag "all samples"
     container 'community.wave.seqera.io/library/simplesam_numpy_pandas_pip_taxoniq:3af1649bdaf86fca'
     containerOptions { blast_cache_mount() }
-    publishDir path: { params.outdir }, mode: 'copy', saveAs: { fn -> fn.replaceFirst(/^out\//, '') }
 
     input:
     tuple path(map_file), path(selected), path(groups)
@@ -185,6 +201,14 @@ process split_blast_results {
     """
     mkdir -p results
     split_blast_results.py --map ${map_file} --selected ${selected} --groups ${groups} --results_dir results --cache "${cache}"
+    """
+
+    stub:
+    """
+    while IFS=\$'\\t' read -r sample method; do
+      mkdir -p "out/\$sample/blast"
+      touch "out/\$sample/blast/\${sample}.\${method}.results_blastn.txt"
+    done < ${groups}
     """
 }
 
