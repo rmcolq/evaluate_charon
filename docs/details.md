@@ -79,7 +79,9 @@ measured: the summary leaves the `*_microbial_unmapped/map_ebv/map_host/map_host
 `*_host_sampled/unmapped/map_ebv/map_host` columns are empty.
 
 Tier 4 needs `--evaluate_microbial` with `--blast_nonhuman` (the default), which adds a BLAST search with human (taxid 9606)
-excluded.
+excluded. A read searched that way with no non-human hit is human-specific. With `--blast_nonhuman false` the tier 4 columns
+of the summary are empty (not assessed), and the BLAST results are cached apart from those of runs with the non-human search
+(`<cache>_no-nonhuman/`), so neither is mistaken for the other.
 
 ### Leaks among reads that pass a quality filter
 
@@ -119,7 +121,7 @@ read with both mates' bases. Every read's `read_length` and `read_mean_q` are al
 BLAST searches the reads which were called microbial and map to the human reference (`modules/blast.nf`, which takes any
 number of FASTA files). Reads which do not map to the reference at all are not searched, so a human read that
 does not map stays at tier 1. `blast_fasta.nf` runs the same BLAST step on FASTA files you choose (`--fasta_csv
-sample,label,fasta`), and `scripts/unmapped_human_reads.py` uses it to check those reads where there is a truth table. With `--blast_db` the search is local: give the database path without extensions, e.g.
+sample,label,fasta`), and `analysis/unmapped_human_reads.py` uses it to check those reads where there is a truth table. With `--blast_db` the search is local: give the database path without extensions, e.g.
 `--blast_db /db/blast/core_nt`, or a directory holding a database named after it (`/db/blast/core_nt/core_nt.*`), `core_nt` or `nt`. The taxonomy files (`taxdb.btd`, `taxdb.bti`,
 `taxonomy4blast.sqlite3`) must be in the same directory: the run stops at the start if `taxonomy4blast.sqlite3`, which the
 non-human search needs, is missing, and warns if `taxdb` (organism names) is. `core_nt` is NCBI's default for web BLAST and much smaller than `nt`.

@@ -511,7 +511,6 @@ process evaluate_summary {
     path "${unique_id}*_calls.*", emit: calls
     path "${unique_id}*_leaks.*", emit: leaks
     path "${unique_id}*_data.csv", emit: data
-    path "${unique_id}*_taxa.csv", emit: taxa, optional:true
     path "${unique_id}*_accs.csv", emit: accs, optional:true
 
     script:
@@ -523,6 +522,7 @@ process evaluate_summary {
       --host_sampled_ids ${host_sampled_ids} \
       ${params.evaluate_host ? "" : "--no_host_mapping"} \
       ${params.evaluate_microbial ? "" : "--no_microbial_mapping"} \
+      ${params.blast_nonhuman ? "--blast_nonhuman" : ""} \
       --blast_result ${blast_result} \
       --classifier ${classifier} \
       --sample_id ${unique_id} \

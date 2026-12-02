@@ -13,7 +13,7 @@ Standard library only. If matplotlib is available, an ideogram-style figure is w
 Optionally restrict to reads another classifier also processed (--common_ids), because Charon silently
 drops reads below its min quality / length, which the other tools keep.
 
-  scripts/leak_regions.py --outdir out --samples HG02583 HG02922 --classifiers charon deacon nohuman
+  analysis/leak_regions.py --outdir out --samples HG02583 HG02922 --classifiers charon deacon nohuman
 """
 import argparse
 import csv

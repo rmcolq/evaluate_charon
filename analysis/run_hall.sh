@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Replicate the Hall et al. runs: the artificial and simulated metagenomes, one run for nanopore and one for Illumina.
-#   scripts/run_hall.sh <output directory> [extra nextflow options]
+#   analysis/run_hall.sh <output directory> [extra nextflow options]
 # The Charon indexes default to charon_big and charon_big_host_only, fetched by `charon fetch` from the Zenodo records
 # below (pinned, so reruns use the same version). CHARON_DB_* override them with local uncompressed indexes, and REFS
 # with a local copy of the reference. BLAST needs a local database: core_nt matches the web BLAST used to curate the
