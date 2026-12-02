@@ -11,9 +11,12 @@ include { blast_task; blast_db_task; blast_search_pident } from './utils'
 
 // The cache is outside the task directory, so containers need it mounted (created first, or docker creates it as root)
 def blast_cache_root() {
-    // one cache per search setting, so results from other settings are not reused
+    // one cache per search setting, so results from other settings are not reused. Results without the non-human search
+    // (--blast_nonhuman false) are kept apart, as a read's lack of non-human hits means something else there; the
+    // default (with it) keeps the path it always had.
     def human = params.blast_human_db ? "_human-${file(params.blast_human_db).name}-${blast_task()}" : ""
-    return file(params.store_dir).toAbsolutePath().normalize().toString() + "/blast_cache/${blast_db_task()}_pid${blast_search_pident()}${human}"
+    def nonhuman = params.blast_nonhuman ? "" : "_no-nonhuman"
+    return file(params.store_dir).toAbsolutePath().normalize().toString() + "/blast_cache/${blast_db_task()}_pid${blast_search_pident()}${human}${nonhuman}"
 }
 
 def blast_cache_mount() {
