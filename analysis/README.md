@@ -1,28 +1,40 @@
 # Analysis scripts
 
 Run these after the pipeline, on its `--outdir`, in the conda environment from `environment.yml`. Pool one read type
-per run (nanopore or illumina).
+per run (nanopore or illumina). They read the per-sample tables as Parquet or gzipped CSV, whichever the run wrote
+(`tables.py`).
 
-| Script | What it does |
-| --- | --- |
-| `run_hall.sh` | Runs the pipeline on the Hall et al. datasets (`manifests/hall_ont.csv`, `manifests/hall_illumina.csv`), as in our analysis. |
-| `leak_regions.py` | Positions of microbial-called reads that map to the human reference (from `<sample>/mapped/*.microbial.sam`): per-read, per-locus, per-bin tables and a summary. |
-| `compare_common.py` | Host / microbial / unclassified calls on the reads every classifier processed, with 95% Wilson intervals. Reports reads Charon filtered out (below its min quality / length) separately. |
-| `plot_leak_ideogram.py` | One figure per chromosome (chr1-22, X, Y, M) and a PDF: repeat-content and gene tracks, CenSat/rDNA and segdups, then a read-density heatmap per classifier. Also writes `enrichment.tsv`. |
-| `unmapped_human_reads.py` | Where there is a truth table (Hall et al.): `extract` writes the truly human reads each classifier called microbial that do not map to the reference (so BLAST never saw them) as FASTA, with a `--fasta_csv` for `main.nf` (which then runs only the BLAST step); `score` counts how many of them BLAST then finds human (tier 3 and tier 4 thresholds). See its `--help`. |
-| `plot_leak_by_chromosome.py` | Leaked reads per chromosome for each classifier, raw and per 100 Mb, with a chi-square test against length-proportional spread. |
+| Question | Script | What it does |
+| --- | --- | --- |
+| How much does each method leak, over all samples, and how sure is that? | `combine_summaries.py` | Stacks the per-sample summaries (`per_sample.tsv`, one row per sample and method) and pools them per method (`method_totals.tsv`), for all reads and for the reads passing the evaluation filter: counts, leak rates per million reads and per kept read with 95% Wilson intervals, and the per-sample median and range. |
+| With known truth (Hall et al.): how much human does each method really keep, and how much microbial? | `score_truth.py` | Joins each method's per-read calls to a read2truth table or to simulated read headers: human reads kept (true leakage, including reads that do not map) and microbial reads kept (recall), with 95% Wilson intervals, per truth class and, with `--by_source`, per source. |
+| With known truth: would BLAST find the human reads that do not map? | `unmapped_human_reads.py` | `extract` writes the truly human reads each classifier called microbial that do not map to the reference (so BLAST never saw them) as FASTA, with a `--fasta_csv` for `main.nf` (which then runs only the BLAST step); `score` counts how many of them BLAST then finds human (tier 3 and tier 4 thresholds). See its `--help`. |
+| Where in the genome do leaks come from? | `leak_regions.py` | The reads at leak tier 2 or above (`--min_tier 3` for BLAST-confirmed) from the per-read leak tables: per-read, per-locus and per-bin tables, and where each method's kept reads map. |
+| | `plot_leak_ideogram.py` | One figure per chromosome (chr1-22, X, Y, M) and a PDF: repeat-content and gene tracks, CenSat/rDNA and segdups, then a read-density heatmap per classifier. Also writes `enrichment.tsv`. Input: `leak_reads.tsv`. |
+| | `plot_leak_by_chromosome.py` | Leaked reads per chromosome for each classifier, raw and per 100 Mb, with a chi-square test against length-proportional spread. Input: `leak_reads.tsv`. |
+| How long does each method take, and how much memory? | `resources.py` | From `execution_trace.txt`: per method, the median and maximum wall time, CPU use and peak memory per sample (`method_resources.tsv`). |
+| | `run_hall.sh` | Runs the pipeline on the Hall et al. datasets (`manifests/hall_ont.csv`, `manifests/hall_illumina.csv`), as in our analysis. |
 
 ```
+analysis/combine_summaries.py --outdir out --results results/summary
+analysis/score_truth.py --outdir out --samples artificial_ont --classifiers charon charon_host_only deacon nohuman \
+    --truth_tsv read2truth.ont.tsv --by_source --results results/truth
+analysis/resources.py --trace out/pipeline_info/*/execution_trace.txt --results results/resources
 analysis/leak_regions.py --outdir out --samples S1 S2 --classifiers charon deacon deacon_sensitive nohuman
-analysis/compare_common.py --outdir out --samples S1 S2 --classifiers charon deacon deacon_sensitive nohuman
 analysis/plot_leak_ideogram.py --reads results/leak_regions/leak_reads.tsv --samples S1 S2 \
     --classifiers charon deacon deacon_sensitive nohuman --annotations resources/annotations --outdir results/ideogram
 analysis/plot_leak_by_chromosome.py --reads results/leak_regions/leak_reads.tsv --samples S1 S2 \
     --classifiers charon deacon deacon_sensitive nohuman -o results/by_chromosome.png
 ```
 
+On HPRC samples every read is human, so everything a method keeps is a leak except reads from real non-human sequence:
+EBV in particular, as the HPRC cell lines are EBV-transformed (`leak_regions.py` reports where the kept reads map). The
+leak tiers then grade how confidently a kept read is shown to be human; tier 1 minus the EBV and other non-human reads is
+the upper bound.
+
 The Charon threshold sweep scripts (`charon_param_sweep.py`, `compare_param_sweeps.py`) were removed once the sweep was
-finished; they are in the git history.
+finished; they are in the git history, and `score_truth.py` now scores every method against truth.
+`compare_common.py` was removed too: the summary's `_pass` columns compare the methods on the same reads.
 
 `--ref_bed` (default `resources/T2T_ref.bed`) gives the chromosome lengths. The human mitochondrion is the contig
 `JAGYVL020000058.1` in the default references and is plotted as chrM.

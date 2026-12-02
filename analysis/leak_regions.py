@@ -1,72 +1,40 @@
 #!/usr/bin/env python3
-"""Where do microbial-called reads that map to the human (T2T) reference come from?
+"""Where in the human genome do the leaked reads come from?
 
-Reads the `<sample>.<classifier>.microbial.sam` files published in `<outdir>/<sample>/mapped/` (only reads that
-the classifier called microbial are in them) and writes, per sample and classifier:
+Reads the per-read leak tables the pipeline writes (`<outdir>/<sample>/<sample>_<classifier>_leaks.parquet` or
+`.csv.gz`: every read a method kept, with its mapping, BLAST result and leak tier) and takes the reads at or above
+`--min_tier` (default 2: maps to a human contig of the reference with enough of the read aligned at good MAPQ; 3 adds
+a BLAST human hit, 4 human-specific). These are the pipeline's own leak definitions (docs/details.md), so short or
+ambiguous hits of microbial reads to T2T are not counted. Writes, per sample and classifier:
 
-  * leak_reads.tsv   one row per leaked read: locus, MAPQ, divergence, aligned length, query length
+  * leak_reads.tsv   one row per leaked read: locus (primary alignment), MAPQ, divergence, aligned and read length
   * leak_loci.tsv    reads merged into loci (alignments within --merge_dist bp), with how many reads support each
   * leak_bins.tsv    reads per fixed-size genome bin (--bin_size), for an ideogram-style plot
-  * leak_summary.tsv counts by destination (T2T, EBV, other contaminant, unmapped) per sample and classifier
+  * leak_summary.tsv where the kept reads map (human, EBV, other, unmapped) and how many reach each leak tier
 
-Standard library only. If matplotlib is available, an ideogram-style figure is written too.
-Optionally restrict to reads another classifier also processed (--common_ids), because Charon silently
-drops reads below its min quality / length, which the other tools keep.
+leak_reads.tsv is the input of plot_leak_by_chromosome.py and plot_leak_ideogram.py.
 
   analysis/leak_regions.py --outdir out --samples HG02583 HG02922 --classifiers charon deacon nohuman
 """
 import argparse
 import csv
 import os
-import re
-from collections import defaultdict
 
-EBV = "NC_007605.1"
-T2T_PREFIX = "NC_0609"  # CHM13v2.0 RefSeq accessions NC_060925-NC_060948
-# chrM. The default refs carry the human mitochondrion as the HPRC contig JAGYVL020000058.1 (16,544 bp);
-# the CHM13 and rCRS names are accepted in case the refs are changed.
-MITO = ("JAGYVL020000058.1", "CP068254.1", "NC_012920.1")
+from tables import read_sample_table
 
-CIGAR_RE = re.compile(r"(\d+)([MIDNSHP=X])")
+COLUMNS = ["read_id", "ref", "ref_name", "ref_start", "ref_end", "mapq", "divergence", "query_start", "query_end",
+           "seq_length", "total_aligned_prop", "leak_tier"]
 
 
-def parse_sam(path):
-    """Yield (read_id, ref, pos, end, mapq, divergence, aligned_len, query_len, is_primary) for each line."""
-    ref_lengths = {}
-    with open(path) as f:
+def ref_lengths(bed):
+    """Contig -> length, from the human contigs BED file (--ref_bed)."""
+    lengths = {}
+    with open(bed) as f:
         for line in f:
-            if line.startswith("@SQ"):
-                fields = dict(x.split(":", 1) for x in line.rstrip().split("\t")[1:])
-                ref_lengths[fields["SN"]] = int(fields["LN"])
-                continue
-            if line.startswith("@"):
-                continue
-            p = line.rstrip("\n").split("\t")
-            flag, ref, pos, mapq, cigar = int(p[1]), p[2], int(p[3]), int(p[4]), p[5]
-            if ref == "*":
-                continue
-            ref_len = qry_len = aln_len = 0
-            for n, op in CIGAR_RE.findall(cigar):
-                n = int(n)
-                if op in "M=X":
-                    ref_len += n; aln_len += n; qry_len += n
-                elif op in "DN":
-                    ref_len += n
-                elif op in "IS":
-                    qry_len += n
-                elif op == "H":
-                    qry_len += n
-            de = next((float(x[5:]) for x in p[11:] if x.startswith("de:f:")), None)
-            yield p[0], ref, pos, pos + ref_len - 1, mapq, de, aln_len, qry_len, not (flag & 0x900), ref_lengths
-    return
-
-
-def destination(ref):
-    if ref == EBV:
-        return "EBV"
-    if ref.startswith(T2T_PREFIX) or ref in MITO:
-        return "T2T"
-    return "other_contaminant"
+            fields = line.rstrip("\n").split("\t")
+            if len(fields) >= 3 and not fields[0].startswith(("#", "track", "browser")):
+                lengths[fields[0]] = int(fields[2])
+    return lengths
 
 
 def cluster(rows, dist):
@@ -81,75 +49,77 @@ def cluster(rows, dist):
     return loci
 
 
+def destination(ref_name, unmapped):
+    if unmapped:
+        return "unmapped"
+    if ref_name == "EBV":
+        return "EBV"
+    if ref_name in ("", "non-human") or ref_name != ref_name:
+        return "other_contaminant"
+    return "T2T"
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--outdir", default="out", help="pipeline output directory (contains <sample>/mapped/)")
+    ap.add_argument("--outdir", default="out", help="pipeline output directory")
     ap.add_argument("--samples", nargs="+", required=True)
     ap.add_argument("--classifiers", nargs="+", required=True)
+    ap.add_argument("--ref_bed", default=os.path.join(os.path.dirname(__file__), "..", "resources", "T2T_ref.bed"),
+                    help="the human contigs of the reference, for their lengths (default resources/T2T_ref.bed)")
+    ap.add_argument("--min_tier", type=int, default=2, choices=[2, 3, 4], help="leak tier a read must reach")
     ap.add_argument("--results", default="results/leak_regions", help="where to write tables")
     ap.add_argument("--merge_dist", type=int, default=1000, help="merge alignments closer than this (bp)")
     ap.add_argument("--bin_size", type=int, default=1_000_000)
-    ap.add_argument("--common_ids", default=None,
-                    help="TSV/CSV/.out file whose second column holds read ids; keep only those reads (e.g. the reads "
-                         "Charon processed, `<sample>_charon.out`). Applied per sample: use {sample} as a placeholder")
     args = ap.parse_args()
     os.makedirs(args.results, exist_ok=True)
+    lengths = ref_lengths(args.ref_bed)
 
-    reads_out = open(os.path.join(args.results, "leak_reads.tsv"), "w", newline="")
-    loci_out = open(os.path.join(args.results, "leak_loci.tsv"), "w", newline="")
-    bins_out = open(os.path.join(args.results, "leak_bins.tsv"), "w", newline="")
-    sum_out = open(os.path.join(args.results, "leak_summary.tsv"), "w", newline="")
-    rw, lw, bw, sw = (csv.writer(x, delimiter="\t") for x in (reads_out, loci_out, bins_out, sum_out))
+    outs = {name: open(os.path.join(args.results, f"leak_{name}.tsv"), "w", newline="")
+            for name in ("reads", "loci", "bins", "summary")}
+    rw, lw, bw, sw = (csv.writer(outs[n], delimiter="\t") for n in ("reads", "loci", "bins", "summary"))
     rw.writerow(["sample", "classifier", "read_id", "destination", "ref", "start", "end", "mapq",
-                 "divergence", "aligned_len", "query_len", "aligned_frac"])
+                 "divergence", "aligned_len", "query_len", "aligned_frac", "leak_tier"])
     lw.writerow(["sample", "classifier", "ref", "start", "end", "span", "n_reads"])
     bw.writerow(["sample", "classifier", "ref", "ref_length", "bin_start", "n_reads"])
-    sw.writerow(["sample", "classifier", "microbial_reads_mapped", "T2T", "EBV", "other_contaminant"])
+    sw.writerow(["sample", "classifier", "reads_kept", "unmapped", "T2T", "EBV", "other_contaminant",
+                 "tier2", "tier3", "tier4", "min_tier"])
 
     for sample in args.samples:
-        keep = None
-        if args.common_ids:
-            keep = set()
-            with open(args.common_ids.format(sample=sample)) as f:
-                for line in f:
-                    p = line.rstrip("\n").split("\t")
-                    if len(p) > 1:
-                        keep.add(p[1])
         for clf in args.classifiers:
-            path = os.path.join(args.outdir, sample, "mapped", f"{sample}.{clf}.microbial.sam")
-            if not os.path.exists(path) or os.path.getsize(path) == 0:
-                print(f"skip {path}: missing or empty (was --evaluate_microbial on?)")
+            df = read_sample_table(args.outdir, sample, clf, "leaks")
+            if df is None:
                 continue
-            best = {}  # read_id -> best (highest mapq, then longest aligned) primary alignment
-            ref_lengths = {}
-            for rid, ref, pos, end, mapq, de, aln, qlen, primary, ref_lengths in parse_sam(path):
-                if keep is not None and rid not in keep:
-                    continue
-                if not primary:
-                    continue
-                cand = (mapq, aln, ref, pos, end, de, qlen)
-                if rid not in best or cand[:2] > best[rid][:2]:
-                    best[rid] = cand
-            counts = defaultdict(int)
-            t2t_rows = []
-            bins = defaultdict(int)
-            for rid, (mapq, aln, ref, pos, end, de, qlen) in best.items():
-                dest = destination(ref)
-                counts[dest] += 1
-                rw.writerow([sample, clf, rid, dest, ref, pos, end, mapq, "" if de is None else de, aln, qlen,
-                             round(aln / qlen, 3) if qlen else ""])
-                if dest == "T2T":
-                    t2t_rows.append((ref, pos, end, rid))
-                    bins[(ref, ((pos + end) // 2) // args.bin_size * args.bin_size)] += 1
-            for l in cluster(t2t_rows, args.merge_dist):
+            missing = [c for c in COLUMNS if c not in df.columns]
+            if missing:
+                print(f"skip {sample} {clf}: the leaks table has no {', '.join(missing)} (was --evaluate_microbial on?)")
+                continue
+            df = df[COLUMNS]
+            unmapped = df["ref"].isna()
+            dests = [destination(n, u) for n, u in zip(df["ref_name"].fillna(""), unmapped)]
+            counts = {d: dests.count(d) for d in ("unmapped", "T2T", "EBV", "other_contaminant")}
+            tiers = {t: int((df["leak_tier"] >= t).sum()) for t in (2, 3, 4)}
+            sw.writerow([sample, clf, len(df), counts["unmapped"], counts["T2T"], counts["EBV"],
+                         counts["other_contaminant"], tiers[2], tiers[3], tiers[4], args.min_tier])
+
+            leaks = df[df["leak_tier"] >= args.min_tier]
+            rows, bins = [], {}
+            for r in leaks.itertuples(index=False):
+                start, end = int(r.ref_start), int(r.ref_end)
+                aligned = int(r.query_end - r.query_start)
+                rw.writerow([sample, clf, r.read_id, "T2T", r.ref, start, end, int(r.mapq),
+                             "" if r.divergence != r.divergence else r.divergence, aligned, int(r.seq_length),
+                             round(aligned / r.seq_length, 3) if r.seq_length else "", int(r.leak_tier)])
+                rows.append((r.ref, start, end, r.read_id))
+                key = (r.ref, ((start + end) // 2) // args.bin_size * args.bin_size)
+                bins[key] = bins.get(key, 0) + 1
+            for l in cluster(rows, args.merge_dist):
                 lw.writerow([sample, clf, l["ref"], l["start"], l["end"], l["end"] - l["start"] + 1, len(l["reads"])])
             for (ref, b), n in sorted(bins.items()):
-                bw.writerow([sample, clf, ref, ref_lengths.get(ref, ""), b, n])
-            sw.writerow([sample, clf, len(best), counts["T2T"], counts["EBV"], counts["other_contaminant"]])
-            print(f"{sample} {clf}: {len(best)} mapped reads, T2T={counts['T2T']} EBV={counts['EBV']} "
-                  f"other={counts['other_contaminant']}")
-    for x in (reads_out, loci_out, bins_out, sum_out):
-        x.close()
+                bw.writerow([sample, clf, ref, lengths.get(ref, ""), b, n])
+            print(f"{sample} {clf}: {len(df)} kept reads, {len(leaks)} at tier >= {args.min_tier} "
+                  f"(tier2={tiers[2]} tier3={tiers[3]} tier4={tiers[4]})")
+    for f in outs.values():
+        f.close()
 
 
 if __name__ == "__main__":
