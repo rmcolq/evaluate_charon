@@ -1,0 +1,158 @@
+{
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "$id": "https://raw.githubusercontent.com/rmcolq/evaluate_charon/main/nextflow_schema.json",
+    "title": "rmcolq/evaluate_charon parameters",
+    "description": "Evaluate host (human) read removal tools: Charon, deacon and nohuman",
+    "type": "object",
+    "$defs": {
+        "input_output": {
+            "title": "Input and output",
+            "type": "object",
+            "description": "The samples, and where the results and the reusable downloads go.",
+            "properties": {
+                "input": {
+                    "type": "string",
+                    "format": "file-path",
+                    "exists": true,
+                    "schema": "assets/schema_input.json",
+                    "mimetype": "text/csv",
+                    "description": "Samplesheet: sample_id, then fastq_1 (and fastq_2 for pairs) or bam (a BAM/CRAM, with paired true if it holds pairs), and optionally shuffle."
+                },
+                "fasta_csv": {
+                    "type": "string",
+                    "description": "sample,label,fasta of reads to BLAST: run only the BLAST step on them (workflows/blast_fasta.nf) instead of the pipeline."
+                },
+                "outdir": {"type": "string", "default": "output", "description": "Where the results are published."},
+                "store_dir": {
+                    "type": "string",
+                    "default": "store_dir",
+                    "description": "Where indexes, downloads and the BLAST cache are kept between runs; give an absolute path."
+                },
+                "cram_ref": {"type": "string", "description": "Reference FASTA a CRAM input was aligned to."},
+                "keep_downloads": {
+                    "type": "boolean",
+                    "default": false,
+                    "description": "Keep samplesheet FASTQ given as URLs in <store_dir>/downloads for later runs, rather than in the work directory."
+                },
+                "s3_anonymous": {"type": "boolean", "default": false, "description": "Read public S3 buckets without credentials."},
+                "shuffle_seed": {
+                    "type": "integer",
+                    "default": 11,
+                    "description": "Seed for shuffling (the shuffle column) and for sampling the host reads to map."
+                },
+                "read_type": {
+                    "type": "string",
+                    "default": "ont",
+                    "enum": ["ont", "illumina"],
+                    "description": "Read technology: chooses the mapping preset, the prebuilt Charon index and the BLAST defaults (pairs are always mapped as short reads)."
+                }
+            },
+            "required": []
+        },
+        "methods": {
+            "title": "Methods",
+            "type": "object",
+            "description": "The host removal tools to compare, and their settings.",
+            "properties": {
+                "charon": {"type": "boolean", "default": false, "description": "Charon with the full index (human and microbial)."},
+                "charon_host_only": {"type": "boolean", "default": false, "description": "Charon with the host-only index."},
+                "deacon": {"type": "boolean", "default": false, "description": "deacon with its defaults."},
+                "deacon_sensitive": {"type": "boolean", "default": false, "description": "deacon with -a 1 -r 0 (its high sensitivity settings)."},
+                "nohuman": {"type": "boolean", "default": false, "description": "nohuman."},
+                "db": {"type": "string", "description": "Charon index (uncompressed), a path or URL. Unset: the prebuilt index of size --charon_index for --read_type, fetched from Zenodo."},
+                "db_host_only": {"type": "string", "description": "Charon host-only index for --charon_host_only. Unset: the prebuilt big host-only index."},
+                "charon_index": {"type": "string", "default": "big", "enum": ["big", "small"], "description": "Prebuilt Charon index fetched when --db is unset."},
+                "charon_index_record": {"type": "string", "description": "Zenodo record to fetch the prebuilt indexes from (pins a version); unset: the latest version."},
+                "charon_container": {"type": "string", "default": "docker.io/rmcolq/charon:v1.2.0", "description": "Charon container image (v1.1.9 or later)."},
+                "charon_args": {"type": "string", "default": "", "description": "Extra options for charon dehost, e.g. \"--confidence 10\"."},
+                "deacon_index": {"type": "string", "default": "panhuman-1", "description": "deacon index to fetch."}
+            }
+        },
+        "evaluation": {
+            "title": "Evaluation",
+            "type": "object",
+            "description": "Mapping of the host and kept reads, leak tiers and the summary.",
+            "properties": {
+                "evaluate_host": {"type": "boolean", "default": false, "description": "Map a sample of the reads each method calls host."},
+                "evaluate_microbial": {"type": "boolean", "default": false, "description": "Map and BLAST the reads each method keeps (leak tiers 2-4)."},
+                "refs": {
+                    "type": "string",
+                    "default": "https://zenodo.org/records/24591756/files/T2T_ref_plus_EBV_fungi_mycoplasma.fa.gz?download=1",
+                    "description": "Mapping reference: human (T2T) plus EBV, fungi and Mycoplasma; a path or URL (downloaded once into --store_dir)."
+                },
+                "ref_bed": {"type": "string", "default": "resources/T2T_ref.bed", "description": "The human contigs of --refs; a read mapped to any other contig is not human."},
+                "host_eval_reads": {"type": "integer", "default": 250000, "description": "About how many of the reads each method calls host are sampled at random and mapped."},
+                "kept_complexity": {"type": "boolean", "default": true, "description": "Sequence complexity (gzip compression ratio, as Charon's) of every read a method keeps."},
+                "min_eval_qual": {"type": "number", "default": 10, "description": "Mean quality (Phred of the mean error probability) a read needs for the _pass view of the summary."},
+                "min_eval_length": {"type": "integer", "default": 0, "description": "Length a read needs for the _pass view of the summary."},
+                "leak_min_aligned_prop": {"type": "number", "default": 0.5, "description": "Leak tier 2: the fraction of the read its human alignment must cover."},
+                "leak_min_mapq": {"type": "integer", "default": 10, "description": "Leak tier 2: the MAPQ the human alignment needs."},
+                "publish_reads": {"type": "boolean", "default": true, "description": "Copy the reads each method keeps (and Charon leaves unclassified) to <outdir>/<sample>/reads."},
+                "map_unclassified": {"type": "boolean", "default": true, "description": "Map the reads Charon leaves unclassified (with --publish_reads)."}
+            }
+        },
+        "blast": {
+            "title": "BLAST",
+            "type": "object",
+            "description": "Confirming human reads among the reads each method keeps (leak tiers 3, 4 and 1a).",
+            "properties": {
+                "blast_db": {"type": "string", "description": "Local BLAST database (path without extensions, e.g. /db/blast/core_nt). Unset: remote BLAST at NCBI (slow, and sends the reads to NCBI)."},
+                "blast_human_db": {"type": "string", "description": "Human genome BLAST database for the best human hit. Unset: human_genome beside --blast_db (the run stops if there is none); \"none\": no human database."},
+                "blast_nonhuman": {"type": "boolean", "default": true, "description": "Also search with human excluded, for the best non-human hit (leak tier 4)."},
+                "blast_unmapped": {"type": "boolean", "default": false, "description": "Also BLAST the kept reads which map nowhere in --refs (leak tier 1a)."},
+                "blast_min_cov": {"type": "number", "description": "Leak tier 3: query coverage (%) of the human hit. Unset: 80 for Illumina, 50 for nanopore."},
+                "blast_min_pident": {"type": "number", "description": "Leak tier 3: identity (%) of the human hit. Unset: 90 for Illumina, 70 for nanopore."},
+                "blast_bitscore_ratio": {"type": "number", "default": 1.1, "description": "Leak tier 4: the human bitscore must be this multiple of the best non-human bitscore."},
+                "blast_task": {"type": "string", "description": "blastn -task for all searches. Unset: megablast against --blast_db; against the human database megablast for Illumina, dc-megablast for nanopore."},
+                "blast_max_targets": {"type": "integer", "default": 25, "description": "Hits kept per read for each search."},
+                "blast_threads": {"type": "integer", "default": 16, "description": "Threads for each local BLAST task."},
+                "blast_chunk_reads": {"type": "integer", "description": "Reads per search. Unset: 5000 local, 20 remote."},
+                "blast_max_reads": {"type": "integer", "description": "Search a fixed random sample of this many reads per sample and method, plus every read at or above --min_eval_qual. Unset: all."},
+                "blast_skip_methods": {"type": "string", "description": "Comma-separated methods to search nothing new for (only their cached results count)."},
+                "blast_cache": {"type": "boolean", "default": true, "description": "Keep BLAST results per read in <store_dir>/blast_cache for later runs."},
+                "blast_remote_timeout": {"type": "string", "default": "20m", "description": "Longest a single remote search may take before it counts as a failed attempt."}
+            }
+        },
+        "samples_in_flight": {
+            "title": "Samples in flight",
+            "type": "object",
+            "description": "Limits on how many samples are processed at once, to bound disk use.",
+            "properties": {
+                "max_concurrent_samples": {"type": "integer", "default": 1, "minimum": 1, "description": "Samples in flight at once; the per-step task limits follow it. Give it on the command line, not in a -c config."},
+                "slot_dir": {"type": "string", "description": "Directory of the sample slots; use one per concurrent pipeline run. Unset: .charon_slots in the launch directory."},
+                "slot_timeout": {"type": "integer", "default": 1440, "description": "Minutes after which a leftover slot (from a killed run) is reclaimed."},
+                "reset_slots": {"type": "boolean", "default": true, "description": "Clear the slot directory at the start and end of the run."},
+                "eager_cleanup": {"type": "boolean", "default": true, "description": "Delete task files once used (nf-boost); cleaned tasks re-run on -resume."}
+            }
+        },
+        "resources": {
+            "title": "Resources",
+            "type": "object",
+            "description": "Caps on any one task's requests.",
+            "properties": {
+                "max_cpus": {"type": "integer", "default": 16, "description": "Most CPUs any one task may request."},
+                "max_memory": {"type": "string", "default": "128.GB", "pattern": "^\\d+(\\.\\d+)?\\.?\\s*(K|M|G|T)?B$", "description": "Most memory any one task may request, e.g. 128.GB."},
+                "max_time": {"type": "string", "default": "240.h", "pattern": "^(\\d+(\\.\\d+)?\\.?\\s*(ms|s|m|h|d)\\s*)+$", "description": "Longest any one task may run, e.g. 240.h."}
+            }
+        },
+        "generic": {
+            "title": "Generic options",
+            "type": "object",
+            "description": "Internal settings, rarely changed.",
+            "properties": {
+                "trace_report_suffix": {"type": "string", "hidden": true, "description": "Suffix of the pipeline_info directory (the start time)."},
+                "tracedir": {"type": "string", "hidden": true, "description": "Where the trace, report, timeline and software versions go."},
+                "help": {"type": "boolean", "default": false, "hidden": true, "description": "List the parameters and run nothing."}
+            }
+        }
+    },
+    "allOf": [
+        {"$ref": "#/$defs/input_output"},
+        {"$ref": "#/$defs/methods"},
+        {"$ref": "#/$defs/evaluation"},
+        {"$ref": "#/$defs/blast"},
+        {"$ref": "#/$defs/samples_in_flight"},
+        {"$ref": "#/$defs/resources"},
+        {"$ref": "#/$defs/generic"}
+    ]
+}

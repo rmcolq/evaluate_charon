@@ -33,6 +33,12 @@ process acquire_slot {
       sleep 30
     done
     """
+
+    stub:
+    // stub tasks take no time, so there is nothing to wait for
+    """
+    mkdir -p "${params.slot_dir}/${unique_id}"
+    """
 }
 
 process release_slot {
@@ -44,6 +50,11 @@ process release_slot {
     val(unique_id)
 
     script:
+    """
+    rm -rf "${params.slot_dir}/${unique_id}"
+    """
+
+    stub:
     """
     rm -rf "${params.slot_dir}/${unique_id}"
     """
