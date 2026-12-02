@@ -123,6 +123,11 @@ BLAST_COLUMNS = ["read_id", "taxids", "names", "human_accs", "blast_human", "pid
                  "nonhuman_pident", "nonhuman_taxid", "nonhuman_name", "blast_nonhuman_run", "blast_failed",
                  "blast_searched"]
 
+def as_bool(values):
+    """A True/False column with missing values (from a left join) as False, without pandas' deprecated downcasting of
+    object columns in fillna."""
+    return values.eq(True)
+
 def is_human_hit(staxids):
     return "9606" in staxids.split(";")
 
@@ -246,16 +251,16 @@ def collapse_mates(blast_df, min_blast_cov, min_blast_pident, bitscore_ratio):
     df["pair_id"] = df["read_id"].astype(str).str.replace(r"/[12]$", "", regex=True)
     if df["pair_id"].is_unique and (df["pair_id"] == df["read_id"]).all():
         return blast_df
-    human = df["blast_human"].fillna(False).astype(bool)
+    human = as_bool(df["blast_human"])
     good = human & (df["human_qcov"] >= min_blast_cov) & (df["human_pident"] >= min_blast_pident)
     specific = good & (df["nonhuman_bitscore"].isna() | (df["human_bitscore"] >= bitscore_ratio * df["nonhuman_bitscore"]))
-    df["_searched"] = ~df["blast_failed"].fillna(False).astype(bool)
+    df["_searched"] = ~as_bool(df["blast_failed"])
     df["_specific"], df["_good"], df["_human"] = specific, good, human
     df["_bitscore"] = df["human_bitscore"].fillna(-1)
     all_failed = ~df.groupby("pair_id")["_searched"].transform("any")
     df["blast_failed"] = all_failed
     # a pair was searched if either mate was
-    df["blast_searched"] = df.groupby("pair_id")["blast_searched"].transform(lambda s: s.fillna(False).astype(bool).any())
+    df["blast_searched"] = df.groupby("pair_id")["blast_searched"].transform(lambda s: as_bool(s).any())
     df = df.sort_values(["_searched", "_specific", "_good", "_human", "_bitscore"], ascending=False, kind="stable")
     df = df.drop_duplicates("pair_id", keep="first")
     df["read_id"] = df["pair_id"]
@@ -267,8 +272,11 @@ def load_both_sam(host_sam, microbial_sam):
     microbial_df = load_map_info_from_sam(microbial_sam)
     host_df.drop(host_df[host_df.read_id.isin(microbial_df.read_id)].index, inplace=True)
     sys.stderr.write("COMBINE DATAFRAMES\n")
-    df = pd.concat([host_df, microbial_df], ignore_index=True)
-    return df
+    # empty tables (e.g. no host mapping) are left out: concatenating them is deprecated in pandas
+    frames = [df for df in (host_df, microbial_df) if not df.empty]
+    if not frames:
+        return pd.DataFrame(columns=MAP_COLUMNS)
+    return pd.concat(frames, ignore_index=True)
 
 def load_sampled_ids(path):
     """Read ids of the host reads which were mapped, one per line. None (no file given) means no sampling information,
@@ -417,7 +425,7 @@ def add_microbial_counts_to_summary(df, summary, classifier, prefix, microbial_m
 
     # reads whose BLAST search could not be completed: not shown to be human, but not shown to be non-human either.
     # (BLAST confirmation of a human hit is leak tier 3, with its coverage and identity thresholds.)
-    blast_failed = microbial_host_df["blast_failed"].fillna(False).astype(bool) if "blast_failed" in microbial_host_df else pd.Series(False, index=microbial_host_df.index)
+    blast_failed = as_bool(microbial_host_df["blast_failed"]) if "blast_failed" in microbial_host_df else pd.Series(False, index=microbial_host_df.index)
     summary[f"num_microbial_map_host_blast_failed_{classifier}"] = int(blast_failed.sum())
 
     # of the reads the method kept; undefined when it kept none
@@ -483,7 +491,7 @@ def add_leak_tiers(df, min_blast_cov, min_blast_pident, bitscore_ratio, min_alig
 
 def good_human_hit(df, min_blast_cov, min_blast_pident):
     """A BLAST human hit with at least min_blast_cov % query coverage and min_blast_pident % identity."""
-    human_hit = df["blast_human"].fillna(False).astype(bool)
+    human_hit = as_bool(df["blast_human"])
     if df["human_qcov"].notna().any():
         human_hit = human_hit & (df["human_qcov"] >= min_blast_cov) & (df["human_pident"] >= min_blast_pident)
     return human_hit
@@ -491,7 +499,7 @@ def good_human_hit(df, min_blast_cov, min_blast_pident):
 def human_specific(df, bitscore_ratio):
     """Searched with the non-human search, and the best human bitscore is at least bitscore_ratio times the best
     non-human one (or there was no non-human hit)."""
-    nonhuman_run = df["blast_nonhuman_run"].fillna(False).astype(bool)
+    nonhuman_run = as_bool(df["blast_nonhuman_run"])
     return nonhuman_run & (df["nonhuman_bitscore"].isna()
                            | (df["human_bitscore"] >= bitscore_ratio * df["nonhuman_bitscore"]))
 
@@ -824,7 +832,7 @@ def main():
     for column in ["taxids", "names", "human_accs"]:
         classifier_df[column] = classifier_df[column].fillna("")
     for column in ["blast_human", "blast_failed", "blast_searched"]:
-        classifier_df[column] = classifier_df[column].fillna(False).astype(bool)
+        classifier_df[column] = as_bool(classifier_df[column])
     # a read was compared with non-human sequence if it was searched in a run with the non-human search
     classifier_df["blast_nonhuman_run"] = classifier_df["blast_searched"] & args.blast_nonhuman
 
