@@ -22,7 +22,6 @@ process run_nohuman {
     tag "${unique_id}"
     label "process_long"
     container 'community.wave.seqera.io/library/nohuman:0.5.1--69df84d3602dde50'
-    maxForks 2
 
     input:
     tuple val(unique_id), path(fastq)

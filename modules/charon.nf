@@ -43,7 +43,6 @@ process run_charon {
     memory { charon_memory(db, task.attempt) }
     tag "${unique_id} ${name}"
     container params.charon_container
-    maxForks 4
 
     publishDir path: { "${params.outdir}/${unique_id}/" }, mode: 'copy', pattern: "*.out"
 
