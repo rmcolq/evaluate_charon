@@ -11,6 +11,8 @@ from simplesam import Reader
 import re
 from collections import defaultdict
 
+import blast_scope
+
 ebv_accs = ["NC_007605.1","NC_009334.1"]
 # The human contigs of the mapping reference (--ref_bed): accession -> short name, e.g. "chr1" or "chrM". A read mapped
 # anywhere else (EBV, fungi, Mycoplasma, ...) is not human.
@@ -118,10 +120,108 @@ def load_map_info_from_sam(sam):
     sys.stderr.write("Found " + str(df.shape)  + " entries\n")
     return df
 
+ALN_FIELDS = ["ref", "ref_name", "pos", "mapq", "length", "prop", "identity", "type"]
+ALN_COLUMNS = ["read_id"] + [f"{side}_aln_{f}" for side in ("human", "nonhuman") for f in ALN_FIELDS]
+MAP_STATES = ["unmapped", "human_good", "human_weak", "non_human", "both"]
+
+def _aln_tag(fields, name):
+    for tag in fields[11:]:
+        if tag.startswith(name + ":"):
+            return tag.split(":", 2)[2]
+    return None
+
+def load_alignment_details(sams):
+    """The best human and the best non-human alignment of each read (or pair) in one or more SAM files, from every
+    record: primary, supplementary and secondary (the kept reads are mapped with --secondary=yes -N 5, so a non-human
+    alignment beside a human primary is seen). A read's first SAM wins if it is in several. The best alignment of a
+    side is the primary if it is on that side, otherwise the one with the highest alignment score (AS), then the longest.
+    For each side: ref, ref_name, pos (1-based), mapq (minimap2 gives a secondary MAPQ 0), length (read bases aligned),
+    prop (length / read length; for a primary, its mate's supplementary pieces are added, as for tier 2's
+    total_aligned_prop), identity (1 - NM / alignment columns, M+I+D) and type (primary, supplementary, secondary).
+    Also has_human / has_nonhuman: any record on that side."""
+    best = {}
+    seen = set()
+    for sam in sams:
+        if sam is None or not os.path.exists(sam) or os.path.getsize(sam) == 0:
+            continue
+        records = defaultdict(list)
+        supp = defaultdict(int)  # (read, mate) -> aligned bases of supplementary records
+        with open(sam) as f:
+            for line in f:
+                if line.startswith("@"):
+                    continue
+                fields = line.rstrip("\n").split("\t")
+                if len(fields) < 11:
+                    continue
+                flag = int(fields[1])
+                if flag & 0x4 or fields[2] == "*":
+                    continue
+                read_id = re.sub(r"/[12]$", "", fields[0])
+                if read_id in seen:
+                    continue
+                ops = [(int(n), op) for n, op in CIGAR_OPS.findall(fields[5])]
+                clip_left, clip_right, aligned = cigar_summary(fields[5])
+                read_len = sum(n for n, op in ops if op in "MIS=XH")
+                columns = sum(n for n, op in ops if op in "MID=X")
+                nm = _aln_tag(fields, "NM")
+                score = _aln_tag(fields, "AS")
+                kind = "secondary" if flag & 0x100 else "supplementary" if flag & 0x800 else "primary"
+                mate = flag & 0xC0
+                if kind == "supplementary":
+                    supp[(read_id, mate)] += aligned
+                records[read_id].append({
+                    "ref": fields[2], "pos": int(fields[3]), "mapq": int(fields[4]), "length": aligned,
+                    "read_len": read_len, "identity": 1 - float(nm) / columns if nm is not None and columns else np.nan,
+                    "type": kind, "mate": mate, "score": float(score) if score is not None else -1.0,
+                    "human": fields[2] in human_contigs})
+        for read_id, recs in records.items():
+            seen.add(read_id)
+            row = {"read_id": read_id}
+            for side, is_human in (("human", True), ("nonhuman", False)):
+                cands = [r for r in recs if r["human"] == is_human]
+                row[f"has_{side}"] = bool(cands)
+                if not cands:
+                    continue
+                r = max(cands, key=lambda r: (r["type"] == "primary", r["score"], r["length"]))
+                length = r["length"] + (supp.get((read_id, r["mate"]), 0) if r["type"] == "primary" else 0)
+                row.update({f"{side}_aln_ref": r["ref"], f"{side}_aln_ref_name": ref_name(r["ref"]),
+                            f"{side}_aln_pos": r["pos"], f"{side}_aln_mapq": r["mapq"],
+                            f"{side}_aln_length": r["length"],
+                            f"{side}_aln_prop": length / r["read_len"] if r["read_len"] else np.nan,
+                            f"{side}_aln_identity": r["identity"], f"{side}_aln_type": r["type"]})
+            best[read_id] = row
+    return pd.DataFrame(list(best.values()), columns=ALN_COLUMNS + ["has_human", "has_nonhuman"])
+
+def add_map_state(df, min_aligned_prop, min_mapq, mapped):
+    """map_state of each read, from load_alignment_details' columns: unmapped (no alignment), human_good (only human
+    alignments, the best passing tier 2's tests: aligned proportion >= min_aligned_prop and MAPQ >= min_mapq), human_weak
+    (only human alignments, the best failing them), non_human (only alignments to other contigs: EBV, fungi,
+    Mycoplasma), both (human and non-human alignments; human_aln_good then says whether the human one passes). Empty for
+    reads that were not mapped (mapped False: e.g. host reads not sampled, or no microbial mapping).
+    human_aln_good: the best human alignment passes tier 2's tests (empty without a human alignment)."""
+    for column in ALN_COLUMNS[1:] + ["has_human", "has_nonhuman"]:
+        if column not in df.columns:
+            df[column] = np.nan
+    has_human, has_nonhuman = as_bool(df["has_human"]), as_bool(df["has_nonhuman"])
+    good = (pd.to_numeric(df["human_aln_prop"], errors="coerce") >= min_aligned_prop) \
+        & (pd.to_numeric(df["human_aln_mapq"], errors="coerce") >= min_mapq)
+    df["human_aln_good"] = good.where(has_human, other=np.nan).astype(object)
+    df.loc[has_human, "human_aln_good"] = good[has_human].astype(bool)
+    state = np.select([has_human & has_nonhuman, has_human & good, has_human, has_nonhuman],
+                      ["both", "human_good", "human_weak", "non_human"], default="unmapped")
+    df["map_state"] = np.where(mapped, state, "")
+    return df.drop(columns=["has_human", "has_nonhuman"])
+
 BLAST_COLUMNS = ["read_id", "taxids", "names", "human_accs", "blast_human", "pident", "top_hit",
                  "human_bitscore", "human_qcov", "human_pident", "nonhuman_bitscore", "nonhuman_qcov",
                  "nonhuman_pident", "nonhuman_taxid", "nonhuman_name", "blast_nonhuman_run", "blast_failed",
-                 "blast_searched"]
+                 "blast_searched", "human_hit", "nonhuman_acc", "blast_sampled", "blast_stratum"]
+
+def new_blast_entry(read_id):
+    return {"read_id":read_id, "taxids":[], "names":[], "human_accs":[], "blast_human":False,
+            "pident":0, "top_hit":None, "human_bitscore":np.nan, "human_qcov":np.nan, "human_pident":np.nan,
+            "nonhuman_bitscore":np.nan, "nonhuman_qcov":np.nan, "nonhuman_pident":np.nan,
+            "nonhuman_taxid":None, "nonhuman_name":None, "human_hit":None, "nonhuman_acc":None}
 
 def as_bool(values):
     """A True/False column with missing values (from a left join) as False, without pandas' deprecated downcasting of
@@ -166,6 +266,7 @@ def load_blast_info(blast_results):
     seen = set()
     failed_ids = set()
     searched_ids = set()
+    sampled = {}  # read id -> stratum, for reads in the stratified sample of filtered reads
     with open(blast_results, 'r') as f:
         for line in f:
             if len(line.strip())==0:
@@ -174,6 +275,11 @@ def load_blast_info(blast_results):
                 # the read could not be searched (e.g. a remote BLAST kept failing), so it has no BLAST result
                 failed_ids.add(line.rstrip("\n").split("\t")[1])
                 continue
+            if line.startswith("sampled\t"):
+                # a read the evaluation filter removes, searched as part of the stratified sample (blast_scope.py)
+                fields = line.rstrip("\n").split("\t")
+                sampled[fields[1]] = fields[2] if len(fields) > 2 else ""
+                continue
             if line.startswith("searched\t"):
                 # the search of this read finished, whether or not it had hits
                 searched_ids.add(line.rstrip("\n").split("\t")[1])
@@ -181,10 +287,9 @@ def load_blast_info(blast_results):
             hit_set, parts = parse_blast_line(line)
             qseqid,sacc,sscinames,staxids,sstart,send,evalue,pident,length,bitscore,qcovs = parts
             pident, bitscore, qcovs = float(pident), float(bitscore), float(qcovs)
-            entry = details.setdefault(qseqid, {"read_id":qseqid, "taxids":[], "names":[], "human_accs":[], "blast_human":False,
-                        "pident":0, "top_hit":None, "human_bitscore":np.nan, "human_qcov":np.nan, "human_pident":np.nan,
-                        "nonhuman_bitscore":np.nan, "nonhuman_qcov":np.nan, "nonhuman_pident":np.nan,
-                        "nonhuman_taxid":None, "nonhuman_name":None})
+            if qseqid not in details:
+                details[qseqid] = new_blast_entry(qseqid)
+            entry = details[qseqid]
             # hits from the human genome database (--blast_human_db) are human, whatever their taxid column says
             human = hit_set == "human" or is_human_hit(staxids)
 
@@ -192,9 +297,10 @@ def load_blast_info(blast_results):
             if human:
                 if not bitscore <= entry["human_bitscore"]:
                     entry["human_bitscore"], entry["human_qcov"], entry["human_pident"] = bitscore, qcovs, pident
+                    entry["human_hit"] = f"{sacc}:{sstart}-{send}"
             elif not bitscore <= entry["nonhuman_bitscore"]:
                 entry["nonhuman_bitscore"], entry["nonhuman_qcov"], entry["nonhuman_pident"] = bitscore, qcovs, pident
-                entry["nonhuman_taxid"], entry["nonhuman_name"] = staxids, sscinames
+                entry["nonhuman_taxid"], entry["nonhuman_name"], entry["nonhuman_acc"] = staxids, sscinames, sacc
 
             if hit_set == "human":
                 entry["blast_human"] = True
@@ -212,11 +318,8 @@ def load_blast_info(blast_results):
                 entry["blast_human"] = True
                 entry["human_accs"].append(f"{sacc}:{sstart}-{send}")
                 entry["pident"] = pident
-    for read_id in (failed_ids | searched_ids) - set(details):
-        details[read_id] = {"read_id":read_id, "taxids":[], "names":[], "human_accs":[], "blast_human":False,
-                        "pident":0, "top_hit":None, "human_bitscore":np.nan, "human_qcov":np.nan, "human_pident":np.nan,
-                        "nonhuman_bitscore":np.nan, "nonhuman_qcov":np.nan, "nonhuman_pident":np.nan,
-                        "nonhuman_taxid":None, "nonhuman_name":None}
+    for read_id in (failed_ids | searched_ids | set(sampled)) - set(details):
+        details[read_id] = new_blast_entry(read_id)
     for entry in details.values():
         nonhuman_lines = entry.pop("_nonhuman_lines", [])
         if not entry.pop("_all_run", False):
@@ -232,6 +335,8 @@ def load_blast_info(blast_results):
                 entry["top_hit"] = entry["nonhuman_taxid"]
         entry["blast_failed"] = entry["read_id"] in failed_ids
         entry["blast_searched"] = entry["read_id"] in searched_ids
+        entry["blast_sampled"] = entry["read_id"] in sampled
+        entry["blast_stratum"] = sampled.get(entry["read_id"])
         entry["taxids"] = ";".join(sorted(set(entry["taxids"])))
         entry["names"] = ";".join(sorted(set(entry["names"])))
         entry["human_accs"] = ";".join(sorted(set(entry["human_accs"])))
@@ -261,6 +366,10 @@ def collapse_mates(blast_df, min_blast_cov, min_blast_pident, bitscore_ratio):
     df["blast_failed"] = all_failed
     # a pair was searched if either mate was
     df["blast_searched"] = df.groupby("pair_id")["blast_searched"].transform(lambda s: as_bool(s).any())
+    if "blast_sampled" in df.columns:
+        # both mates are sampled together (pool_blast_queries.py samples pairs)
+        df["blast_sampled"] = df.groupby("pair_id")["blast_sampled"].transform(lambda s: as_bool(s).any())
+        df["blast_stratum"] = df.groupby("pair_id")["blast_stratum"].transform("first")
     df = df.sort_values(["_searched", "_specific", "_good", "_human", "_bitscore"], ascending=False, kind="stable")
     df = df.drop_duplicates("pair_id", keep="first")
     df["read_id"] = df["pair_id"]
@@ -487,6 +596,16 @@ def add_leak_tiers(df, min_blast_cov, min_blast_pident, bitscore_ratio, min_alig
     # has a human BLAST hit passing the tier 3 thresholds (1); 2 if it is also human-specific by the tier 4 test
     t1a = microbial & df["unmapped"] & human_hit
     df["leak_tier1a"] = t1a.astype(int) + (t1a & human_specific(df, bitscore_ratio)).astype(int)
+    add_blast_tests(df, min_blast_cov, min_blast_pident, bitscore_ratio)
+    return df
+
+def add_blast_tests(df, min_blast_cov, min_blast_pident, bitscore_ratio):
+    """The BLAST tests of the leak tiers on their own, whatever the mapping, for every read (the five categories):
+    blast_human_pass, a human hit passing coverage and identity (tier 3's test); blast_human_specific, that and the
+    bitscore ratio test (tier 4's)."""
+    human_hit = good_human_hit(df, min_blast_cov, min_blast_pident)
+    df["blast_human_pass"] = human_hit
+    df["blast_human_specific"] = human_hit & human_specific(df, bitscore_ratio)
     return df
 
 def good_human_hit(df, min_blast_cov, min_blast_pident):
@@ -535,6 +654,51 @@ def add_complexity(df, path):
 
 def passes_eval_filter(df, min_qual, min_length):
     return (df["read_mean_q"] >= min_qual) & (df["read_length"] >= min_length)
+
+def add_blast_scope(df, min_qual, min_length, have_quals=True):
+    """passes_filter: the read's own mean quality and length pass --min_eval_qual and --min_eval_length (the BLAST
+    scope, the same for every method; True for every read without a read quality table, as then nothing is filtered).
+    filter_stratum: the stratum of a read failing it (blast_scope.py), else empty. blast_any_hit: the read was searched
+    and has a BLAST hit, human or not."""
+    if have_quals and "read_mean_q" in df.columns:
+        q = pd.to_numeric(df["read_mean_q"], errors="coerce")
+        length = pd.to_numeric(df["read_length"], errors="coerce").fillna(0)
+        df["passes_filter"] = passes_eval_filter(df, min_qual, min_length).fillna(False).astype(bool)
+        df["filter_stratum"] = [None if ok else blast_scope.stratum(None if pd.isna(v) else float(v), float(n), min_qual, min_length)
+                                for ok, v, n in zip(df["passes_filter"], q, length)]
+    else:
+        df["passes_filter"] = True
+        df["filter_stratum"] = None
+    for column in ["blast_sampled"]:
+        df[column] = as_bool(df[column]) if column in df.columns else False
+    if "blast_stratum" not in df.columns:
+        df["blast_stratum"] = None
+    hit = df["human_bitscore"].notna() | df["nonhuman_bitscore"].notna() | (df["taxids"].fillna("") != "")
+    df["blast_any_hit"] = as_bool(df["blast_searched"]) & hit
+    return df
+
+def blast_population(df, blast_unmapped, kept=None):
+    """The kept reads (or those of the mask kept) that are BLAST queries (extract_microbial_host_hits): any human
+    alignment, or (with --blast_unmapped) no alignment. Reads mapping only to non-human contigs are not searched."""
+    if kept is None:
+        kept = df["classification"] == "microbial"
+    state = df["map_state"] if "map_state" in df.columns else pd.Series("", index=df.index)
+    return kept & (state.isin(["human_good", "human_weak", "both"]) | ((state == "unmapped") & blast_unmapped))
+
+def write_strata(df, prefix, sample_id, classifier, min_qual, min_length, blast_unmapped, kept=None):
+    """<prefix>_strata.csv: per stratum of the filtered reads, how many kept reads are BLAST queries (n_reads, the
+    population of the stratified sample), how many were sampled, searched and failed; and the passing reads as the
+    stratum "pass". For extrapolating from the sample to every filtered read."""
+    population = blast_population(df, blast_unmapped, kept)
+    rows = []
+    for name in ["pass"] + blast_scope.strata(min_qual, min_length):
+        in_stratum = population & (df["passes_filter"] if name == "pass" else (df["filter_stratum"] == name))
+        rows.append({"sample_id": sample_id, "classifier": classifier, "stratum": name,
+                     "n_reads": int(in_stratum.sum()),
+                     "n_sampled": int((in_stratum & df["blast_sampled"]).sum()) if name != "pass" else None,
+                     "n_searched": int((in_stratum & as_bool(df["blast_searched"])).sum()),
+                     "n_failed": int((in_stratum & as_bool(df["blast_failed"])).sum())})
+    pd.DataFrame(rows).to_csv(Path(f"{prefix}_strata.csv"), index=False)
 
 def add_counts_view(df, summary, classifier, num_reads, num_missing, suffix="", microbial_mapped=True,
                     nonhuman_searched=True, blast_unmapped=False):
@@ -694,7 +858,7 @@ def write_compact_tables(df, prefix):
     _leaks: every read called microbial, with all features, mapping, BLAST and tier columns."""
     columns = ["read_id", "sample_id", "classifier", "classification", "status"]
     calls = df[columns].astype(str)
-    for column in ["read_length", "read_mean_q", "read_compression"]:
+    for column in ["read_length", "read_mean_q", "read_compression", "passes_filter", "map_state"]:
         if column in df.columns:
             calls[column] = df[column]
     write_table(calls, f"{prefix}_calls")
@@ -796,8 +960,8 @@ def main():
     parser.add_argument("--min_mapq", dest="min_mapq", type=int, default=10, help="Minimum MAPQ of the human alignment to count at leak tier 2")
     parser.add_argument("--bitscore_ratio", dest="bitscore_ratio", type=float, default=1.1, help="Human bitscore must be at least this multiple of the best non-human bitscore to count at leak tier 4")
     parser.add_argument("--read_quals", dest="read_quals", default=None, help="read_id, length and mean_q of every input read (read_qualities.py), for the leak rates on reads passing --min_eval_qual and --min_eval_length")
-    parser.add_argument("--min_eval_qual", dest="min_eval_qual", type=float, default=10, help="Mean quality a read needs for the leak rates on passing reads")
-    parser.add_argument("--min_eval_length", dest="min_eval_length", type=int, default=0, help="Length a read needs for the leak rates on passing reads")
+    parser.add_argument("--min_eval_qual", dest="min_eval_qual", type=float, default=7, help="Mean quality a read needs for the leak rates on passing reads")
+    parser.add_argument("--min_eval_length", dest="min_eval_length", type=int, default=140, help="Length a read needs for the leak rates on passing reads")
 
     args = parser.parse_args()
     human_contigs.update(load_ref_bed(args.ref_bed))
@@ -838,6 +1002,16 @@ def main():
 
     classifier_df["sample_id"] = sample_id
     classifier_df["classifier"] = classifier
+    # the best human and non-human alignment of each read, and its map_state (kept reads from the microbial SAM, the
+    # sampled host reads from the host SAM)
+    details = load_alignment_details([args.microbial_sam, args.host_sam])
+    classifier_df = classifier_df.drop(columns=[c for c in details.columns if c != "read_id"], errors="ignore") \
+        .merge(details, how="left", on="read_id")
+    assert classifier_df.shape[0] == old_size, "The number of rows changed when adding the alignment details."
+    kept = classifier_df["classification"] == "microbial"
+    mapped = (kept & (not args.no_microbial_mapping)) | \
+        (~kept & classifier_df["host_sampled"] & (classifier_df["classification"] == "human"))
+    classifier_df = add_map_state(classifier_df, args.min_aligned_prop, args.min_mapq, mapped)
     classifier_df = add_leak_tiers(classifier_df, args.min_blast_cov, args.min_blast_pident, args.bitscore_ratio,
                                    args.min_aligned_prop, args.min_mapq)
     classifier_df.to_csv(Path(args.prefix + "_full.csv"), index=False)
@@ -845,6 +1019,9 @@ def main():
     quals = load_read_quals(args.read_quals)
     classifier_df = add_read_quals(classifier_df, quals)
     classifier_df = add_complexity(classifier_df, args.complexity)
+    classifier_df = add_blast_scope(classifier_df, args.min_eval_qual, args.min_eval_length, quals is not None)
+    write_strata(classifier_df, args.prefix, sample_id, classifier, args.min_eval_qual, args.min_eval_length,
+                 args.blast_unmapped)
 
     write_compact_tables(classifier_df, args.prefix)
 

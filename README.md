@@ -67,6 +67,7 @@ nextflow run main.nf -profile docker \
 | `bam` | instead of FASTQ, a BAM or CRAM (converted to FASTQ; give `--cram_ref` for a CRAM without an embedded reference) |
 | `paired` | `true` for a `bam` that holds read pairs (FASTQ pairs need no flag) |
 | `shuffle` | `true` shuffles that sample's reads first |
+| `truth` | optional per-read truth table (`read_id<TAB>label`); the reads with non-human truth that a method did not keep are mapped and BLASTed (the truth check, see [docs/details.md](docs/details.md)) |
 
 ```
 sample_id,fastq_1,fastq_2,shuffle
@@ -87,7 +88,8 @@ Main options:
 | `--blast_db` | remote | BLAST database path without extensions |
 | `--max_concurrent_samples` | `1` | samples in flight at once, to limit disk use. The per-step task limits follow it (one task per sample for BAM conversion, staging and nohuman; two for Charon and deacon, which run twice per sample), so give it on the command line (or in `-params-file`), not in a `-c` config, which is read too late to change them. Memory still decides which tasks start |
 | `--blast_threads` | `16` | threads for each local BLAST task; at most `--max_cpus`, so raise both on a large machine |
-| `--min_eval_qual`, `--min_eval_length` | `10`, `0` | the summary also gives leak rates on the reads passing these, the same reads for every method (see [docs/details.md](docs/details.md)) |
+| `--min_eval_qual`, `--min_eval_length` | `7`, `140` | the evaluation filter: the reads passing these are BLAST searched, and the summary also gives leak rates on them, the same reads for every method (see [docs/details.md](docs/details.md)) |
+| `--blast_filtered_per_stratum` | `0` | filtered reads BLAST searched per stratum (quality band x length band), sample and method, a seeded random sample |
 | `--max_cpus`, `--max_memory` | `16`, `128.GB` | caps for any one task; `-profile local` suits a laptop |
 
 `nextflow run main.nf --help` lists every parameter (from `nextflow_schema.json`). Parameters are checked against it
@@ -116,6 +118,9 @@ Per sample, in `<outdir>/<sample>/`:
 - `<sample>_<tool>_leaks.csv.gz`: every read called microbial, with its features, mapping, BLAST hits and leak tier
   (1 called microbial, 2 maps to human, 3 BLAST human hit, 4 human-specific BLAST hit);
 - `<sample>_<tool>_calls.csv.gz`: every read and its call (both are `.parquet` instead when `pyarrow` is installed);
+- `<sample>_<tool>_strata.csv`: the BLAST scope's strata sizes (see [docs/details.md](docs/details.md));
+- `<sample>_truth_check.csv.gz` and `<sample>_truth_check_strata.csv`: for a sample with a `truth` table, the reads
+  with non-human truth that a method did not keep, mapped and BLASTed;
 - `blast/`, `mapped/`, `reads/`: BLAST results, alignments and the reads each tool kept.
 
 `<outdir>/pipeline_info/` has the run report and the time and memory of every task. See [docs/details.md](docs/details.md)

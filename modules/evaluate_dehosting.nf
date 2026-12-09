@@ -2,7 +2,10 @@ include { charon } from '../modules/charon'
 include { deacon } from '../modules/deacon'
 include { nohuman } from '../modules/nohuman'
 include { evaluate_summary; mapping_index; read_qualities; resolve_path; collect_classifications; publish_reads;
-          minimap2_microbial; map_host; extract_microbial_host_hits; kept_read_complexity } from '../modules/utils'
+          minimap2_microbial; map_host; extract_microbial_host_hits; kept_read_complexity; truth_not_kept;
+          extract_truth_check_reads; truth_check_table } from '../modules/utils'
+include { minimap2_microbial as minimap2_truth_check } from '../modules/utils'
+include { extract_microbial_host_hits as extract_truth_check_queries } from '../modules/utils'
 include { blast } from '../modules/blast'
 
 // The methods enabled, by the name that labels them in all outputs
@@ -16,6 +19,7 @@ def enabled_methods() {
 workflow evaluate_dehosting {
     take:
     fastq_ch
+    truth_ch    // [id, truth table] of the samples with one; may be empty
 
     main:
     mapping_index()
@@ -58,8 +62,27 @@ workflow evaluate_dehosting {
     if (params.evaluate_microbial) {
         kept_reads = classified.map{ id, method, kept, host, report -> [id, method, kept] }
         extract_microbial_host_hits(minimap2_microbial.out.sam.join(kept_reads, by: [0, 1]), ref_bed)
-        blast(extract_microbial_host_hits.out, read_qualities.out)
-        blast_results = blast.out.results
+
+        // Truth check (samples with a truth table): the reads with non-human truth that any method did not keep are
+        // mapped (all of them) and BLASTed under the same scope as the kept reads, as the label truth_check
+        truth_not_kept(reports.combine(truth_ch, by: 0))
+        truth_ids = truth_not_kept.out.groupTuple()
+        extract_truth_check_reads(truth_ids.join(fastq_ch))
+        minimap2_truth_check(extract_truth_check_reads.out, refs)
+        extract_truth_check_queries(minimap2_truth_check.out.sam.join(extract_truth_check_reads.out, by: [0, 1]), ref_bed)
+
+        blast(extract_microbial_host_hits.out.mix(extract_truth_check_queries.out), read_qualities.out)
+        blast.out.results
+            .branch{ _id, label, _f ->
+                truth: label == "truth_check"
+                methods: true
+            }
+            .set{ blast_branched }
+        blast_results = blast_branched.methods
+        truth_check_table(truth_ids.join(truth_ch)
+                            .join(minimap2_truth_check.out.sam.map{ id, _label, sam -> [id, sam] })
+                            .join(blast_branched.truth.map{ id, _label, f -> [id, f] })
+                            .join(read_qualities.out), ref_bed)
     } else {
         def no_blast = file("${projectDir}/resources/NO_BLAST", checkIfExists: true)
         blast_results = reports.map{ id, method, report -> [id, method, no_blast] }

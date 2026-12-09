@@ -34,10 +34,12 @@ params {
     blast_threads: Integer
     blast_chunk_reads: Integer?
     blast_max_reads: Integer?
+    blast_filtered_per_stratum: Integer
     blast_skip_methods: String?
     blast_min_cov: Float?
     blast_min_pident: Float?
     blast_task: String?
+    truth_human_labels: String
     min_eval_qual: Float
     min_eval_length: Integer
     leak_min_aligned_prop: Float
@@ -128,7 +130,10 @@ workflow evaluate_samples {
     stage_remote(gated.fastq)
     shuffle_selected(bam_to_fastq.out.fastq.mix(stage_remote.out), shuffle_ids)
 
-    evaluate_dehosting(shuffle_selected.out)
+    // the truth table of each sample that has one (truth check, modules/evaluate_dehosting.nf)
+    truth_ch = channel.fromList(rows.findAll{ row -> row.truth })
+        .map{ row -> [row.id, file(resolve_path(row.truth.toString()), type: "file", checkIfExists: true)] }
+    evaluate_dehosting(shuffle_selected.out, truth_ch)
     release_finished_samples(evaluate_dehosting.out.done, enabled_methods().size())
 }
 
