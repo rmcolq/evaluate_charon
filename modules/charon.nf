@@ -1,10 +1,19 @@
 #!/usr/bin/env nextflow
 include { resolve_path; is_paired; reads_prefix; reads_glob; tool_version; minimap2_unclassified; alignment_table } from '../modules/utils'
 
-// Charon holds the index in memory plus ~7 GB (peak 14.3 GB with the 7.1 GB nanopore index, 5.3 GB with the 1.3 GB
-// host-only one) and is given 80% of the request as --max-memory, which must stay above the peak: ~22.7 GB and ~13.9 GB
+// Charon fits its chunks and its model-fitting read cache to --max-memory, so that limit sets its results as well as
+// its memory. It stays at 80% of 1.5 times the index plus 12 GB (17 GB with the 7.1 GB nanopore index, 11 GB with the
+// 1.3 GB host-only one) and does not change with the attempt, so a retry gives the same calls.
+def charon_budget(db) {
+    return new nextflow.util.MemoryUnit((db.size() * 1.5) as long + 12.GB.toBytes())
+}
+
+// What a task reserves, which only decides how many run side by side. Charon stays well under its budget: it peaked at
+// 9.6 GB (nanopore index) and 3.6 GB (host-only) on 10 HPRC ONT samples of 0.3 to 1.7 M reads, the same for every
+// sample size, and at 14.3 GB and 5.3 GB with an older version. 1.5 times the index plus 4 GB (14.7 GB and 6 GB) covers
+// those; a task that runs out is retried with twice as much.
 def charon_memory(db, attempt) {
-    return new nextflow.util.MemoryUnit((db.size() * 1.5) as long + 12.GB.toBytes()) * attempt
+    return new nextflow.util.MemoryUnit((db.size() * 1.5) as long + 4.GB.toBytes()) * attempt
 }
 
 // A prebuilt Charon index from Zenodo, fetched once (already decompressed and md5-checked) into
@@ -64,7 +73,7 @@ process run_charon {
       --extract all \
       --prefix ${reads_prefix(unique_id, fastq)} \
       -t ${task.cpus} \
-      --max-memory ${(task.memory.toGiga() * 0.8) as int} \
+      --max-memory ${(charon_budget(db).toGiga() * 0.8) as int} \
       > ${unique_id}_${name}.out
     """
 
