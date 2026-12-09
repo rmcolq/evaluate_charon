@@ -7,16 +7,22 @@ decided 2026-12-07/08).
 
 ## Rules
 
-Mapping state (`map_state`): M1 `human_good` (passes tier 2: MAPQ >= 10, aligned proportion >= 0.5), M2 `human_weak`
-(a human alignment failing tier 2), M3 `non_human` (EBV, fungi, Mycoplasma or any contig not in `--ref_bed`),
-M4 `unmapped`, M5 `both` (a human and a non-human alignment).
+Mapping state (the pipeline's `map_state`): M1 `human_good` (passes tier 2: MAPQ >= 10, aligned proportion >= 0.5), M2
+`human_weak` (a human alignment failing tier 2), M3 `non_human` (EBV, fungi, Mycoplasma or any contig not in
+`--ref_bed`), M4 `unmapped`, M5 `both` (a human and a non-human alignment; `human_aln_good` says whether the human one
+passes tier 2, and a human secondary, MAPQ 0, never does). An empty `map_state` (a read that was not mapped) is
+`not_assessed` with `rule` and `not_assessed_reason` `not_mapped`.
 
 BLAST state (`blast_state`, written per read): B0 not searched or failed; B1 no hit; B2 human hit only, passing
 coverage and identity; B3 human hit only, below them; B4/B5/B6 both, human >= R x non-human / within R / non-human
 >= R x human; B7 non-human hits only. R = `--bitscore_ratio`.
 
-"Strong test" = human hit passing `--min_blast_cov` and `--min_blast_pident`, the read compared with non-human sequence
-(`blast_nonhuman_run`), and no non-human hit or human bitscore >= R x non-human (the leak tier 4 test).
+"Strong test" = the pipeline's `blast_human_specific` (tier 4's BLAST test: a human hit passing `--blast_min_cov` and
+`--blast_min_pident`, i.e. `blast_human_pass`, the read compared with non-human sequence, and no non-human hit or human
+bitscore >= R x non-human). The run's own flags are used, so the thresholds are the run's; the script's
+`--min_blast_cov`, `--min_blast_pident` and `--bitscore_ratio` are used only for tables without the flags (and R for
+the B4-B6 labels). A read where those options would decide differently is marked `blast_tests_differ`, and the count
+is printed. B2 vs B3 is `blast_human_pass`.
 
 | Mapping | BLAST | Category | `rule` |
 |---|---|---|---|
@@ -49,7 +55,7 @@ Ties: equal human and non-human bitscores count for the human side (`HUMAN_WINS_
 | `categories_per_sample.tsv` | sample, method, category: `n_reads`, `per_million_reads` (per input read of the sample, the same denominator for every method), `bases` (sum of read length), `bases_per_gb` (per Gb of input). Reads passing the filter; the filtered kept reads are the row `not_assessed_filtered`. Also `possible_human` (strong + weak + cannot exclude) and `confirmed_human` (strong). The denominators are also given for the passing reads (`n_input_reads_pass`, `input_bases_pass`). |
 | `categories_pooled.tsv` | per method and category over samples: sums, rate per million with a 95% Wilson interval, bases per Gb, per-sample median and range |
 | `combinations.tsv` | sample, method, view (`pass`, `filtered_sampled`, `filtered`), `map_state`, `blast_state`, `rule`, category: read counts. The separately reported counts are here: `M1:non_human_higher`, `M1:non_human_only`, and `map_state` = `both`. |
-| `filtered_extrapolation.tsv` | filtered kept reads per stratum: stratum size, reads sampled and assessed, per category the count in the sample, the estimate for the stratum and a Wilson interval scaled to the stratum; stratum `non_human_contig` counted directly; stratum `all` the sum, with `lo`/`hi` (sum of the strata's Wilson bounds, conservative) and `lo_normal`/`hi_normal` (stratified normal approximation, finite population correction), and `unestimated_reads` (strata with no assessed sampled read) |
+| `filtered_extrapolation.tsv` | filtered kept reads per stratum (`filter_stratum`: `q0-4`, `q4-7`, `q7+` × `len0-70`, `len70-140`, `len140+`, less the passing cell): the stratum's population (`stratum_size`: `n_reads` of the pipeline's `<sample>_<method>_strata.csv`, the kept reads that are BLAST queries; `population_from` says whether it came from there or from the per-read table) and the filtered reads outside it (`not_in_blast_population`, e.g. unmapped reads without `--blast_unmapped`, not extrapolated to), reads sampled and assessed, per category the count in the sample, the estimate for the stratum and a Wilson interval scaled to the stratum; stratum `non_human_contig` counted directly; stratum `all` the sum, with `lo`/`hi` (sum of the strata's Wilson bounds, conservative) and `lo_normal`/`hi_normal` (stratified normal approximation, finite population correction), and `unestimated_reads` (strata with no assessed sampled read) |
 | `disagreements/<sample>_disagreements.tsv.gz` | see below |
 | `leak_overlap_upset.tsv` | sample (and `all` pooled), category (`leaked` = any of the three leak categories, then each): one boolean column per method, `methods`, `n_methods`, `n_reads`. Only reads kept and passing the filter. |
 | `leak_overlap_profiles.tsv` | the same split, for the reads leaked by every method (`all_methods`) and by one method only (`only_<method>`): n, median and quartiles of `read_length`, `read_mean_q`, `read_compression` |
@@ -64,40 +70,46 @@ Chimeras and reads without a truth label are left out.
 
 Columns: `read_id`, `sample`, `truth`, `truth_label`, `truth_curated` and `truth_curated_label` (`--truth_curated_tsv`),
 `call_<method>` (kept, removed, unclassified, filtered, missing) and `disagrees_<method>`, then the read's `map_state`,
-`blast_state`, `category`, `rule`, `not_assessed_reason`, `passes_filter`, `sampled`; the best human and non-human BLAST
-hit (`human_bitscore/qcov/pident/subject`, `nonhuman_bitscore/qcov/pident/taxid/name/subject`); `read_length`,
-`read_mean_q`, `read_compression`; the best human and the best non-human minimap2 alignment
-(`human_aln_ref/pos/mapq/length/prop/identity/tier2`, `nonhuman_aln_*`, `primary_aln`); `category_conflict` (the
-methods' tables give the read different categories, e.g. BLAST skipped for one method); and `notes`, e.g.
+`blast_state`, `category`, `rule`, `not_assessed_reason`, `passes_filter`, `sampled`, `stratum`, `blast_tests_differ`;
+the BLAST tests and best hits (`blast_human_pass`, `blast_human_specific`, `human_bitscore/qcov/pident/hit`,
+`nonhuman_bitscore/qcov/pident/taxid/name/acc`); `read_length`, `read_mean_q`, `read_compression`, `seq_length`,
+`not_kept_by`; the best human and the best non-human minimap2 alignment
+(`human_aln_ref/ref_name/pos/mapq/length/prop/identity/type`, `nonhuman_aln_*`, `human_aln_good`);
+`category_conflict` (the sources give the read different categories, e.g. BLAST skipped for one method); and `notes`,
+e.g.
 
     minimap2: human chr11:8650123 MAPQ 3, 210/480 bp (44%) aligned, 97% id, fails tier 2 [primary]; no non-human
-    alignment | BLAST: no human hit; best non-human hit Escherichia coli 900 bits, 99% id, 95% cov | M4:non_human_only
+    alignment | BLAST: no human hit; best non-human hit Escherichia coli 900 bits, 99% id, 95% cov (NZ_CP009072.1) |
+    M4:non_human_only
 
-The mapping and BLAST of a read come from the per-read tables of `--per_read_kinds` (default `leaks`: the reads a
-method kept). A read no method kept (a microbial read every method removed) has no record there: its category is
-`not_assessed` with `not_assessed_reason` = `no_per_read_record`, unless the pipeline writes such reads to a per-read
-table and that table's kind is added (e.g. `--per_read_kinds leaks full`).
+The mapping and BLAST of a read come from the methods' `leaks` tables, then from the sample's truth check
+(`<sample>_truth_check`, written when the samplesheet has a `truth` column: the reads with non-human truth that a method
+did not keep, mapped and BLASTed under the same scope), whose `not_kept_by` is a column of the table. A read in neither
+(no truth check, or a human-truth read no method kept, which agrees with the truth and has no row anyway) has category
+`not_assessed` with `not_assessed_reason` = `no_per_read_record`. The truth labels come from `--truth_tsv` (the truth
+check only covers the non-human side, so the human reads a method kept need it too).
 
-## Columns read, and what is assumed
+## Columns read
 
-All column names are in the `COLUMNS` dict at the top of the script; change them there if the pipeline names differ.
-The columns marked (A) there are expected from the paper-blast-scope branch (its item 5). Until a run has them:
+All column names are in the `COLUMNS` dict at the top of the script (and `FALLBACKS`); they are the per-read columns of
+the paper-blast-scope branch (its PR text, "Per-read columns"; `docs/details.md`, "Per-read columns for the five
+categories"). For tables written before that branch the script falls back on older columns:
 
-* `map_state`: derived from the primary alignment (`ref_name` EBV or non-human -> non_human; no alignment -> unmapped;
+* `map_state`: from the primary alignment (`ref_name` EBV or non-human -> non_human; no alignment -> unmapped;
   MAPQ >= `--min_mapq` and `total_aligned_prop` >= `--min_aligned_prop` -> human_good; else human_weak). `both`
-  cannot be derived, as the tables hold only the primary alignment.
-* For `both` reads: whether the human alignment passes tier 2 is `human_aln_tier2`, else the `human_aln_mapq` and
-  `human_aln_prop` cutoffs, else leak tier >= 2.
-* `passes_filter`: else `read_mean_q` >= `--min_qual` (7) and `read_length` >= `--min_length` (140); with neither,
-  every read passes.
-* `blast_sampled` and `blast_stratum`: else no read is sampled; the stratum is the cross of quality bands (<4, 4-7,
-  7-10, 10+) and length bands (<70, 70-140, 140+).
-* `blast_nonhuman_run`: else assumed true.
-* Best human and non-human alignments (`human_aln_*`, `nonhuman_aln_*`, `primary_aln`): else the primary alignment is
-  put on the human or the non-human side by its contig.
-* `nonhuman_subject`: the accession of the best non-human hit, if the pipeline writes it; `human_subject` is the
-  existing `human_accs` (the first is shown in the notes).
-* Denominators: `num_reads_<method>` from the summary, else the reads of the calls table. Bases: `num_bases_<method>`
-  from the summary if it exists (it does not yet), else the sum of `read_length` in the calls table, which misses
-  reads absent from a method's output. The summary's `_pass` view is used only if its `eval_min_qual` and
-  `eval_min_length` equal `--min_qual` and `--min_length`.
+  cannot be seen, as those tables hold only the primary alignment.
+* For `both` reads without `human_aln_good`: the `human_aln_mapq` and `human_aln_prop` cutoffs, else leak tier >= 2.
+* `blast_human_pass`, `blast_human_specific`: computed with `--min_blast_cov`, `--min_blast_pident`, `--bitscore_ratio`
+  as the pipeline does (a test checks that both give the same categories on a grid of hits).
+* `passes_filter`: `read_mean_q` >= `--min_qual` (7) and `read_length` >= `--min_length` (140); with neither, every
+  read passes.
+* Stratum: `filter_stratum`, else `blast_stratum`, else computed from quality and length with the pipeline's names.
+  Stratum populations: the strata table, else every filtered read of the stratum that is not non-human-only (which
+  includes unmapped reads even if they were not BLAST queries).
+* `human_hit`: else `human_accs` (all human hits; the first is shown in the notes).
+* Alignments (`human_aln_*`, `nonhuman_aln_*`): else the primary alignment, put on the human or the non-human side by
+  its contig, with type primary.
+* Denominators: `num_reads_<method>` from the summary, else the reads of the calls table. Bases:
+  `num_bases_<method>` from the summary if a run ever writes it (none does yet), else the sum of `read_length` in the
+  calls table, which misses reads absent from a method's output. The summary's `_pass` view is used only if its
+  `eval_min_qual` and `eval_min_length` equal `--min_qual` and `--min_length`.

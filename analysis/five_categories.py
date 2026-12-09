@@ -3,9 +3,10 @@
 
 The categories, from most to least human (the rules are the "Binning rule: five categories" table of the paper plan):
 
-  strong_human      a BLAST human hit passing --min_blast_cov and --min_blast_pident, with a human bitscore at least
-                    --bitscore_ratio times the best non-human one (or no non-human hit), in a read with a good human
-                    alignment (leak tier 4) or with no usable human alignment (tier 1a = 2)
+  strong_human      a BLAST human hit passing coverage and identity, with a human bitscore at least R times the best
+                    non-human one (or no non-human hit): the pipeline's blast_human_pass and blast_human_specific
+                    (tier 3 and 4's BLAST tests), in a read with a good human alignment (leak tier 4) or with no
+                    usable human alignment (tier 1a = 2)
   weak_human        a good human alignment with no confirming BLAST hit (no hit, a hit below the thresholds, or the
                     ratio test failed); or no usable human alignment and a human hit at least as strong as any
                     non-human hit that fails a strong-human test
@@ -14,17 +15,22 @@ The categories, from most to least human (the rules are the "Binning rule: five 
   weak_non_human    no usable human alignment, and a non-human hit with a higher bitscore than the human hit
   strong_non_human  maps to a non-human contig of the reference (EBV, fungi, Mycoplasma; not BLASTed), or no usable
                     human alignment and only non-human BLAST hits
-  not_assessed      no BLAST result (not searched, or the search failed), or a read failing --min_qual or --min_length
-                    which is not in the random BLAST sample of filtered reads
+  not_assessed      no BLAST result (not searched, or the search failed), a read that was not mapped (empty
+                    map_state), or a read failing --min_eval_qual or --min_eval_length which is not in the random
+                    BLAST sample of filtered reads
 
 "No usable human alignment" means unmapped, or a human alignment failing tier 2 (--min_mapq, --min_aligned_prop):
 such a read is treated as unmapped. A read with both a human and a non-human alignment (map_state "both") is binned
-by its human alignment, as a good or a weak one; those reads are counted separately in the combinations table.
-Ties of bitscore go to the human side (see HUMAN_WINS_TIES).
+by its human alignment, as a good or a weak one (human_aln_good; a human secondary has MAPQ 0, so it is weak); those
+reads are counted separately in the combinations table. A bitscore tie goes to the human side (HUMAN_WINS_TIES, decided
+by the user 2026-12-09).
 
 Inputs are the per-read tables the pipeline writes, <outdir>/<sample>/<sample>_<method>_<kind>.parquet or .csv.gz
 (tables.py): "leaks" (every read a method kept, with its mapping and BLAST columns) and "calls" (every read, with its
-call, length, quality and complexity). The column names this script expects are all in COLUMNS below.
+call, length, quality and complexity); and, when they exist, <sample>_<method>_strata.csv (the stratum populations of
+the BLAST sample of filtered reads) and <sample>_truth_check (the reads with non-human truth a method did not keep,
+mapped and BLASTed like the kept reads). The column names are all in COLUMNS below; runs before the paper-blast-scope
+branch lack some, which are then derived from older columns (five_categories.md).
 
 Outputs, in --results:
 
@@ -37,10 +43,12 @@ Outputs, in --results:
   combinations.tsv            per sample and method, the reads in each map_state x BLAST state x rule, with the
                               category, so that any combination the rules do not expect shows as a count
   filtered_extrapolation.tsv  the reads failing the filter, per stratum: the BLAST sample's categories scaled to the
-                              stratum size, with 95% intervals; then summed per sample and method (stratum "all")
+                              stratum's population (from the strata table), with 95% intervals; then summed per
+                              sample and method (stratum "all")
   disagreements/<sample>_disagreements.tsv.gz
                               with --truth_tsv or --truth_all_human: one row per read on which at least one method
-                              disagrees with the truth (a human read kept, a microbial read not kept)
+                              disagrees with the truth (a human read kept, a microbial read not kept); the mapping
+                              and BLAST of reads no method kept come from the truth check
   leak_overlap_upset.tsv      per sample (and pooled, sample "all") and category, the number of leaked reads (kept,
                               passing the filter, in strong human, weak human or cannot exclude) for each set of
                               methods that kept them: one boolean column per method, ready for an UpSet plot
@@ -63,35 +71,41 @@ import pandas as pd
 from tables import read_table, table_path
 
 # ---------------------------------------------------------------------------------------------------------------------
-# Column names of the per-read tables. The left side is the name used in this script, the right side the column in the
-# pipeline's tables. Columns marked (A) are added by the paper-blast-scope branch of the pipeline; until a run has
-# them, they are derived from older columns (see derive_columns) and the read_quals cutoffs.
+# Column names of the per-read tables (*_leaks, <sample>_truth_check), as the pipeline writes them since the
+# paper-blast-scope branch (its PR text, "Per-read columns"; docs/details.md). The left side is the name used in this
+# script, the right side the column. FALLBACKS gives older columns used when a table (a run before that branch) lacks
+# one; the columns with no fallback are derived (see derive_map_state, human_alignment_good, blast_tests).
 COLUMNS = {
     "read_id": "read_id",
     "classification": "classification",        # microbial = kept
     "status": "status",                        # C, U, F
-    "map_state": "map_state",                  # (A) human_good, human_weak, non_human, unmapped, both
-    "passes_filter": "passes_filter",          # (A) passes --min_eval_qual and --min_eval_length
+    "map_state": "map_state",                  # human_good, human_weak, non_human, unmapped, both; "" = not mapped
+    "passes_filter": "passes_filter",          # own mean quality >= --min_eval_qual and length >= --min_eval_length
+    "filter_stratum": "filter_stratum",        # stratum of a read failing the filter, e.g. q4-7_len140+
     "blast_searched": "blast_searched",        # the search of this read finished
     "blast_failed": "blast_failed",            # the search of this read failed
     "blast_nonhuman_run": "blast_nonhuman_run",  # the read was compared with non-human sequence (--blast_nonhuman)
-    "blast_sampled": "blast_sampled",          # (A) in the random BLAST sample of the filtered reads
-    "blast_stratum": "blast_stratum",          # (A) the stratum of that sample (quality/length band)
+    "blast_sampled": "blast_sampled",          # searched as part of the stratified sample of the filtered reads
+    "blast_stratum": "blast_stratum",          # its stratum
+    "blast_any_hit": "blast_any_hit",          # searched, with any hit
+    "blast_human_pass": "blast_human_pass",    # human hit passes --blast_min_cov/--blast_min_pident (tier 3's test)
+    "blast_human_specific": "blast_human_specific",  # that and human >= R x best non-human (tier 4's test)
     "human_bitscore": "human_bitscore",
     "human_qcov": "human_qcov",
     "human_pident": "human_pident",
-    "human_subject": "human_accs",             # accession:start-end of the human hits
+    "human_hit": "human_hit",                  # best human hit, acc:start-end
     "nonhuman_bitscore": "nonhuman_bitscore",
     "nonhuman_qcov": "nonhuman_qcov",
     "nonhuman_pident": "nonhuman_pident",
     "nonhuman_taxid": "nonhuman_taxid",
-    "nonhuman_name": "nonhuman_name",
-    "nonhuman_subject": "nonhuman_subject",    # (A, if available) accession of the best non-human hit
-    "blast_any_hit": "blast_any_hit",          # (A) any BLAST hit; else derived from the bitscores
+    "nonhuman_name": "nonhuman_name",          # needs the BLAST taxdb
+    "nonhuman_acc": "nonhuman_acc",            # best non-human hit's accession
     "read_length": "read_length",
     "read_mean_q": "read_mean_q",
     "read_compression": "read_compression",
-    # minimap2: the primary alignment (existing columns)
+    "truth": "truth",                          # truth check only: the truth label
+    "not_kept_by": "not_kept_by",              # truth check only: methods that did not keep the read
+    # minimap2: the primary alignment (older columns, the fallback)
     "unmapped": "unmapped",
     "ref": "ref",
     "ref_name": "ref_name",                    # chrN for human contigs, EBV, or non-human
@@ -103,22 +117,13 @@ COLUMNS = {
     "seq_length": "seq_length",
     "total_aligned_prop": "total_aligned_prop",
     "leak_tier": "leak_tier",
-    # minimap2: the best human and the best non-human alignment, each (A, if available; else from the primary one)
-    "human_aln_ref": "human_aln_ref",
-    "human_aln_pos": "human_aln_pos",
-    "human_aln_mapq": "human_aln_mapq",
-    "human_aln_length": "human_aln_length",    # aligned bases of the read
-    "human_aln_prop": "human_aln_prop",        # aligned proportion (primary plus supplementary)
-    "human_aln_identity": "human_aln_identity",
-    "human_aln_tier2": "human_aln_tier2",      # the human alignment passes tier 2
-    "nonhuman_aln_ref": "nonhuman_aln_ref",
-    "nonhuman_aln_pos": "nonhuman_aln_pos",
-    "nonhuman_aln_mapq": "nonhuman_aln_mapq",
-    "nonhuman_aln_length": "nonhuman_aln_length",
-    "nonhuman_aln_prop": "nonhuman_aln_prop",
-    "nonhuman_aln_identity": "nonhuman_aln_identity",
-    "primary_aln": "primary_aln",              # human or non_human: which of the two is minimap2's primary
+    "human_aln_good": "human_aln_good",        # the best human alignment passes tier 2 (empty without one)
 }
+ALN_FIELDS = ["ref", "ref_name", "pos", "mapq", "length", "prop", "identity", "type"]   # type: primary/supplementary/secondary
+for _side in ("human", "nonhuman"):
+    for _field in ALN_FIELDS:
+        COLUMNS[f"{_side}_aln_{_field}"] = f"{_side}_aln_{_field}"
+FALLBACKS = {"human_hit": ["human_accs"]}     # human_accs (all human hits) on runs before paper-blast-scope
 # ---------------------------------------------------------------------------------------------------------------------
 
 CATEGORIES = ["strong_human", "weak_human", "cannot_exclude", "weak_non_human", "strong_non_human", "not_assessed"]
@@ -127,7 +132,7 @@ MAP_STATES = ["human_good", "human_weak", "non_human", "unmapped", "both"]
 METHODS = ["charon", "deacon", "deacon_sensitive", "nohuman"]
 # A bitscore tie between the best human and the best non-human hit counts for the human side: an unmapped read is weak
 # human, and a read with a good human alignment is not "non-human higher". (Equal bitscores mean the same sequence is
-# in both databases, e.g. human contamination in a microbial assembly.)
+# in both databases, e.g. human contamination in a microbial assembly.) Decided by the user 2026-12-09.
 HUMAN_WINS_TIES = True
 NON_HUMAN_REF_NAMES = {"EBV", "non-human"}
 
@@ -143,10 +148,22 @@ def wilson(k, n, z=1.96):
     return max(0.0, (c - h) / d), min(1.0, (c + h) / d)
 
 
+def column(df, name):
+    """The table's column for a name of COLUMNS (or its FALLBACKS), or None if it has none."""
+    for col in [COLUMNS[name]] + FALLBACKS.get(name, []):
+        if col in df.columns:
+            return col
+    return None
+
+
+def has(df, name):
+    return column(df, name) is not None
+
+
 def flag(df, name, default=False):
     """A True/False column (missing values False), or default where the table does not have it."""
-    col = COLUMNS[name]
-    if col not in df.columns:
+    col = column(df, name)
+    if col is None:
         return pd.Series(default, index=df.index)
     values = df[col]
     if values.dtype == bool:
@@ -158,15 +175,15 @@ def flag(df, name, default=False):
 
 
 def num(df, name):
-    col = COLUMNS[name]
-    if col not in df.columns:
+    col = column(df, name)
+    if col is None:
         return pd.Series(np.nan, index=df.index)
     return pd.to_numeric(df[col], errors="coerce")
 
 
 def text(df, name):
-    col = COLUMNS[name]
-    if col not in df.columns:
+    col = column(df, name)
+    if col is None:
         return pd.Series("", index=df.index)
     return df[col].fillna("").astype(str)
 
@@ -175,12 +192,13 @@ def text(df, name):
 # Read state
 
 def derive_map_state(df, min_mapq, min_aligned_prop):
-    """The read's mapping state (COLUMNS["map_state"] if the table has it). Without it, from the primary alignment: a
-    non-human contig is non_human, a human contig passing tier 2 (MAPQ and aligned proportion) human_good, any other
-    human alignment human_weak, no alignment unmapped. "both" cannot be told from the primary alignment alone."""
-    col = COLUMNS["map_state"]
-    if col in df.columns:
-        return df[col].fillna("unmapped").astype(str)
+    """The read's mapping state: COLUMNS["map_state"], where an empty value (a read that was not mapped) becomes
+    "not_mapped". Tables without it (runs before paper-blast-scope): from the primary alignment, a non-human contig is
+    non_human, a human contig passing tier 2 (MAPQ and aligned proportion) human_good, any other human alignment
+    human_weak, no alignment unmapped; "both" cannot be told from the primary alignment alone."""
+    if has(df, "map_state"):
+        state = text(df, "map_state")
+        return state.where(state != "", "not_mapped")
     ref_name = text(df, "ref_name")
     unmapped = flag(df, "unmapped") | (text(df, "ref") == "")
     non_human = ref_name.isin(NON_HUMAN_REF_NAMES)
@@ -193,20 +211,33 @@ def derive_map_state(df, min_mapq, min_aligned_prop):
 
 
 def human_alignment_good(df, map_state, min_mapq, min_aligned_prop):
-    """Whether the read's human alignment passes tier 2. For map_state human_good/human_weak this is the state; for
-    "both" it is COLUMNS["human_aln_tier2"], else the human alignment's MAPQ and aligned proportion, else (no human
-    alignment columns) whether the primary alignment is human and passes tier 2 (leak tier 2)."""
+    """Whether the read's best human alignment passes tier 2. For human_good/human_weak this is the state; for "both"
+    it is COLUMNS["human_aln_good"] (False for a human secondary, which has MAPQ 0, so such a read is binned as
+    unmapped), else the human alignment's MAPQ and aligned proportion, else leak tier >= 2."""
     good = map_state == "human_good"
     both = map_state == "both"
     if both.any():
-        if COLUMNS["human_aln_tier2"] in df.columns:
-            both_good = flag(df, "human_aln_tier2")
-        elif COLUMNS["human_aln_mapq"] in df.columns:
+        if has(df, "human_aln_good"):
+            both_good = flag(df, "human_aln_good")
+        elif has(df, "human_aln_mapq"):
             both_good = (num(df, "human_aln_mapq") >= min_mapq) & (num(df, "human_aln_prop") >= min_aligned_prop)
         else:
             both_good = num(df, "leak_tier").fillna(0) >= 2
         good = good | (both & both_good)
     return good
+
+
+def blast_tests(df, min_cov, min_pident, ratio):
+    """(pass, specific): a human hit passing coverage and identity (tier 3's BLAST test), and that plus the read
+    compared with non-human sequence and human bitscore >= R x the best non-human, or no non-human hit (tier 4's).
+    Taken from the pipeline's blast_human_pass and blast_human_specific when the table has them, so the categories use
+    the run's own thresholds (--min_blast_cov etc. are then unused); else computed here the same way."""
+    h, n = num(df, "human_bitscore"), num(df, "nonhuman_bitscore")
+    own_pass = h.notna() & (num(df, "human_qcov") >= min_cov) & (num(df, "human_pident") >= min_pident)
+    own_specific = own_pass & flag(df, "blast_nonhuman_run", default=True) & (n.isna() | (h >= ratio * n))
+    passed = flag(df, "blast_human_pass") if has(df, "blast_human_pass") else own_pass
+    specific = flag(df, "blast_human_specific") if has(df, "blast_human_specific") else own_specific
+    return passed, specific, own_pass, own_specific
 
 
 def blast_state(df, min_cov, min_pident, ratio):
@@ -217,7 +248,7 @@ def blast_state(df, min_cov, min_pident, ratio):
     searched = flag(df, "blast_searched") & ~flag(df, "blast_failed")
     h, n = num(df, "human_bitscore"), num(df, "nonhuman_bitscore")
     has_h, has_n = h.notna(), n.notna()
-    good = has_h & (num(df, "human_qcov") >= min_cov) & (num(df, "human_pident") >= min_pident)
+    good = blast_tests(df, min_cov, min_pident, ratio)[0]
     state = pd.Series("B1", index=df.index)
     state[has_h & ~has_n & good] = "B2"
     state[has_h & ~has_n & ~good] = "B3"
@@ -232,7 +263,8 @@ def blast_state(df, min_cov, min_pident, ratio):
 
 def assign_categories(df, min_cov=80, min_pident=90, ratio=1.1, min_mapq=10, min_aligned_prop=0.5,
                       min_qual=7, min_length=140):
-    """Add map_state, blast_state, passes_filter, sampled, category, rule and not_assessed_reason to a per-read table.
+    """Add map_state, blast_state, passes_filter, sampled, stratum, category, rule and not_assessed_reason to a
+    per-read table.
 
     rule names the row of the plan's table that decided the read: M1 (good human alignment), M3 (non-human contig) or
     M4 (unmapped, or a weak human alignment treated as unmapped), then the BLAST case."""
@@ -242,16 +274,15 @@ def assign_categories(df, min_cov=80, min_pident=90, ratio=1.1, min_mapq=10, min
     h, n = num(df, "human_bitscore"), num(df, "nonhuman_bitscore")
     has_h, has_n = h.notna(), n.notna()
     searched = bstate != "B0"
-    good_hit = has_h & (num(df, "human_qcov") >= min_cov) & (num(df, "human_pident") >= min_pident)
-    # human-specific: compared with non-human sequence, and no non-human hit or human >= R x non-human (leak tier 4)
-    specific = flag(df, "blast_nonhuman_run", default=True) & (~has_n | (h >= ratio * n))
-    strong = searched & good_hit & specific
+    good_hit, specific, own_pass, own_specific = blast_tests(df, min_cov, min_pident, ratio)
+    strong = searched & has_h & good_hit & specific
     human_ge = (h >= n) if HUMAN_WINS_TIES else (h > n)    # with both hits
     nonhuman_higher = has_n & (~has_h | ~human_ge)
 
+    not_mapped = map_state == "not_mapped"
     m1 = human_alignment_good(df, map_state, min_mapq, min_aligned_prop) & (map_state != "non_human")
     m3 = map_state == "non_human"
-    m4 = ~m1 & ~m3      # unmapped, weak human alignment, or "both" with a weak human alignment
+    m4 = ~m1 & ~m3 & ~not_mapped     # unmapped, weak human alignment, or "both" with a weak human alignment
 
     category = pd.Series("", index=df.index, dtype=object)
     rule = pd.Series("", index=df.index, dtype=object)
@@ -261,6 +292,7 @@ def assign_categories(df, min_cov=80, min_pident=90, ratio=1.1, min_mapq=10, min
         category[todo] = cat
         rule[todo] = name
 
+    put(not_mapped, "not_assessed", "not_mapped")
     put(m3, "strong_non_human", "M3:non_human_contig")
     # M1: a good human alignment
     put(m1 & ~searched, "not_assessed", "M1:B0")
@@ -280,16 +312,17 @@ def assign_categories(df, min_cov=80, min_pident=90, ratio=1.1, min_mapq=10, min
     put(m4 & has_h, "weak_human", "M4:human_higher_not_strong")
 
     # the filter: reads failing it are categorised only if in the random BLAST sample of filtered reads
-    if COLUMNS["passes_filter"] in df.columns:
+    if has(df, "passes_filter"):
         passes = flag(df, "passes_filter")
-    elif COLUMNS["read_mean_q"] in df.columns and COLUMNS["read_length"] in df.columns:
+    elif has(df, "read_mean_q") and has(df, "read_length"):
         passes = (num(df, "read_mean_q") >= min_qual) & (num(df, "read_length") >= min_length)
     else:
         passes = pd.Series(True, index=df.index)
     sampled = flag(df, "blast_sampled") & ~passes
     reason = pd.Series("", index=df.index, dtype=object)
-    reason[category == "not_assessed"] = np.where(flag(df, "blast_failed")[category == "not_assessed"],
-                                                  "blast_failed", "not_searched")
+    na = category == "not_assessed"
+    reason[na] = np.where(flag(df, "blast_failed")[na], "blast_failed", "not_searched")
+    reason[not_mapped] = "not_mapped"
     filtered_out = ~passes & ~sampled & ~m3
     # a filtered read keeps its own category in category_if_searched (e.g. a non-human mapping), for inspection
     out["category_if_searched"] = category.copy()
@@ -300,10 +333,45 @@ def assign_categories(df, min_cov=80, min_pident=90, ratio=1.1, min_mapq=10, min
     out["blast_state"] = bstate
     out["passes_filter"] = passes
     out["sampled"] = sampled
+    out["stratum"] = read_stratum(df, passes, min_qual, min_length)
     out["category"] = category
     out["rule"] = rule
     out["not_assessed_reason"] = reason
+    # where the pipeline's BLAST tests are given, whether thresholds given here would decide them differently
+    out["blast_tests_differ"] = ((own_pass != good_hit) | (own_specific != specific)) & searched & has_h
     return out
+
+
+def _band(value, edges, prefix):
+    """As bin/blast_scope.py: <prefix><lo>-<hi>, or <prefix><last>+; a missing value is 0."""
+    value = 0 if value != value else value
+    lo = 0
+    for edge in edges:
+        if value < edge:
+            return f"{prefix}{lo:g}-{edge:g}"
+        lo = edge
+    return f"{prefix}{lo:g}+"
+
+
+def default_stratum(df, min_qual=7, min_length=140):
+    """The stratum of a filtered read when the table has no filter_stratum or blast_stratum, named as the pipeline's
+    bin/blast_scope.py does: quality bands q0-4, q4-<Q>, q<Q>+ crossed with length bands len0-70, len70-<L>, len<L>+."""
+    q_edges = [e for e in sorted({4, min_qual}) if 0 < e <= min_qual]
+    l_edges = [e for e in sorted({70, min_length}) if 0 < e <= min_length]
+    q, length = num(df, "read_mean_q"), num(df, "read_length")
+    return pd.Series([_band(a, q_edges, "q") + "_" + _band(b, l_edges, "len") for a, b in zip(q, length)],
+                     index=df.index, dtype=object)
+
+
+def read_stratum(df, passes, min_qual, min_length):
+    """The stratum of each read failing the filter: filter_stratum (set for every filtered read), else blast_stratum
+    (sampled reads), else default_stratum. Empty for passing reads."""
+    stratum = pd.Series("", index=df.index, dtype=object)
+    for name in ("filter_stratum", "blast_stratum"):
+        values = text(df, name).replace({"None": "", "nan": ""})
+        stratum = stratum.where(stratum != "", values)
+    stratum = stratum.where(stratum != "", default_stratum(df, min_qual, min_length))
+    return stratum.where(~passes, "")
 
 
 def kept(df):
@@ -319,6 +387,19 @@ def load_method(outdir, sample, method, kinds=("leaks",)):
         path = table_path(outdir, sample, method, kind)
         if path is not None:
             df = read_table(path)
+            df[COLUMNS["read_id"]] = df[COLUMNS["read_id"]].astype(str).str.replace(r"/[12]$", "", regex=True)
+            return df
+    return None
+
+
+def load_truth_check(outdir, sample):
+    """The pipeline's truth check of a sample, <outdir>/<sample>/<sample>_truth_check.parquet or .csv.gz: the reads
+    with non-human truth that a method did not keep, mapped and BLASTed like the kept reads (samplesheet column truth).
+    None if the sample has none."""
+    base = os.path.join(outdir, sample, f"{sample}_truth_check")
+    for ext in (".parquet", ".csv.gz", ".csv"):
+        if os.path.exists(base + ext):
+            df = read_table(base + ext)
             df[COLUMNS["read_id"]] = df[COLUMNS["read_id"]].astype(str).str.replace(r"/[12]$", "", regex=True)
             return df
     return None
@@ -417,40 +498,45 @@ def combinations(reads, sample, method):
              "category": c, "n_reads": int(n)} for (v, m, b, r, c), n in g.items()]
 
 
-def default_stratum(df):
-    """The stratum of a filtered read when the table has no COLUMNS["blast_stratum"]: the cross of the quality band
-    (<4, 4-7, 7-10, 10+) and the length band (<70, 70-140, 140+)."""
-    q, length = num(df, "read_mean_q"), num(df, "read_length")
-    qb = pd.cut(q, [-np.inf, 4, 7, 10, np.inf], right=False, labels=["q<4", "q4-7", "q7-10", "q10+"]).astype(str)
-    lb = pd.cut(length, [-np.inf, 70, 140, np.inf], right=False, labels=["len<70", "len70-140", "len140+"]).astype(str)
-    return qb + "_" + lb
+def load_strata(outdir, sample, method):
+    """{stratum: n_reads} from the pipeline's <sample>_<method>_strata.csv (the kept reads of each stratum that are
+    BLAST queries, i.e. the population of the stratified sample), or None if there is none."""
+    path = os.path.join(outdir, sample, f"{sample}_{method}_strata.csv")
+    if not os.path.exists(path):
+        return None
+    strata = pd.read_csv(path)
+    return dict(zip(strata["stratum"].astype(str), strata["n_reads"]))
 
 
-def extrapolate(reads, sample, method):
-    """The filtered reads of one sample and method. Those mapping to a non-human contig are strong non-human without
-    BLAST, counted directly (stratum "non_human_contig"). The rest are stratified (COLUMNS["blast_stratum"], or
-    default_stratum); in each stratum the categories of the sampled, assessed reads are scaled to the stratum size,
-    with a Wilson interval. The total over strata (stratum "all") has two intervals: lo/hi, the sums of the strata's
-    Wilson bounds (conservative, and never empty when a category was not seen in the sample), and lo_normal/hi_normal,
-    the stratified normal approximation with the finite population correction."""
+def extrapolate(reads, sample, method, strata=None):
+    """The filtered reads of one sample and method. Those mapping only to non-human contigs are strong non-human
+    without BLAST, counted directly (stratum "non_human_contig"). The rest are grouped by stratum (filter_stratum);
+    in each, the categories of the sampled, assessed reads are scaled to the stratum's population, with a Wilson
+    interval. The population is n_reads of the pipeline's strata table (strata: the kept reads that are BLAST
+    queries, so unmapped reads only with --blast_unmapped); without one, every filtered read of the stratum that is not
+    non-human-only. Reads of a stratum outside its population (not_in_blast_population) are not extrapolated to.
+    The total over strata (stratum "all") has two intervals: lo/hi, the sums of the strata's Wilson bounds
+    (conservative, and never empty when a category was not seen in the sample), and lo_normal/hi_normal, the
+    stratified normal approximation with the finite population correction."""
     filtered = reads[~reads["passes_filter"]]
     if filtered.empty:
         return []
+    source = "strata_table" if strata is not None else "per_read"
+    base = {"sample": sample, "method": method, "population_from": source}
     rows = []
     nonhuman = filtered["map_state"] == "non_human"
-    if nonhuman.any():
-        rows.append({"sample": sample, "method": method, "stratum": "non_human_contig", "stratum_size": int(nonhuman.sum()),
-                     "n_sampled": 0, "n_assessed": 0, "category": "strong_non_human", "n_category": int(nonhuman.sum()),
-                     "estimate": float(nonhuman.sum()), "lo": float(nonhuman.sum()), "hi": float(nonhuman.sum())})
-    rest = filtered[~nonhuman]
-    if COLUMNS["blast_stratum"] in rest.columns:
-        stratum = rest[COLUMNS["blast_stratum"]].fillna("").astype(str)
-        stratum = stratum.where(stratum != "", default_stratum(rest))
-    else:
-        stratum = default_stratum(rest)
+    n_nonhuman = int(nonhuman.sum())
+    if n_nonhuman:
+        rows.append({**base, "stratum": "non_human_contig", "stratum_size": n_nonhuman, "n_sampled": 0,
+                     "n_assessed": 0, "category": "strong_non_human", "n_category": n_nonhuman,
+                     "estimate": float(n_nonhuman), "lo": float(n_nonhuman), "hi": float(n_nonhuman)})
+    rest = filtered[~nonhuman & (filtered["map_state"] != "not_mapped")]
     totals = {c: [0.0, 0.0, 0.0, 0.0, 0.0] for c in CATEGORIES[:-1]}  # estimate, variance, unestimated, lo, hi
-    for name, g in rest.groupby(stratum):
-        size = len(g)
+    outside_total = 0
+    for name, g in rest.groupby("stratum"):
+        size = int(strata.get(name, len(g))) if strata is not None else len(g)
+        outside = max(len(g) - size, 0)
+        outside_total += outside
         assessed = g[g["sampled"] & (g["category"] != "not_assessed")]
         n = len(assessed)
         for c in CATEGORIES[:-1]:
@@ -467,15 +553,15 @@ def extrapolate(reads, sample, method):
             else:
                 est = lo = hi = np.nan
                 totals[c][2] += size
-            rows.append({"sample": sample, "method": method, "stratum": name, "stratum_size": size,
+            rows.append({**base, "stratum": name, "stratum_size": size, "not_in_blast_population": outside,
                          "n_sampled": int(g["sampled"].sum()), "n_assessed": n, "category": c, "n_category": k,
                          "estimate": est, "lo": lo, "hi": hi})
     for c, (est, var, unestimated, lo, hi) in totals.items():
         if c == "strong_non_human":
-            est, lo, hi = (x + float(nonhuman.sum()) for x in (est, lo, hi))
+            est, lo, hi = (x + float(n_nonhuman) for x in (est, lo, hi))
         half = 1.96 * math.sqrt(var)
-        rows.append({"sample": sample, "method": method, "stratum": "all", "stratum_size": len(filtered),
-                     "n_sampled": int(rest["sampled"].sum()),
+        rows.append({**base, "stratum": "all", "stratum_size": len(filtered),
+                     "not_in_blast_population": outside_total, "n_sampled": int(rest["sampled"].sum()),
                      "n_assessed": int((rest["sampled"] & (rest["category"] != "not_assessed")).sum()),
                      "category": c, "n_category": np.nan, "estimate": est, "lo": lo, "hi": hi,
                      "lo_normal": max(est - half, 0.0), "hi_normal": est + half, "unestimated_reads": unestimated})
@@ -516,39 +602,53 @@ def _fmt(v, spec="{:.0f}"):
 
 
 def alignment_note(row, side):
-    """'chr11:8650123 MAPQ 3, 210/480 bp (44%) aligned, 97% id, fails tier 2' for one side (human, nonhuman)."""
+    """'chr11:8650123 MAPQ 3, 210/480 bp (44%) aligned, 97% id, fails tier 2 [primary]' for one side (human,
+    nonhuman)."""
     ref = row.get(f"{side}_aln_ref", "")
     if not isinstance(ref, str) or ref == "":
         return ""
+    ref_name = row.get(f"{side}_aln_ref_name")
+    if isinstance(ref_name, str) and ref_name.startswith("chr"):
+        shown = ref_name
+    elif isinstance(ref_name, str) and ref_name not in ("", "non-human", ref):
+        shown = f"{ref} ({ref_name})"
+    else:
+        shown = ref
     length, seq_length = row.get(f"{side}_aln_length"), row.get("seq_length")
+    if seq_length is None or seq_length != seq_length:
+        seq_length = row.get("read_length")
     prop, identity = row.get(f"{side}_aln_prop"), row.get(f"{side}_aln_identity")
-    parts = [f"{ref}:{_fmt(row.get(f'{side}_aln_pos'))}", f"MAPQ {_fmt(row.get(f'{side}_aln_mapq'))}"]
-    aligned = f"{_fmt(length)}/{_fmt(seq_length)} bp" if length == length and length is not None else ""
-    if prop == prop and prop is not None:
-        aligned += f" ({prop:.0%})"
-    note = " ".join(parts) + (f", {aligned.strip()} aligned" if aligned.strip() else "")
-    if identity == identity and identity is not None:
+    note = f"{shown}:{_fmt(row.get(f'{side}_aln_pos'))} MAPQ {_fmt(row.get(f'{side}_aln_mapq'))}"
+    if length is not None and length == length:
+        aligned = f"{_fmt(length)}/{_fmt(seq_length)} bp" if seq_length == seq_length and seq_length is not None \
+            else f"{_fmt(length)} bp"
+        if prop is not None and prop == prop:
+            aligned += f" ({prop:.0%})"
+        note += f", {aligned} aligned"
+    if identity is not None and identity == identity:
         note += f", {identity:.0%} id"
     if side == "human":
-        passes = row.get("human_aln_tier2")
-        if passes is not None and passes == passes:
-            note += ", passes tier 2" if bool(passes) else ", fails tier 2"
-    if row.get("primary_aln") == ("human" if side == "human" else "non_human"):
-        note += " [primary]"
+        good = row.get("human_aln_good")
+        if good is not None and good == good and good != "":
+            good = str(good).strip().lower() in ("true", "1", "1.0") if not isinstance(good, bool) else good
+            note += ", passes tier 2" if good else ", fails tier 2"
+    kind = row.get(f"{side}_aln_type")
+    if isinstance(kind, str) and kind:
+        note += f" [{kind}]"
     return note
 
 
 def hit_note(row, side):
-    """'Escherichia coli 900 bits, 99% id, 95% cov' for the best hit of one side (human, nonhuman)."""
+    """'Escherichia coli 900 bits, 99% id, 95% cov (NZ_CP0001.1)' for the best hit of one side (human, nonhuman)."""
     bits = row.get(f"{side}_bitscore")
     if bits is None or bits != bits:
         return ""
     if side == "nonhuman":
         name = next((v for v in (row.get("nonhuman_name"), row.get("nonhuman_taxid")) if isinstance(v, str) and v), "")
-        subject = row.get("nonhuman_subject")
+        subject = row.get("nonhuman_acc")
     else:
         name = ""
-        subject = row.get("human_subject")
+        subject = row.get("human_hit")
         subject = subject.split(";")[0] if isinstance(subject, str) else subject
     note = f"{name} {bits:.0f} bits, {_fmt(row.get(f'{side}_pident'))}% id, {_fmt(row.get(f'{side}_qcov'))}% cov"
     if isinstance(subject, str) and subject:
@@ -563,10 +663,12 @@ def notes(row):
                                    f"non-human {nonhuman}" if nonhuman else "no non-human alignment"))
     elif row.get("map_state") in (None, "unmapped") or row.get("map_state") != row.get("map_state"):
         mm = "unmapped"
+    elif row.get("map_state") == "not_mapped":
+        mm = "not mapped"
     else:
         mm = f"{row.get('map_state')} (no alignment details in the table)"
     if row.get("blast_state") == "B0":
-        bl = "not searched" if row.get("not_assessed_reason") != "blast_failed" else "search failed"
+        bl = "search failed" if row.get("not_assessed_reason") == "blast_failed" else "not searched"
     else:
         h, n = hit_note(row, "human"), hit_note(row, "nonhuman")
         bl = "; ".join([f"best human hit {h}" if h else "no human hit",
@@ -574,64 +676,69 @@ def notes(row):
     return f"minimap2: {mm} | BLAST: {bl} | {row.get('rule', '')}"
 
 
+ALN_OUT = [f"{side}_aln_{f}" for side in ("human", "nonhuman") for f in ALN_FIELDS] + ["human_aln_good"]
+
+
 def alignment_columns(df):
-    """The best human and non-human alignment columns. Tables without them (before the paper-blast-scope branch) have
-    only the primary alignment, which is put on the human or the non-human side by its contig."""
+    """The best human and non-human alignment (human_aln_*, nonhuman_aln_*, human_aln_good). Tables without them
+    (runs before paper-blast-scope) have only the primary alignment, which is put on the human or the non-human side
+    by its contig, with type primary."""
     out = pd.DataFrame(index=df.index)
-    have = COLUMNS["human_aln_ref"] in df.columns or COLUMNS["nonhuman_aln_ref"] in df.columns
-    names = ["ref", "pos", "mapq", "length", "prop", "identity"]
-    if have:
-        for side in ("human", "nonhuman"):
-            for name in names:
-                col = COLUMNS[f"{side}_aln_{name}"]
-                out[f"{side}_aln_{name}"] = df[col] if col in df.columns else np.nan
-        out["human_aln_tier2"] = df[COLUMNS["human_aln_tier2"]] if COLUMNS["human_aln_tier2"] in df.columns else np.nan
-        out["primary_aln"] = text(df, "primary_aln")
+    if has(df, "human_aln_ref") or has(df, "nonhuman_aln_ref"):
+        for name in ALN_OUT:
+            col = column(df, name)
+            out[name] = df[col] if col is not None else np.nan
         return out
     ref_name = text(df, "ref_name")
     mapped = ~flag(df, "unmapped") & (text(df, "ref") != "")
     is_nonhuman = ref_name.isin(NON_HUMAN_REF_NAMES)
-    length = num(df, "query_end") - num(df, "query_start")
-    shown_ref = np.where(ref_name.isin(["", "non-human"]), text(df, "ref"), ref_name)
-    primary = {"ref": pd.Series(shown_ref, index=df.index), "pos": num(df, "pos"), "mapq": num(df, "mapq"),
-               "length": length, "prop": num(df, "total_aligned_prop"), "identity": num(df, "identity")}
+    primary = {"ref": text(df, "ref"), "ref_name": ref_name, "pos": num(df, "pos"), "mapq": num(df, "mapq"),
+               "length": num(df, "query_end") - num(df, "query_start"), "prop": num(df, "total_aligned_prop"),
+               "identity": num(df, "identity"), "type": pd.Series("primary", index=df.index)}
     for side, mask in (("human", mapped & ~is_nonhuman), ("nonhuman", mapped & is_nonhuman)):
-        for name in names:
-            out[f"{side}_aln_{name}"] = primary[name].where(mask, np.nan if name != "ref" else "")
-    out["human_aln_tier2"] = (df["map_state"] == "human_good").where(mapped & ~is_nonhuman, np.nan)
-    out["primary_aln"] = np.where(mapped, np.where(is_nonhuman, "non_human", "human"), "")
+        for name in ALN_FIELDS:
+            empty = "" if name in ("ref", "ref_name", "type") else np.nan
+            out[f"{side}_aln_{name}"] = primary[name].where(mask, empty)
+    good = df["map_state"] == "human_good" if "map_state" in df.columns else pd.Series(False, index=df.index)
+    out["human_aln_good"] = good.astype(object).where(mapped & ~is_nonhuman, np.nan)
     return out
 
 
-READ_COLUMNS = ["map_state", "blast_state", "category", "rule", "not_assessed_reason", "passes_filter", "sampled"]
-BLAST_OUT = ["human_bitscore", "human_qcov", "human_pident", "human_subject", "nonhuman_bitscore", "nonhuman_qcov",
-             "nonhuman_pident", "nonhuman_taxid", "nonhuman_name", "nonhuman_subject"]
+READ_COLUMNS = ["map_state", "blast_state", "category", "rule", "not_assessed_reason", "passes_filter", "sampled",
+                "stratum", "blast_tests_differ"]
+BLAST_OUT = ["blast_human_pass", "blast_human_specific", "human_bitscore", "human_qcov", "human_pident", "human_hit",
+             "nonhuman_bitscore", "nonhuman_qcov", "nonhuman_pident", "nonhuman_taxid", "nonhuman_name",
+             "nonhuman_acc"]
 PROFILE = ["read_length", "read_mean_q", "read_compression"]
 
 
 def read_level(tables):
-    """One row per read from the per-method tables (with assign_categories): the mapping, BLAST and category of a read
-    describe the read, not the method, so the row of the first method with an assessed category is taken.
-    category_conflict marks reads whose category differs between methods (e.g. BLAST skipped for one method)."""
+    """One row per read from per-read tables with assign_categories ({source: table}: the methods' tables, then the
+    truth check): the mapping, BLAST and category of a read describe the read, not the method, so the row of the first
+    source with an assessed category is taken. category_conflict marks reads whose category differs between sources
+    (e.g. BLAST skipped for one method)."""
     frames = []
-    for order, (method, df) in enumerate(tables.items()):
+    for order, (source, df) in enumerate(tables.items()):
         if df is None or df.empty:
             continue
         f = pd.DataFrame({"read_id": df[COLUMNS["read_id"]].values}, index=df.index)
         for c in READ_COLUMNS:
             f[c] = df[c]
-        for c in BLAST_OUT + PROFILE + ["seq_length"]:
-            col = COLUMNS[c]
-            f[c] = df[col] if col in df.columns else np.nan
+        for c in BLAST_OUT + PROFILE + ["seq_length", "not_kept_by"]:
+            col = column(df, c)
+            f[c] = df[col] if col is not None else np.nan
         f = f.join(alignment_columns(df))
-        f["_order"] = order + 10 * (df["category"] == "not_assessed").astype(int)
+        f["_order"] = order + 1000 * (df["category"] == "not_assessed").astype(int)
         frames.append(f)
     if not frames:
-        return pd.DataFrame(columns=["read_id"] + READ_COLUMNS)
+        return pd.DataFrame(columns=["read_id"] + READ_COLUMNS).set_index("read_id")
     allrows = pd.concat(frames, ignore_index=True)
     conflict = allrows[allrows["category"] != "not_assessed"].groupby("read_id")["category"].nunique() > 1
+    # not_kept_by is only in the truth check: keep it whichever row is taken
+    not_kept_by = allrows.dropna(subset=["not_kept_by"]).drop_duplicates("read_id").set_index("read_id")["not_kept_by"]
     best = allrows.sort_values("_order", kind="stable").drop_duplicates("read_id").drop(columns="_order")
     best["category_conflict"] = best["read_id"].map(conflict).eq(True)
+    best["not_kept_by"] = best["read_id"].map(not_kept_by)
     return best.set_index("read_id")
 
 
@@ -716,10 +823,11 @@ def overlap_profiles(leaked, methods):
                 g = c[mask.reindex(c.index)]
                 row = {"sample": sample, "category": category, "group": name, "n_reads": len(g)}
                 for p in PROFILE:
-                    v = pd.to_numeric(g[p], errors="coerce")
-                    row[f"median_{p}"] = v.median()
-                    row[f"q25_{p}"] = v.quantile(0.25)
-                    row[f"q75_{p}"] = v.quantile(0.75)
+                    v = pd.to_numeric(g[p], errors="coerce").dropna()
+                    empty = v.empty
+                    row[f"median_{p}"] = np.nan if empty else v.median()
+                    row[f"q25_{p}"] = np.nan if empty else v.quantile(0.25)
+                    row[f"q75_{p}"] = np.nan if empty else v.quantile(0.75)
                 rows.append(row)
     return pd.DataFrame(rows)
 
@@ -737,18 +845,23 @@ def main():
     ap.add_argument("--samples", nargs="+", help="samples (default: every folder of --outdir)")
     ap.add_argument("--methods", nargs="+", default=METHODS)
     ap.add_argument("--results", default="results/five_categories")
-    ap.add_argument("--min_blast_cov", type=float, default=80, help="as the pipeline's --blast_min_cov")
-    ap.add_argument("--min_blast_pident", type=float, default=90, help="as the pipeline's --blast_min_pident")
+    ap.add_argument("--min_blast_cov", type=float, default=80,
+                    help="as the pipeline's --blast_min_cov (used only without a blast_human_pass column)")
+    ap.add_argument("--min_blast_pident", type=float, default=90,
+                    help="as the pipeline's --blast_min_pident (used only without a blast_human_pass column)")
     ap.add_argument("--bitscore_ratio", type=float, default=1.1,
-                    help="R, as the pipeline's --blast_bitscore_ratio: the strong-human test only")
+                    help="R, as the pipeline's --blast_bitscore_ratio: the strong-human test (used only without a "
+                         "blast_human_specific column) and the B4-B6 labels")
     ap.add_argument("--min_mapq", type=int, default=10, help="tier 2 MAPQ (used only without a map_state column)")
     ap.add_argument("--min_aligned_prop", type=float, default=0.5,
                     help="tier 2 aligned proportion (used only without a map_state column)")
-    ap.add_argument("--min_qual", type=float, default=7, help="the filter (used only without a passes_filter column)")
+    ap.add_argument("--min_qual", type=float, default=7,
+                    help="the filter, as --min_eval_qual (used only without a passes_filter column)")
     ap.add_argument("--min_length", type=int, default=140,
                     help="the filter (used only without a passes_filter column)")
     ap.add_argument("--per_read_kinds", nargs="+", default=["leaks"],
-                    help="the per-read tables with mapping and BLAST, first found used (e.g. leaks full)")
+                    help="the per-read tables of each method with mapping and BLAST, first found used (default leaks). "
+                         "The truth check (<sample>_truth_check) is read too when it exists")
     truth = ap.add_mutually_exclusive_group()
     truth.add_argument("--truth_tsv", help="read_id<TAB>label (e.g. read2truth.ont.tsv), for the disagreement table")
     truth.add_argument("--truth_all_human", action="store_true",
@@ -782,9 +895,17 @@ def main():
             reads = df[kept(df)]
             per_sample += count_categories(reads, sample, method, load_denominators(args.outdir, sample, method, calls))
             combos += combinations(reads, sample, method)
-            extrap += extrapolate(reads, sample, method)
+            extrap += extrapolate(reads, sample, method, load_strata(args.outdir, sample, method))
+            differ = int(df["blast_tests_differ"].sum())
+            if differ:
+                print(f"{sample} {method}: for {differ} reads the pipeline's blast_human_pass/blast_human_specific "
+                      f"(used) differ from --min_blast_cov/--min_blast_pident/--bitscore_ratio given here")
         if not tables:
             continue
+        truth_check = load_truth_check(args.outdir, sample)
+        sources = dict(tables)
+        if truth_check is not None:
+            sources["truth_check"] = assign_categories(truth_check, **params)
         kept_tables = {m: df[kept(df)] for m, df in tables.items()}
         leaked = leaked_reads(sample, kept_tables)
         if len(leaked):
@@ -795,7 +916,7 @@ def main():
                 sample_truth = pd.DataFrame({"label": "human", "truth": "human"}, index=ids)
             else:
                 sample_truth = truth_tab
-            dis = disagreement_table(sample, calls_by_method, read_level(tables), sample_truth, curated)
+            dis = disagreement_table(sample, calls_by_method, read_level(sources), sample_truth, curated)
             os.makedirs(os.path.join(args.results, "disagreements"), exist_ok=True)
             path = os.path.join(args.results, "disagreements", f"{sample}_disagreements.tsv.gz")
             dis.to_csv(path, sep="\t", index=False)

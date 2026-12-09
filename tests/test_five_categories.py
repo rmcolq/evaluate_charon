@@ -142,12 +142,12 @@ class BinningTable(unittest.TestCase):
     # --- M5 ---
     def test_m5_both_binned_by_human_alignment(self):
         # good human alignment: the M1 rows, so a non-human-only BLAST result is cannot exclude, not strong non-human
-        good = dict(map_state="both", human_aln_tier2=True)
+        good = dict(map_state="both", human_aln_good=True)
         self.assertEqual(category(blast={"h": 900}, **good)[0], "strong_human")
         self.assertEqual(category(**good)[0], "weak_human")
         self.assertEqual(category(blast={"n": 900}, **good)[0], "cannot_exclude")
         # weak human alignment: the M4 rows
-        weak = dict(map_state="both", human_aln_tier2=False)
+        weak = dict(map_state="both", human_aln_good=False)
         self.assertEqual(category(**weak)[0], "cannot_exclude")
         self.assertEqual(category(blast={"n": 900}, **weak)[0], "strong_non_human")
         self.assertEqual(category(blast="B0", **weak)[0], "not_assessed")
@@ -214,19 +214,19 @@ class Outputs(unittest.TestCase):
     def test_combinations_count_every_rule(self):
         reads = categorise(read(read_id="a", map_state="human_good", blast={"n": 900}),
                            read(read_id="b", map_state="human_good", blast={"n": 900}),
-                           read(read_id="c", map_state="both", human_aln_tier2=True))
+                           read(read_id="c", map_state="both", human_aln_good=True))
         combos = pd.DataFrame(fc.combinations(reads, "S1", "charon"))
         row = combos[combos["rule"] == "M1:non_human_only"].iloc[0]
         self.assertEqual((row["map_state"], row["blast_state"], row["n_reads"]), ("human_good", "B7", 2))
         self.assertEqual(combos[combos["map_state"] == "both"]["n_reads"].sum(), 1)
 
     def test_filtered_extrapolation(self):
-        rows = [read(read_id=f"s{i}", passes=False, sampled=True, blast_stratum="q4-7",
+        rows = [read(read_id=f"s{i}", passes=False, sampled=True, filter_stratum="q4-7_len140+",
                      blast={"h": 900} if i < 3 else None) for i in range(4)]
-        rows += [read(read_id=f"u{i}", passes=False, blast_stratum="q4-7") for i in range(4)]
-        rows += [read(read_id="nh", map_state="non_human", passes=False, blast_stratum="q4-7")]
+        rows += [read(read_id=f"u{i}", passes=False, filter_stratum="q4-7_len140+") for i in range(4)]
+        rows += [read(read_id="nh", map_state="non_human", passes=False, filter_stratum="q4-7_len140+")]
         out = pd.DataFrame(fc.extrapolate(categorise(*rows), "S1", "charon"))
-        stratum = out[(out["stratum"] == "q4-7")].set_index("category")
+        stratum = out[(out["stratum"] == "q4-7_len140+")].set_index("category")
         self.assertEqual(stratum.loc["strong_human", "stratum_size"], 8)
         self.assertEqual(stratum.loc["strong_human", "estimate"], 6)    # 3 of 4 sampled, 8 in the stratum
         self.assertEqual(stratum.loc["cannot_exclude", "estimate"], 2)
@@ -236,9 +236,39 @@ class Outputs(unittest.TestCase):
         self.assertEqual(total.loc["strong_human", "estimate"], 6)
         self.assertEqual(total.loc["strong_human", "stratum_size"], 9)
 
-    def test_default_stratum_without_column(self):
-        df = pd.DataFrame({"read_mean_q": [3.0, 5.0, 8.0], "read_length": [50, 100, 500]})
-        self.assertEqual(list(fc.default_stratum(df)), ["q<4_len<70", "q4-7_len70-140", "q7-10_len140+"])
+    def test_default_stratum_named_as_the_pipeline(self):
+        # bin/blast_scope.py's names with --min_eval_qual 7 --min_eval_length 140
+        df = pd.DataFrame({"read_mean_q": [3.0, 5.0, 8.0, np.nan], "read_length": [50, 100, 50, 500]})
+        self.assertEqual(list(fc.default_stratum(df)), ["q0-4_len0-70", "q4-7_len70-140", "q7+_len0-70",
+                                                        "q0-4_len140+"])
+        # filter_stratum, then blast_stratum, then the default; empty for passing reads
+        df = pd.DataFrame([read(read_id="a", passes=False, filter_stratum="q4-7_len140+", blast_stratum="x"),
+                           read(read_id="b", passes=False, filter_stratum=None, blast_stratum="q0-4_len0-70"),
+                           read(read_id="c", passes=False, read_mean_q=5.0, read_length=1000),
+                           read(read_id="d")])
+        self.assertEqual(list(fc.assign_categories(df)["stratum"]), ["q4-7_len140+", "q0-4_len0-70", "q4-7_len140+", ""])
+
+    def test_strata_table_gives_the_population(self):
+        # 6 filtered reads in the stratum, but the pipeline's strata table says 4 are BLAST queries (the 2 unmapped
+        # ones were not, without --blast_unmapped): the sample is scaled to 4, and 2 are reported outside it
+        rows = [read(read_id=f"s{i}", map_state="human_weak", passes=False, sampled=True, filter_stratum="q0-4_len0-70",
+                     blast={"h": 900} if i == 0 else None) for i in range(2)]
+        rows += [read(read_id=f"w{i}", map_state="human_weak", passes=False, filter_stratum="q0-4_len0-70")
+                 for i in range(2)]
+        rows += [read(read_id=f"u{i}", map_state="unmapped", passes=False, blast="B0", filter_stratum="q0-4_len0-70")
+                 for i in range(2)]
+        reads = categorise(*rows)
+        out = pd.DataFrame(fc.extrapolate(reads, "S1", "charon", {"pass": 10, "q0-4_len0-70": 4}))
+        row = out[(out["stratum"] == "q0-4_len0-70") & (out["category"] == "strong_human")].iloc[0]
+        self.assertEqual((row["stratum_size"], row["not_in_blast_population"], row["estimate"]), (4, 2, 2.0))
+        self.assertEqual(row["population_from"], "strata_table")
+        with tempfile.TemporaryDirectory() as tmp:
+            os.makedirs(os.path.join(tmp, "S1"))
+            pd.DataFrame({"sample_id": "S1", "classifier": "charon", "stratum": ["pass", "q0-4_len0-70"],
+                          "n_reads": [10, 4], "n_sampled": [None, 2], "n_searched": [10, 2], "n_failed": [0, 0]}) \
+                .to_csv(os.path.join(tmp, "S1", "S1_charon_strata.csv"), index=False)
+            self.assertEqual(fc.load_strata(tmp, "S1", "charon"), {"pass": 10, "q0-4_len0-70": 4})
+            self.assertIsNone(fc.load_strata(tmp, "S1", "deacon"))
 
 
 def calls(ids, kept_ids, removed_ids=()):
@@ -259,9 +289,11 @@ class Disagreements(unittest.TestCase):
         calls_by["charon"].loc[4, "status"] = "U"
         calls_by["deacon"].loc[4, "status"] = "U"
         leaks = categorise(read(read_id="h_leak", map_state="human_weak", blast={"h": 500, "n": 900},
-                                ref="NC_060925.1", ref_name="chr11", pos=8650123, mapq=3, query_start=0,
-                                query_end=210, seq_length=480, total_aligned_prop=0.44, identity=0.97,
-                                nonhuman_name="Escherichia coli", nonhuman_pident=99, nonhuman_qcov=95))
+                                human_aln_ref="NC_060935.1", human_aln_ref_name="chr11", human_aln_pos=8650123,
+                                human_aln_mapq=3, human_aln_length=210, human_aln_prop=0.44,
+                                human_aln_identity=0.97, human_aln_type="primary", human_aln_good=False,
+                                seq_length=480, nonhuman_name="Escherichia coli", nonhuman_acc="NZ_CP009072.1",
+                                nonhuman_pident=99, nonhuman_qcov=95, human_hit="NC_060935.1:100-300"))
         table = fc.disagreement_table("S1", calls_by, fc.read_level({"charon": leaks}), truth, curated)
         self.assertEqual(sorted(table["read_id"]), ["h_leak", "m_removed", "m_unclassified"])
         row = table.set_index("read_id").loc["h_leak"]
@@ -270,8 +302,11 @@ class Disagreements(unittest.TestCase):
         self.assertEqual((row["truth"], row["truth_curated"], row["category"]),
                          ("human", "microbial", "weak_non_human"))
         self.assertEqual(row["human_aln_mapq"], 3)
-        self.assertIn("chr11:8650123 MAPQ 3, 210/480 bp (44%) aligned, 97% id, fails tier 2", row["notes"])
-        self.assertIn("Escherichia coli 900 bits, 99% id, 95% cov", row["notes"])
+        self.assertIn("human chr11:8650123 MAPQ 3, 210/480 bp (44%) aligned, 97% id, fails tier 2 [primary]",
+                      row["notes"])
+        self.assertIn("best human hit 500 bits, 99% id, 95% cov (NC_060935.1:100-300)", row["notes"])
+        self.assertIn("Escherichia coli 900 bits, 99% id, 95% cov (NZ_CP009072.1)", row["notes"])
+        self.assertEqual((row["nonhuman_acc"], row["human_aln_ref_name"]), ("NZ_CP009072.1", "chr11"))
         self.assertIn("no non-human alignment", row["notes"])
         removed = table.set_index("read_id").loc["m_removed"]
         self.assertEqual((removed["call_charon"], removed["call_deacon"]), ("removed", "kept"))
@@ -320,6 +355,68 @@ class LeakOverlap(unittest.TestCase):
         self.assertEqual(row.loc["only_deacon", "n_reads"], 0)
 
 
+class BranchAColumns(unittest.TestCase):
+    """The columns of the paper-blast-scope branch (its PR text, "Per-read columns")."""
+
+    def test_pipeline_blast_flags_agree_with_own_thresholds(self):
+        # the pipeline's tier 3 and 4 BLAST tests (evaluate.py: good_human_hit, human_specific), on a grid of hits
+        rows = []
+        for h in (np.nan, 500, 900, 1000):
+            for n in (np.nan, 500, 920, 1000):
+                for cov, pid in ((95, 99), (40, 99), (95, 80)):
+                    for run in (True, False):
+                        r = read(read_id=f"{h}_{n}_{cov}_{pid}_{run}", blast={"h": h, "cov": cov, "pid": pid, "n": n}
+                                 if h == h else {"n": n} if n == n else None, blast_nonhuman_run=run)
+                        has_h = h == h
+                        r["blast_human_pass"] = has_h and cov >= 80 and pid >= 90
+                        r["blast_human_specific"] = r["blast_human_pass"] and run and (n != n or h >= R * n)
+                        rows.append(r)
+        df = pd.DataFrame(rows)
+        with_flags = fc.assign_categories(df, ratio=R)
+        without = fc.assign_categories(df.drop(columns=["blast_human_pass", "blast_human_specific"]), ratio=R)
+        self.assertFalse(with_flags["blast_tests_differ"].any())
+        self.assertEqual(list(with_flags["category"]), list(without["category"]))
+        self.assertEqual(list(with_flags["blast_state"]), list(without["blast_state"]))
+
+    def test_pipeline_blast_flags_win(self):
+        # the run used stricter thresholds than given here: its flags decide, and the difference is flagged
+        out = categorise(read(blast={"h": 900, "cov": 85}, blast_human_pass=False, blast_human_specific=False)).iloc[0]
+        self.assertEqual((out["category"], out["blast_state"], out["blast_tests_differ"]),
+                         ("cannot_exclude", "B3", True))
+
+    def test_both_with_human_secondary_binned_as_unmapped(self):
+        # a human secondary has MAPQ 0, so human_aln_good is False: M2, treated as unmapped
+        both = dict(map_state="both", human_aln_good=False, human_aln_type="secondary", human_aln_mapq=0,
+                    nonhuman_aln_type="primary")
+        self.assertEqual(category(blast={"n": 900}, **both), ("strong_non_human", "B7", "M4:non_human_only"))
+        self.assertEqual(category(blast={"h": 900}, **both)[0], "strong_human")
+        self.assertEqual(category(**both)[0], "cannot_exclude")
+
+    def test_empty_map_state_not_assessed(self):
+        out = categorise(read(map_state="", blast={"h": 900}), read(map_state=None)).reset_index()
+        self.assertEqual(list(out["category"]), ["not_assessed", "not_assessed"])
+        self.assertEqual(list(out["not_assessed_reason"]), ["not_mapped", "not_mapped"])
+
+    def test_human_accs_fallback(self):
+        reads = fc.read_level({"charon": categorise(read(read_id="x", blast={"h": 900}, human_accs="A:1-2;B:3-4"))})
+        self.assertEqual(reads.loc["x", "human_hit"], "A:1-2;B:3-4")
+        self.assertIn("(A:1-2)", fc.notes(reads.reset_index().iloc[0].to_dict()))
+
+    def test_truth_check_fills_reads_no_method_kept(self):
+        ids = ["m_removed", "h_ok"]
+        truth = pd.DataFrame({"label": ["E. coli", "human"]}, index=ids)
+        truth["truth"] = np.where(truth["label"] == "human", "human", "microbial")
+        calls_by = {"charon": calls(ids, set(), set(ids)), "deacon": calls(ids, set(), set(ids))}
+        check = categorise(read(read_id="m_removed", map_state="unmapped", blast={"n": 900}, truth="E. coli",
+                                not_kept_by="charon,deacon"))
+        table = fc.disagreement_table("S1", calls_by, fc.read_level({"charon": None, "truth_check": check}), truth)
+        self.assertEqual(list(table["read_id"]), ["m_removed"])
+        row = table.iloc[0]
+        self.assertEqual((row["category"], row["not_kept_by"], row["call_charon"]),
+                         ("strong_non_human", "charon,deacon", "removed"))
+        self.assertIn("best non-human hit", row["notes"])
+
+
 class CommandLine(unittest.TestCase):
     def test_end_to_end(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -332,6 +429,9 @@ class CommandLine(unittest.TestCase):
                 c = calls(ids, kept_ids, set(ids) - kept_ids)
                 c["read_length"], c["read_mean_q"] = 1000, 12.0
                 c.to_csv(os.path.join(out, "S1", f"S1_{method}_calls.csv.gz"), index=False)
+            # c is kept by deacon and removed by charon: in deacon's leaks and in the truth check, with the same result
+            check = pd.DataFrame([read(read_id="c", truth="E. coli", not_kept_by="charon")])
+            check.to_csv(os.path.join(out, "S1", "S1_truth_check.csv.gz"), index=False)
             truth = os.path.join(tmp, "truth.tsv")
             pd.DataFrame({"id": ids, "label": ["human", "human", "E. coli", "human"]}) \
                 .to_csv(truth, sep="\t", index=False, header=False)
@@ -350,7 +450,10 @@ class CommandLine(unittest.TestCase):
             dis = pd.read_csv(os.path.join(results, "disagreements", "S1_disagreements.tsv.gz"), sep="\t")
             # a, b human kept by charon; a, c: a human kept by deacon, c microbial kept (agrees)
             self.assertEqual(sorted(dis["read_id"]), ["a", "b", "c"])
-            self.assertEqual(dis.set_index("read_id").loc["c", "call_charon"], "removed")
+            c_row = dis.set_index("read_id").loc["c"]
+            self.assertEqual((c_row["call_charon"], c_row["category"], c_row["not_kept_by"]),
+                             ("removed", "cannot_exclude", "charon"))
+            self.assertFalse(c_row["category_conflict"])
 
 
 if __name__ == "__main__":
