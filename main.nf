@@ -2,6 +2,7 @@ include { bam_to_fastq; stage_fastq; shuffle_fastq; resolve_path; paired_input; 
 include { evaluate_dehosting; enabled_methods } from './modules/evaluate_dehosting'
 include { throttle_samples; release_finished_samples } from './modules/gate'
 include { blast_fasta } from './workflows/blast_fasta'
+include { hprc_donors } from './workflows/hprc_donors'
 include { validateParameters; paramsHelp } from 'plugin/nf-schema'
 
 // Without a declared type, a command-line value is a string (`--charon false` would be true). Defaults are in
@@ -26,6 +27,9 @@ params {
     eager_cleanup: Boolean
     s3_anonymous: Boolean
     keep_downloads: Boolean
+    annotation: Boolean
+    hprc_donors: Boolean
+    max_downloads: Integer
     max_cpus: Integer
     shuffle_seed: Integer
     host_eval_reads: Integer
@@ -138,19 +142,12 @@ workflow evaluate_samples {
     // the truth table of each sample that has one (truth check, modules/evaluate_dehosting.nf)
     truth_ch = channel.fromList(rows.findAll{ row -> row.truth })
         .map{ row -> [row.id, file(resolve_path(row.truth.toString()), type: "file", checkIfExists: true)] }
-    // the donor's two haplotype assemblies of each sample listed in --donor_assemblies (sample_id,hap1,hap2), for the
-    // donor-distinguishing sites (modules/investigate.nf); samples not listed are skipped
-    if (params.donor_assemblies) {
-        def ids = rows.collect{ row -> row.id }
-        donor_ch = channel.fromPath(resolve_path(params.donor_assemblies.toString()), checkIfExists: true)
-            .splitCsv(header: true)
-            .filter{ row -> row.sample_id in ids }
-            .map{ row -> [row.sample_id, file(resolve_path(row.hap1), type: "file", checkIfExists: true),
-                          file(resolve_path(row.hap2), type: "file", checkIfExists: true)] }
-    } else {
-        donor_ch = channel.empty()
+    evaluate_dehosting(shuffle_selected.out, truth_ch)
+    // HPRC donor analysis (dataset-specific; workflows/hprc_donors.nf): --hprc_donors, or --donor_assemblies
+    if (params.hprc_donors || params.donor_assemblies) {
+        hprc_donors(rows.collect{ row -> row.id }, evaluate_dehosting.out.candidates, evaluate_dehosting.out.refs,
+                    evaluate_dehosting.out.read_quals)
     }
-    evaluate_dehosting(shuffle_selected.out, truth_ch, donor_ch)
     release_finished_samples(evaluate_dehosting.out.done, enabled_methods().size())
 }
 

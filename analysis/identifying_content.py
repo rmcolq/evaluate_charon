@@ -345,7 +345,9 @@ def main(argv=None):
                     help="the donors' CHM13 graph-VCF SNVs, <sample>.tsv[.gz] with columns chrom pos ref alt gt [af]")
     ap.add_argument("--af_table", help="allele frequencies in CHM13 coordinates, chrom pos ref alt af (no header); "
                                        "takes precedence over the donor tables' af")
-    ap.add_argument("--af_source", default=AF_SOURCE, help=f"name of the frequency source (default {AF_SOURCE})")
+    ap.add_argument("--af_source", default=AF_SOURCE,
+                    help=f"name of the frequency source, of --af_table or of the donor tables' af column (the "
+                         f"pipeline's --af_source; default {AF_SOURCE}, the pipeline's 1000g)")
     ap.add_argument("--af_bins", nargs=2, type=float, default=AF_EDGES,
                     help="allele-frequency edges: rare < first <= low_frequency < second <= common")
     ap.add_argument("--quality_bands", nargs="+", type=float, default=pc.QUALITY_EDGES)
@@ -383,7 +385,7 @@ def main(argv=None):
     pooled = pool(per_sample, groups)
     for table in (per_sample, pooled):
         if len(table):
-            table["af_source"] = (args.af_source if args.af_table else "donor_tables") if args.donor_variants_dir \
+            table["af_source"] = args.af_source if args.donor_variants_dir \
                 else ""
     per_sample.to_csv(os.path.join(results, "identifying_per_sample.tsv"), sep="\t", index=False)
     pooled.to_csv(os.path.join(results, "identifying_pooled.tsv"), sep="\t", index=False)
