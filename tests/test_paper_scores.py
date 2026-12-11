@@ -188,8 +188,20 @@ class TestCharonTable(unittest.TestCase):
         self.assertEqual(rel(8), {"m10"})                           # stricter drops called reads
         self.assertEqual(rel(5), {"m10", "m7", "u5"})               # looser adds low-confidence microbial-side reads
         self.assertEqual(rel(5, release_guard=True), {"m10", "m7", "u5", "g5"})
+        self.assertEqual(rel(6, release_guard=True), {"m10", "m7"})
         self.assertIn("m8f", rel(0, apply_filter=False))
         self.assertNotIn("m8f", rel(0))
+
+    def test_guard_released_at_any_threshold(self):
+        # with the guard switched off, a confident guard read is released at the default threshold and above
+        t = cs.charon_table(pd.DataFrame([charon_row("g20", "uncalled", 20, compression=0.1, mu=0.1),
+                                          charon_row("g20h", "uncalled", 20, p_micro=0.2, compression=0.1, mu=0.1),
+                                          charon_row("u8", "uncalled", 8)]))
+        rel = lambda t_, g: set(t["read_id"][cs.released_at(t, t_, 7, g).values])  # noqa: E731
+        self.assertEqual(rel(7, False), set())
+        self.assertEqual(rel(7, True), {"g20"})
+        self.assertEqual(rel(25, True), set())
+        self.assertEqual(rel(0, False), set())   # u8: low confidence above the default is never released
 
     def test_call_with_reason(self):
         t = cs.charon_table(pd.DataFrame([charon_row("g", "uncalled", 1, compression=0.1, mu=0.1),
@@ -323,6 +335,9 @@ class TestMatchedRecall(unittest.TestCase):
         self.assertAlmostEqual(c.loc[4, "recall"], 0.75)
         self.assertEqual(c.loc[4, "human_released"], 1)    # h2, uncalled conf 5, microbial side
         self.assertAlmostEqual(c.loc[0, "recall"], 0.75)   # the guard read stays held back
+        g = pd.DataFrame(cs.hall_curve(charon, truth, [0, 4, 7], 7, release_guard=True)).set_index("threshold")
+        self.assertAlmostEqual(g.loc[0, "recall"], 1.0)    # guard switched off: m4 (confidence 1) released at 0
+        self.assertAlmostEqual(g.loc[4, "recall"], 0.75)
 
     def test_comparator_recall_with_filter(self):
         calls = pd.DataFrame({"read_id": ["m1", "m2", "m3", "h1"], "status": "C",
@@ -353,17 +368,30 @@ class TestMatchedRecall(unittest.TestCase):
         self.assertAlmostEqual(rows.loc[(2, "strong_non_human"), "estimate"], 1 + 1)   # the exact non-human read
         self.assertTrue(rows.loc[(2, "confirmed_human"), "uncalled_estimated"])
         self.assertFalse(rows.loc[(7, "confirmed_human"), "uncalled_estimated"])
+        g = pd.DataFrame(cs.hprc_curve_sample(kept, ctx, [0, 2, 7], 7, release_guard=True)) \
+            .set_index(["threshold", "category"])
+        self.assertAlmostEqual(g.loc[(0, "weak_non_human"), "estimate"], 4)    # the guard stratum (confidence 1)
+        self.assertAlmostEqual(g.loc[(2, "weak_non_human"), "estimate"], 0)
+        self.assertTrue(g.loc[(7, "confirmed_human"), "uncalled_estimated"])
+        self.assertAlmostEqual(g.loc[(7, "confirmed_human"), "estimate"], 1)
 
     def test_matched_table(self):
-        curves = {"H": pd.DataFrame({"threshold": [4.0, 7.0], "recall": [0.8, 0.5], "is_default": [False, True]})}
+        curves = {"H": pd.DataFrame({"guard": ["held", "held", "released", "released"],
+                                     "threshold": [4.0, 7.0, 4.0, 7.0], "recall": [0.8, 0.5, 0.9, 0.75],
+                                     "is_default": [False, True, False, True]})}
         comp = {("H", "deacon"): {"recall": 0.7, "recall_lo": 0.6, "recall_hi": 0.8}}
-        hprc = pd.DataFrame([{"sample": "all", "threshold": t, "category": c, "estimate_per_million": v,
+        hprc = pd.DataFrame([{"sample": "all", "guard": g, "threshold": t, "category": c,
+                              "estimate_per_million": v + (10 if g == "released" else 0),
                               "lo_per_million": v, "hi_per_million": v}
-                             for t, v in ((4.0, 3.0), (7.0, 1.0)) for c in ("possible_human", "confirmed_human")])
+                             for g in ("held", "released") for t, v in ((4.0, 3.0), (7.0, 1.0))
+                             for c in ("possible_human", "confirmed_human")])
         leaks = pd.DataFrame([{"sample": "all", "method": "deacon", "category": c, "per_million": 9.0,
                                "per_million_lo": 8.0, "per_million_hi": 10.0}
                               for c in ("possible_human", "confirmed_human")])
-        t = cs.matched_table(curves, comp, hprc, leaks, 7.0).iloc[0]
+        table = cs.matched_table(curves, comp, hprc, leaks, 7.0).set_index("guard")
+        self.assertEqual(table.loc["released", "matched_threshold"], 7.0)     # 0.75 >= 0.7 at the default
+        self.assertEqual(table.loc["released", "charon_matched_possible_human_per_million"], 11.0)
+        t = table.loc["held"]
         self.assertEqual(t["matched_threshold"], 4.0)
         self.assertEqual(t["charon_matched_possible_human_per_million"], 3.0)
         self.assertEqual(t["charon_default_possible_human_per_million"], 1.0)
@@ -654,8 +682,11 @@ class TestCommandLine(unittest.TestCase):
             self.assertTrue(os.path.exists(os.path.join(out, name)), name)
         m = pd.read_csv(os.path.join(out, "matched_recall.tsv"), sep="\t")
         self.assertEqual(set(m["hprc_group"]), {"all", "first_1", "later_1"})
+        self.assertEqual(set(m["guard"]), {"held", "released"})
         # deacon releases both microbial reads (recall 1): Charon needs threshold 2 (m2 has confidence 4)
-        self.assertEqual(m["matched_threshold"].iloc[0], 2)
+        self.assertEqual(set(m["matched_threshold"]), {2})
+        curve = pd.read_csv(os.path.join(out, "hprc_leak_curve.tsv"), sep="\t")
+        self.assertEqual(set(curve["guard"]), {"held", "released"})
         cc = pd.read_csv(os.path.join(out, "comparator_reads_charon_call.tsv"), sep="\t")
         r = cc[(cc["sample"] == "all") & (cc["category"] == "weak_human") & (cc["charon_call"] == "human")]
         self.assertEqual(r["n_reads"].iloc[0], 2)
