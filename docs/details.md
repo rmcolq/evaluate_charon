@@ -245,7 +245,7 @@ covers every read whose call disagrees with the truth, for the disagreement tabl
 
 For each Charon method (`charon`, `charon_host_only`), `<sample>_<method>_scores.parquet` (or `.csv.gz`) has one row per
 read of Charon's report, every read (C, U and F), not only the leaks, so it can be joined on `read_id` to any method's
-tables (`bin/charon_scores.py`):
+tables (`bin/read_scores.py`):
 
 | Column | Meaning |
 | --- | --- |

@@ -13,7 +13,7 @@ from collections import defaultdict
 
 import annotation_class
 import blast_scope
-import charon_scores
+import read_scores
 
 ebv_accs = ["NC_007605.1","NC_009334.1"]
 # The human contigs of the mapping reference (--ref_bed): accession -> short name, e.g. "chr1" or "chrM". A read mapped
@@ -1037,13 +1037,13 @@ def main():
 
     summary = {"sample_id": sample_id}
     if classifier.startswith("charon"):
-        # Charon's scores for every read, why each uncalled read was left uncalled (charon_scores.py)
-        guard = charon_scores.guard_thresholds("", args.paired, args.guard_compression, args.guard_unique_prop)
-        classifier_df = charon_scores.add_scores(classifier_df, classifier, guard[0], guard[1], args.confidence_edges)
-        write_table(charon_scores.scores_table(classifier_df), f"{args.prefix}_scores")
+        # Charon's scores for every read, why each uncalled read was left uncalled (read_scores.py)
+        guard = read_scores.guard_thresholds("", args.paired, args.guard_compression, args.guard_unique_prop)
+        classifier_df = read_scores.add_scores(classifier_df, classifier, guard[0], guard[1], args.confidence_edges)
+        write_table(read_scores.scores_table(classifier_df), f"{args.prefix}_scores")
         summary["charon_guard_compression"], summary["charon_guard_unique_prop"] = guard
-        summary["uncalled_confidence_edges"] = ",".join(f"{e:g}" for e in charon_scores.parse_edges(args.confidence_edges))
-        for reason in charon_scores.REASONS:
+        summary["uncalled_confidence_edges"] = ",".join(f"{e:g}" for e in read_scores.parse_edges(args.confidence_edges))
+        for reason in read_scores.REASONS:
             summary[f"num_uncalled_{reason}_{classifier}"] = int((classifier_df["uncalled_reason"] == reason).sum())
     summary.update(generate_summary(classifier_df, args.prefix, classifier, quals, args.min_eval_qual,
                                     args.min_eval_length, host_mapped=not args.no_host_mapping,

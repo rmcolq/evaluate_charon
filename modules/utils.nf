@@ -60,7 +60,7 @@ def minimap2_secondary() {
     return "--secondary=yes -N 5"
 }
 
-// Charon's low-complexity guard (v1.2.0+), for each uncalled read's reason (bin/charon_scores.py): [compression,
+// Charon's low-complexity guard (v1.2.0+), for each uncalled read's reason (bin/read_scores.py): [compression,
 // microbial-unique share]. --charon_guard_compression / --charon_guard_unique_prop if given, else the values in
 // --charon_args (--low_complexity_compression / --low_complexity_unique_prop), else Charon's defaults: 0.25 and 0.3 for
 // single-end reads, 0.3 and 0.3 for pairs. A compression threshold of 0 means no guard (Charon before v1.2.0).
