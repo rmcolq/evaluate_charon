@@ -85,7 +85,7 @@ Main options:
 | `--nohuman_r2` | `false` | nohuman again with its HPRC release 2 index, as the method `nohuman_r2` (donor-in-index test) |
 | `--nohuman_db_version`, `--nohuman_r2_db_version` | `HPRC.r1`, `HPRC.r2` | nohuman index versions of `nohuman` and `nohuman_r2`, each downloaded the first time it is needed into `<store_dir>/nohuman/<version>/` and reused |
 | `--nohuman_index`, `--nohuman_r2_index` | unset | an existing nohuman database to use instead (a path), which skips the download |
-| `--read_type` | `ont` | `ont` or `illumina` (pairs are always mapped as short reads) |
+| `--read_type` | `ont` | `ont` or `illumina` (read pairs must be `illumina`) |
 | `--charon_args` | | extra options for `charon dehost`, e.g. `"--confidence 10"` |
 | `--evaluate_host`, `--evaluate_microbial` | `false` | map the host and microbial calls to find mistakes |
 | `--blast_db` | remote | BLAST database path without extensions |
@@ -171,6 +171,13 @@ computed for these runs (`--kept_complexity false`). The script keeps the work d
 runs with `-resume`, so running it again reuses every task whose inputs have not changed. `READ_TYPES=ont` (or `illumina`) runs only one of
 the two.
 
+The manifests' `truth` column gives the artificial samples Hall's `read2truth` tables from Zenodo, so the truth check
+runs for them (the reads with non-human truth that a method did not keep are mapped and BLASTed). The simulated
+samples have no truth table on Zenodo (their truth is in the read names): give one as `TRUTH_SIMULATED_ONT` /
+`TRUTH_SIMULATED_ILLUMINA` (`read_id<TAB>label`, a path or URL), and a curated table for an artificial sample as
+`TRUTH_ARTIFICIAL_ONT` / `TRUTH_ARTIFICIAL_ILLUMINA`. The samplesheet each run used, with these filled in, is written
+to `<outdir>/<ont|illumina>/samplesheet.csv`; a sample left without a table is named on the terminal.
+
 The reads come from these Zenodo records:
 
 | Dataset | Zenodo record | Files |
@@ -189,8 +196,10 @@ their assemblies is in the Charon index: the indexes are built from the
 which leave these samples out. Reads from a sample whose assembly is in the index would test recall of sequence the
 index already holds, not of unseen human genomes.
 
-`analysis/run_hprc.sh` runs both, with every method, host and microbial evaluation, and BLAST against `core_nt` and
-NCBI's `human_genome` beside it (or `BLAST_HUMAN_DB`):
+`analysis/run_hprc.sh` runs both, with every method (nohuman with HPRC release 2 too, as `nohuman_r2`), host and
+microbial evaluation, BLAST against `core_nt` and NCBI's `human_genome` beside it (or `BLAST_HUMAN_DB`), the T2T
+annotation class (`--annotation`) and the HPRC donor analysis (`--hprc_donors`, about 64 GB downloaded once into the
+store directory); add e.g. `--hprc_donors false` after the output directory to turn one off:
 
 ```bash
 BLAST_DB=/db/blast/core_nt CRAM_REF=/ref/GRCh38_full_analysis_set_plus_decoy_hla.fa analysis/run_hprc.sh results/hprc

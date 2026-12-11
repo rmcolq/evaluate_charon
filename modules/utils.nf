@@ -27,8 +27,11 @@ def cell(value) {
 
 // The --input samplesheet (checked against assets/schema_input.json), one map per sample:
 // [id, fastq_1, fastq_2, bam, paired, shuffle, truth]. A sample is read pairs if it has fastq_2, or is a BAM/CRAM with paired
-// true. All samples must be single-end or all paired: a run maps with one minimap2 preset.
+// true. All samples must be single-end or all paired: a run maps with one minimap2 preset, and pairs are Illumina.
+// Read once per run (lib/Samplesheet.groovy keeps the rows).
 def input_rows() {
+    if (Samplesheet.rows != null)
+        return Samplesheet.rows
     def rows = samplesheetToList(params.input, "${projectDir}/assets/schema_input.json").collect{ row ->
         def (id, fastq_1, fastq_2, bam, paired, shuffle, truth) = row
         [id: id.toString(), fastq_1: cell(fastq_1), fastq_2: cell(fastq_2), bam: cell(bam),
@@ -37,6 +40,10 @@ def input_rows() {
     }
     if (rows.collect{ row -> row.paired }.unique().size() > 1)
         error "--input mixes single-end and paired samples: run them separately"
+    // the Charon index (--read_type) would otherwise be the nanopore one while mapping and BLAST use short-read settings
+    if (rows.any{ row -> row.paired } && params.read_type != "illumina")
+        error "--input has read pairs, which are Illumina: give --read_type illumina"
+    Samplesheet.rows = rows
     return rows
 }
 

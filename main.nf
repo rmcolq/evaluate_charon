@@ -1,4 +1,4 @@
-include { bam_to_fastq; stage_fastq; shuffle_fastq; resolve_path; paired_input; input_rows } from './modules/utils'
+include { bam_to_fastq; stage_fastq; shuffle_fastq; resolve_path; input_rows } from './modules/utils'
 include { evaluate_dehosting; enabled_methods } from './modules/evaluate_dehosting'
 include { throttle_samples; release_finished_samples } from './modules/gate'
 include { blast_fasta } from './workflows/blast_fasta'
@@ -108,10 +108,7 @@ workflow evaluate_samples {
     if (params.charon && !params.db && !(params.charon_index in ["big", "small"])) {
         error "--charon_index must be big or small (the prebuilt index fetched when --db is not given)."
     }
-    if (paired_input() && params.read_type != "illumina") {
-        log.info "Paired reads are mapped as short reads (the sr preset), whatever --read_type is."
-    }
-
+    // also refuses mixed single-end / paired samples, and pairs without --read_type illumina
     def rows = input_rows()
     def is_bam = rows.collectEntries{ row -> [row.id, row.bam != null] }
     def paired = rows.collectEntries{ row -> [row.id, row.paired] }

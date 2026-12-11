@@ -4,6 +4,10 @@
 # Every method, with host and microbial evaluation and BLAST against a local core_nt plus the human genome database
 # (human_genome beside BLAST_DB unless BLAST_HUMAN_DB is set). Every read is human, so what each method keeps is a leak
 # apart from real non-human sequence (EBV: the cell lines are EBV-transformed).
+# The paper analyses are on: nohuman with HPRC release 2 as well (nohuman_r2, the donor-in-index test), the T2T
+# annotation class of each read (--annotation) and the HPRC donor analysis (--hprc_donors: donor assemblies, the HPRC
+# VCF and 1000 Genomes allele frequencies, ~64 GB downloaded once into STORE_DIR). Extra options come last, so e.g.
+# --hprc_donors false turns one off.
 # The Charon indexes default to charon_big and charon_big_host_only, fetched by `charon fetch` from the Zenodo records
 # below (pinned, so reruns use the same version). CHARON_DB_* override them with local uncompressed indexes, and REFS
 # with a local copy of the reference. The Illumina CRAMs need the reference they were aligned to (CRAM_REF).
@@ -49,7 +53,8 @@ run() {
     nextflow run "$pipeline/main.nf" -profile "$PROFILE" \
         --input "$pipeline/manifests/$manifest" --s3_anonymous true \
         "${opts[@]}" --read_type "$read_type" \
-        --charon true --charon_host_only true --deacon true --deacon_sensitive true --nohuman true \
+        --charon true --charon_host_only true --deacon true --deacon_sensitive true --nohuman true --nohuman_r2 true \
+        --annotation true --hprc_donors true \
         --evaluate_host true --evaluate_microbial true --blast_unmapped "$BLAST_UNMAPPED" \
         --blast_db "$BLAST_DB" --store_dir "$STORE_DIR" --max_concurrent_samples "$MAX_SAMPLES" \
         --outdir "$outdir/$name" --slot_dir "$outdir/$name/.charon_slots" \

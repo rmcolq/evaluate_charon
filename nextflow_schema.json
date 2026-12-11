@@ -44,7 +44,7 @@
                     "type": "string",
                     "default": "ont",
                     "enum": ["ont", "illumina"],
-                    "description": "Read technology: chooses the mapping preset, the prebuilt Charon index and the BLAST defaults (pairs are always mapped as short reads)."
+                    "description": "Read technology: chooses the mapping preset, the prebuilt Charon index and the BLAST defaults. Read pairs must be illumina."
                 }
             },
             "required": []
