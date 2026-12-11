@@ -3,20 +3,22 @@
 Fig. 3b; Methods 10).
 
 For every read a method kept that passes the filter and is possible human (strong human, weak human, cannot exclude),
-the class of its best human alignment in T2T-CHM13: satellite_centromeric, simple_repeat, other_repeat or unique.
-The class is the pipeline's per-read column (SCORE_COLUMNS["annotation_class"] in paper_common.py, assumed
-human_aln_class), mapped to the four classes by classify() so that raw RepeatMasker or censat names work too; a mapped
-read with an empty class is "unique" (it overlaps no annotation). Reads with no T2T alignment (map_state unmapped:
-donor-specific sequence, assigned by BLAST alone) are their own bar, t2t_unmapped.
+the class of its best human alignment in T2T-CHM13: satellite, simple_repeat, other_repeat or unique.
+The class is the pipeline's annot_class (SCORE_COLUMNS["annotation_class"] in paper_common.py: the class with the
+most bases of the best human alignment's span, satellite > simple_repeat > other_repeat where annotations overlap);
+classify() also maps raw RepeatMasker or censat names. A human-aligned read with an empty class is "unannotated" (the
+run had no annotation inputs) and is left out of the fractions. Reads with no T2T alignment (map_state unmapped:
+donor-specific sequence, assigned by BLAST alone) are their own bar, t2t_unmapped, as a fraction of all the reads.
 
-Genome background, the fraction of T2T in each class: --background_tsv (class<TAB>bases), or computed from
---annotation_bed (class name in --bed_class_column) and --genome_fai, giving overlapping annotations the class first
-in CLASSES (a satellite inside an LTR is satellite) and calling the rest unique.
+Genome background, the fraction of T2T in each class: the pipeline's <outdir>/annotation/annotation_background.tsv
+(class, bases, fraction) by default; or --background_tsv (class<TAB>bases); or computed from --annotation_bed (class
+name in --bed_class_column) and --genome_fai, giving overlapping annotations the class first in CLASSES and calling
+the rest unique.
 
 Outputs, in --results:
   annotation_enrichment.tsv  per group (all, and --sample_groups / --first_group_size), method (each, and "any" = one
                              row per read), category (possible_human, confirmed_human and each leak category) and
-                             class: reads, their aligned bases, the fraction of the mapped reads in the class (95%
+                             class: reads, their aligned bases, the fraction of the annotated reads in the class (95%
                              Wilson), the genome fraction and the enrichment (fraction / genome fraction, with the
                              interval's bounds divided likewise); t2t_unmapped as a fraction of all the reads
   annotation_background.tsv  the background used
@@ -33,8 +35,9 @@ import pandas as pd
 import five_categories as fc
 import paper_common as pc
 
-CLASSES = ["satellite_centromeric", "simple_repeat", "other_repeat", "unique"]
+CLASSES = ["satellite", "simple_repeat", "other_repeat", "unique"]     # as the pipeline's annot_class
 UNMAPPED = "t2t_unmapped"
+UNANNOTATED = "unannotated"     # a human alignment with an empty annot_class: the run had no annotation inputs
 SATELLITE_WORDS = ("satellite", "censat", "hsat", "bsat", "gsat", "hor", "ct_", "mon", "dhor", "cenp", "centr",
                    "acro", "rdna", "sst1", "alr")
 SIMPLE_WORDS = ("simple_repeat", "low_complexity", "simple", "low_compl", "(")
@@ -44,7 +47,7 @@ CATEGORY_SETS = {"possible_human": fc.LEAK_CATEGORIES, "confirmed_human": ["stro
 
 def classify(name):
     """One of CLASSES from an annotation name: our own class names as they are; RepeatMasker Satellite* and T2T
-    censat names (hsat, bsat, HOR, ct, ...) satellite_centromeric; Simple_repeat, Low_complexity and (CAG)n-style names
+    censat names (hsat, bsat, HOR, ct, ...) satellite; Simple_repeat, Low_complexity and (CAG)n-style names
     simple_repeat; any other name other_repeat; empty unique."""
     if name is None or name != name:
         return "unique"
@@ -54,7 +57,7 @@ def classify(name):
     if n in CLASSES:
         return n
     if n.startswith(SATELLITE_WORDS):
-        return "satellite_centromeric"
+        return "satellite"
     if n.startswith(SIMPLE_WORDS) or n.endswith(")n"):
         return "simple_repeat"
     return "other_repeat"
@@ -96,8 +99,14 @@ def background_from_bed(bed, genome_sizes):
 
 
 def load_background(args):
-    if args.background_tsv:
-        t = pd.read_csv(args.background_tsv, sep="\t", header=None, names=["class", "bases"], comment="#")
+    """{class: bases}: --background_tsv, else the pipeline's <outdir>/annotation/annotation_background.tsv (class,
+    bases, fraction), else computed from --annotation_bed and --genome_fai; None without any."""
+    path = args.background_tsv
+    if not path and not args.annotation_bed:
+        default = os.path.join(args.outdir, pc.FILES["annotation_background"])
+        path = default if os.path.exists(default) else None
+    if path:
+        t = pd.read_csv(path, sep="\t", header=None, usecols=[0, 1], names=["class", "bases"], comment="#")
         t = t[pd.to_numeric(t["bases"], errors="coerce").notna()]
         bg = {c: 0 for c in CLASSES}
         for c, b in zip(t["class"], t["bases"]):
@@ -118,11 +127,12 @@ def load_background(args):
 
 
 def read_classes(df):
-    """Class of each read of a categorised per-read table: t2t_unmapped for unmapped reads, else classify() of the
-    annotation column (empty: unique)."""
+    """Class of each read of a categorised per-read table: t2t_unmapped for unmapped reads (no T2T alignment), else
+    the pipeline's annot_class (classify() maps raw names), "unannotated" where it is empty (the run had no
+    annotation inputs)."""
     col = pc.scol(df, "annotation_class")
-    raw = df[col] if col else pd.Series("", index=df.index)
-    cls = raw.map(classify)
+    raw = df[col].fillna("").astype(str).str.strip() if col else pd.Series("", index=df.index)
+    cls = raw.map(classify).where(raw != "", UNANNOTATED)
     return cls.where(df["map_state"] != "unmapped", UNMAPPED)
 
 
@@ -153,18 +163,18 @@ def enrichment(reads, background, groups):
                 c = h[h["category"].isin(cats)]
                 if c.empty:
                     continue
-                mapped = c[c["annotation_class"] != UNMAPPED]
+                mapped = c[~c["annotation_class"].isin([UNMAPPED, UNANNOTATED])]
                 n_all, n_mapped = len(c), len(mapped)
-                for cls in CLASSES + [UNMAPPED]:
+                for cls in CLASSES + [UNANNOTATED, UNMAPPED]:
                     in_cls = c[c["annotation_class"] == cls]
                     k = len(in_cls)
-                    n = n_all if cls == UNMAPPED else n_mapped
+                    n = n_mapped if cls in CLASSES else n_all
                     frac = k / n if n else np.nan
                     lo, hi = fc.wilson(k, n) if n else (np.nan, np.nan)
-                    gf = background.get(cls, np.nan) / total_bg if (background and cls != UNMAPPED and total_bg) \
+                    gf = background.get(cls, np.nan) / total_bg if (background and cls in CLASSES and total_bg) \
                         else np.nan
                     rows.append({"group": gname, "method": method, "category": set_name, "annotation_class": cls,
-                                 "n_reads": k, "denominator": n, "denominator_kind": "all" if cls == UNMAPPED else "mapped",
+                                 "n_reads": k, "denominator": n, "denominator_kind": "annotated" if cls in CLASSES else "all",
                                  "aligned_bases": float(pd.to_numeric(in_cls["aligned_bases"], errors="coerce").sum()),
                                  "fraction": frac, "fraction_lo": lo, "fraction_hi": hi, "genome_fraction": gf,
                                  "enrichment": frac / gf if gf and gf == gf else np.nan,
@@ -177,7 +187,7 @@ def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--outdir", required=True)
     ap.add_argument("--samples", nargs="+")
-    ap.add_argument("--methods", nargs="+", default=fc.METHODS)
+    ap.add_argument("--methods", nargs="+", default=pc.METHODS)
     ap.add_argument("--background_tsv", help="class<TAB>bases (any class names; classify() maps them)")
     ap.add_argument("--annotation_bed", help="T2T-CHM13 annotation BED (RepeatMasker and/or censat)")
     ap.add_argument("--bed_class_column", type=int, default=4, help="1-based column of the class name (default 4)")

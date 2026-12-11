@@ -91,7 +91,7 @@ def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--outdir", required=True)
     ap.add_argument("--samples", nargs="+")
-    ap.add_argument("--methods", nargs="+", default=fc.METHODS)
+    ap.add_argument("--methods", nargs="+", default=pc.METHODS)
     ap.add_argument("--results", default="results/leak_references")
     pc.add_group_args(ap)
     pc.add_category_args(ap)

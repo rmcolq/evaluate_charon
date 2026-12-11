@@ -8,10 +8,12 @@ share both low) or because its confidence is below the calling threshold (uncall
 recomputed here with --guard_compression, --guard_microbial_unique and --charon_confidence).
 
 Inputs, per sample (column names and file kinds: SCORE_COLUMNS and FILES in paper_common.py):
-  <sample>_charon_scores   Charon's scores for every read (else the calls or leaks table, which may lack them)
+  <sample>_charon_scores   every Charon read (C, U, F) with its call, scores, uncalled_reason and confidence_band
+                           (else the calls or leaks table of an older run, which may lack them)
   <sample>_<method>_leaks  every read each method kept, with mapping and BLAST (five_categories.py's input)
-  <sample>_charon_uncalled Charon's uncalled reads passing the filter, mapped, with a seeded stratified BLAST sample
-                           (uncalled_sampled, uncalled_stratum) and <sample>_charon_uncalled_strata.csv (populations)
+  <sample>_charon_uncalled every U read, mapped like the kept reads, uncalled_stratum (<band>_<reason>), and a seeded
+                           BLAST sample per stratum (blast_sampled); <sample>_charon_uncalled_strata.csv gives each
+                           stratum's population (n_reads: passing BLAST candidates)
   Hall: <sample>_<method>_calls and the read truth (--truth_tsv)
 
 Outputs, in --results (pooled rows have sample = all or a group name, see --sample_groups / --first_group_size):
@@ -68,10 +70,14 @@ def charon_table(df, threshold=7.0, guard_compression=0.25, guard_microbial_uniq
     low_confidence; empty if called), guard_rule, below_threshold, side (the more probable side: microbial, human or
     ""), passes_filter, read_length, read_mean_q and the scores in SCORE_FIELDS."""
     status = pc.stext(df, "status")
-    cls = pc.stext(df, "classification").replace({"non_host": "microbial", "host": "human"})
-    call = pd.Series("uncalled", index=df.index, dtype=object)
-    call[(status == "C") & (cls == "human")] = "human"
-    call[(status == "C") & (cls == "microbial")] = "microbial"
+    if pc.scol(df, "call"):         # C1's scores table: human, microbial, unclassified, filtered
+        given = pc.stext(df, "call").replace({"unclassified": "uncalled", "non_host": "microbial", "host": "human"})
+        call = given.where(given.isin(["human", "microbial", "uncalled", "filtered"]), "uncalled").astype(object)
+    else:
+        cls = pc.stext(df, "classification").replace({"non_host": "microbial", "host": "human"})
+        call = pd.Series("uncalled", index=df.index, dtype=object)
+        call[(status == "C") & (cls == "human")] = "human"
+        call[(status == "C") & (cls == "microbial")] = "microbial"
     call[status == "F"] = "filtered"
     out = pd.DataFrame({"read_id": pc.strip_ids(df[pc.SCORE_COLUMNS["read_id"]]), "charon_call": call})
     for f in pc.SCORE_FIELDS:
@@ -129,7 +135,8 @@ def released_at(charon, t, threshold, release_guard=False, apply_filter=True):
 
 
 def uncalled_stratum(table, edges=UNCALLED_CONFIDENCE_EDGES):
-    """conf<lo>-<hi>_<reason>, as assumed for the pipeline's uncalled_stratum when the table has none."""
+    """<confidence_band>_<uncalled_reason>, as the pipeline's uncalled_stratum (conf0-2_low_confidence), for tables
+    without it; the band is conf<lo>-<hi> / conf<last>+ from edges (the pipeline's --uncalled_confidence_edges)."""
     return pc.band(table["confidence"], edges, "conf") + "_" + table["uncalled_reason"].replace("", "low_confidence")
 
 
@@ -137,49 +144,51 @@ def uncalled_stratum(table, edges=UNCALLED_CONFIDENCE_EDGES):
 # The uncalled reads: stratified BLAST sample (item 3)
 
 def uncalled_context(unc_raw, charon, strata_counts=None, edges=UNCALLED_CONFIDENCE_EDGES, params=None):
-    """The uncalled sample of one sample, ready for estimation. unc_raw: the pipeline's uncalled table (or None).
-    Returns dict(sample=assessed sampled reads not mapping to a non-human contig, with stratum, category, scores;
-    nonhuman=non-human-contig reads counted exactly (all mapped uncalled reads), populations={stratum: reads to
-    estimate}, reasons={stratum: reason}, n_sampled, unsampled_present), or None without a table."""
+    """The uncalled reads of one sample, ready for estimation. unc_raw: the pipeline's <sample>_charon_uncalled
+    table (every U read, mapped, with the seeded BLAST sample marked by blast_sampled), or None.
+
+    Only U reads passing the filter count. They split three ways, per stratum (uncalled_stratum, else computed):
+      nonhuman   mapping only to a non-human contig: strong non-human without BLAST, counted exactly
+      population BLAST candidates (a human or "both" alignment; unmapped too when unmapped reads were BLASTed): the
+                 sampled, assessed ones are scaled to n_reads of <sample>_charon_uncalled_strata.csv (else to the
+                 candidates counted here)
+      outside    the rest (unmapped reads when --blast_unmapped was off, reads not mapped): not estimated, counted
+    Returns dict(sample, nonhuman, populations, outside, reasons, n_sampled, reads), or None without a table."""
     if unc_raw is None or unc_raw.empty:
         return None
     df = fc.assign_categories(unc_raw, **(params or pc.CATEGORY_PARAMS))
     df["read_id"] = pc.strip_ids(df["read_id"])
-    sampled = pc.sflag(unc_raw, "uncalled_sampled").values
-    df["unc_sampled"] = sampled
+    df["unc_sampled"] = pc.sflag(unc_raw, "uncalled_sampled").values
     own = pc.stext(unc_raw, "uncalled_stratum").replace({"nan": "", "None": ""}).values
     scores = charon.set_index("read_id")
     joined = scores.reindex(df["read_id"])
     for c in pc.SCORE_FIELDS + ["charon_call", "uncalled_reason", "side"]:
         df[c] = joined[c].values
-    # passing reads only; a read the scores table does not have is taken as passing (the table holds passing reads)
-    passes = joined["passes_filter"].ne(False).values
+    if pc.scol(unc_raw, "passes_filter"):
+        passes = pc.sflag(unc_raw, "passes_filter").values
+    else:
+        passes = joined["passes_filter"].ne(False).values
     df = df[passes].copy()
     own = own[passes]
-    computed = uncalled_stratum(df, edges)
-    df["stratum"] = np.where(own != "", own, computed.values)
-    unsampled_present = bool((~df["unc_sampled"]).any())
-    nonhuman = df["map_state"].eq("non_human") & unsampled_present
-    # populations: the strata table when there is one, else the uncalled passing reads of the scores table
+    df["stratum"] = np.where(own != "", own, uncalled_stratum(df, edges).values)
+    state = df["map_state"]
+    unmapped_searched = bool((state.eq("unmapped") & (fc.flag(df, "blast_searched") | df["unc_sampled"])).any())
+    candidate = state.isin(["human_good", "human_weak", "both"]) | (state.eq("unmapped") & unmapped_searched)
+    nonhuman = state.eq("non_human")
+    outside = ~candidate & ~nonhuman
     if strata_counts is not None:
         pops = {str(k): int(v) for k, v in strata_counts.items()}
     else:
-        unc_all = charon[charon["charon_call"].eq("uncalled") & charon["passes_filter"]]
-        st = pd.Series(df["stratum"].values, index=df["read_id"].values)
-        st = st[~st.index.duplicated()]
-        s_all = unc_all["read_id"].map(st)
-        s_all = s_all.where(s_all.notna(), uncalled_stratum(unc_all, edges))
-        pops = s_all.value_counts().to_dict()
-    nh_by_stratum = df[nonhuman].groupby("stratum").size()
-    pops = {s: max(n - int(nh_by_stratum.get(s, 0)), 0) for s, n in pops.items()}
+        pops = df[candidate].groupby("stratum").size().to_dict()
     reasons = {}
-    for s in set(pops) | set(df["stratum"]):
-        r = df.loc[df["stratum"] == s, "uncalled_reason"]
+    for st in set(pops) | set(df["stratum"]):
+        r = df.loc[df["stratum"] == st, "uncalled_reason"]
         r = r[r.fillna("") != ""]
-        reasons[s] = r.iloc[0] if len(r) else ("guard" if "guard" in str(s) else "low_confidence")
-    smp = df[df["unc_sampled"] & ~nonhuman & df["category"].ne("not_assessed")].copy()
-    return {"sample": smp, "nonhuman": df[nonhuman].copy(), "populations": pops, "reasons": reasons,
-            "n_sampled": int(df["unc_sampled"].sum()), "unsampled_present": unsampled_present, "reads": df}
+        reasons[st] = r.iloc[0] if len(r) else ("guard" if "guard" in str(st) else "low_confidence")
+    smp = df[df["unc_sampled"] & candidate & df["category"].ne("not_assessed")].copy()
+    return {"sample": smp, "nonhuman": df[nonhuman].copy(), "populations": pops,
+            "outside": df[outside].groupby("stratum").size().to_dict(), "reasons": reasons,
+            "n_sampled": int(df["unc_sampled"].sum()), "reads": df}
 
 
 def _masks(frame, extra=None):
@@ -208,6 +217,7 @@ def uncalled_estimates(ctx, sample, n_input_reads):
         for name, e in est.items():
             rows.append({"sample": sample, "level": "stratum", "stratum": stratum, "uncalled_reason": reasons[stratum],
                          "category": name, "population": pops[stratum] + int((nh["stratum"] == stratum).sum()),
+                         "not_in_blast_population": int(ctx["outside"].get(stratum, 0)),
                          "n_sampled_assessed": len(sub), **e})
     for reason in ["guard", "low_confidence", "all"]:
         keep = [s for s in pops if reason == "all" or reasons.get(s) == reason]
@@ -217,6 +227,8 @@ def uncalled_estimates(ctx, sample, n_input_reads):
         for name, e in est.items():
             rows.append({"sample": sample, "level": "reason", "stratum": "all", "uncalled_reason": reason,
                          "category": name, "population": sum(pops[s] for s in keep) + len(nsub),
+                         "not_in_blast_population": sum(n for s, n in ctx["outside"].items()
+                                                        if reason == "all" or reasons.get(s) == reason),
                          "n_sampled_assessed": len(sub), **e})
     for r in rows:
         r["n_input_reads"] = n_input_reads
@@ -239,7 +251,8 @@ def pool_estimates(rows, groups, keys):
             row = dict(zip(keys, key))
             row["sample"] = gname
             row["n_samples"] = h["sample"].nunique()
-            for c in ["population", "n_sampled_assessed", "estimate", "lo", "hi", "unestimated", "n_input_reads"]:
+            for c in ["population", "not_in_blast_population", "n_sampled_assessed", "estimate", "lo", "hi",
+                      "unestimated", "n_input_reads"]:
                 if c in h:
                     row[c] = h[c].sum()
             n = row.get("n_input_reads")
@@ -541,7 +554,7 @@ def parse_args(argv=None):
     ap.add_argument("--hall_samples", nargs="+", help="default: every folder of --hall_outdir")
     ap.add_argument("--truth_tsv", help="Hall read truth, read_id<TAB>label")
     ap.add_argument("--human_labels", nargs="+", default=["human"])
-    ap.add_argument("--methods", nargs="+", default=fc.METHODS)
+    ap.add_argument("--methods", nargs="+", default=pc.METHODS)
     ap.add_argument("--charon_method", default="charon")
     ap.add_argument("--results", default="results/charon_scores")
     ap.add_argument("--charon_confidence", type=float, default=pc.DEFAULTS["charon_confidence"],

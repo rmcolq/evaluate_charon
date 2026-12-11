@@ -21,12 +21,14 @@ from bands_groups import (GROUP_ALL, LENGTH_EDGES, QUALITY_EDGES, add_bands, add
 from tables import read_table, table_path
 
 # ---------------------------------------------------------------------------------------------------------------------
-# Columns and files of the paper-scores-pipeline branch (C1). ASSUMED until C1 sends its interface: the left side is
-# the name used here, the right side the column; FALLBACKS lists older or alternative names tried in turn.
+# Columns and files of the paper-scores-pipeline branch (C1), as fixed in its interface of 2026-12-11
+# (charon_docs/notes/paper-scores-pipeline_columns.md). The left side is the name used here, the right side the
+# column; SCORE_FALLBACKS lists older or alternative names tried in turn (older runs, host-only index).
 SCORE_COLUMNS = {
     "read_id": "read_id",
     "status": "status",                          # Charon: C, U, F
-    "classification": "classification",          # human, microbial ("" for U and F)
+    "call": "call",                              # human, microbial, unclassified, filtered (non_host = microbial)
+    "classification": "classification",          # older tables: human, microbial ("" for U and F)
     "confidence": "confidence",
     "compression": "compression",                # Charon's own read compression (the guard's input)
     "p_human": "p_human",
@@ -35,14 +37,15 @@ SCORE_COLUMNS = {
     "microbial_prop": "microbial_prop",
     "human_unique_prop": "human_unique_prop",
     "microbial_unique_prop": "microbial_unique_prop",
-    "uncalled_reason": "uncalled_reason",        # guard or low_confidence (C1 item 2); recomputed when missing
-    "uncalled_sampled": "uncalled_sampled",      # in the stratified BLAST sample of uncalled reads (C1 item 3)
-    "uncalled_stratum": "uncalled_stratum",      # its stratum (confidence band x uncalled reason)
+    "uncalled_reason": "uncalled_reason",        # guard / low_confidence for U reads; recomputed when missing
+    "confidence_band": "confidence_band",        # conf0-2, conf2-4, conf4-7, conf7+ (--uncalled_confidence_edges)
+    "uncalled_sampled": "blast_sampled",         # in the stratified BLAST sample of uncalled reads
+    "uncalled_stratum": "uncalled_stratum",      # <confidence_band>_<uncalled_reason>, empty when failing the filter
     "read_length": "read_length",
     "read_mean_q": "read_mean_q",
     "passes_filter": "passes_filter",
     "map_state": "map_state",
-    "annotation_class": "human_aln_class",       # T2T annotation class of the best human alignment (C1 item 5)
+    "annotation_class": "annot_class",           # satellite, simple_repeat, other_repeat, unique; empty: no human aln
     "aligned_bases": "human_aln_length",
 }
 SCORE_FALLBACKS = {
@@ -53,20 +56,22 @@ SCORE_FALLBACKS = {
     "microbial_prop": ["non_host_prop"],
     "human_unique_prop": ["host_unique_prop"],
     "microbial_unique_prop": ["non_host_unique_prop"],
-    "uncalled_sampled": ["blast_sampled"],
     "uncalled_stratum": ["blast_stratum"],
     "read_length": ["length"],
     "read_mean_q": ["mean_quality"],
-    "annotation_class": ["annotation_class", "repeat_class"],
+    "annotation_class": ["human_aln_class"],
 }
 SCORE_FIELDS = ["confidence", "p_human", "p_microbial", "human_prop", "microbial_prop", "human_unique_prop",
                 "microbial_unique_prop", "compression"]
-# Per-read table kinds (<outdir>/<sample>/<sample>_<method>_<kind>.parquet or .csv.gz), first found used. ASSUMED.
+# Per-read table kinds (<outdir>/<sample>/<sample>_<method>_<kind>.parquet or .csv.gz), first found used.
 FILES = {
-    "scores": ["scores", "calls", "leaks"],      # Charon's scores for every read: C1's table, else the calls table
-    "uncalled": ["uncalled"],                    # Charon's uncalled reads passing the filter, mapped, BLAST sample
-    "uncalled_strata": "{sample}_{method}_uncalled_strata.csv",
+    "scores": ["scores", "calls", "leaks"],      # every Charon read (C1), else the older calls / leaks tables
+    "uncalled": ["uncalled"],                    # every U read, with mapping, BLAST sample and annotation (C1)
+    "uncalled_strata": "{sample}_{method}_uncalled_strata.csv",   # stratum, n_uncalled, n_reads (population), ...
+    "annotation_background": os.path.join("annotation", "annotation_background.tsv"),   # under the outdir
 }
+# The methods, with nohuman's release 2 index as an extra method (C1; release 1 stays the main comparison)
+METHODS = fc.METHODS + ["nohuman_r2"]
 # Charon's calling threshold and its low-complexity guard (compression < 0.25 and microbial-unique share < 0.3,
 # tuned on the first 10 HPRC samples; not final, user 2026-12-10). Command-line parameters of charon_scores.py.
 DEFAULTS = {"charon_confidence": 7.0, "guard_compression": 0.25, "guard_microbial_unique": 0.3}

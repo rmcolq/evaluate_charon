@@ -154,6 +154,17 @@ class TestCharonTable(unittest.TestCase):
         self.assertEqual(t.loc["lh", "side"], "human")
         self.assertTrue(t["uncalled_reason_recomputed"].all())
 
+    def test_c1_scores_table(self):
+        raw = pd.DataFrame([charon_row("m", "microbial", 30), charon_row("u", "uncalled", 3),
+                            charon_row("f", "filtered", np.nan, passes=False)]).drop(columns="classification")
+        raw["call"] = ["microbial", "unclassified", "filtered"]
+        raw["uncalled_reason"] = ["", "low_confidence", ""]
+        raw["confidence_band"] = ["conf7+", "conf2-4", ""]
+        t = cs.charon_table(raw)
+        self.assertEqual(list(t["charon_call"]), ["microbial", "uncalled", "filtered"])
+        self.assertFalse(t["uncalled_reason_recomputed"][0])
+        self.assertEqual(cs.uncalled_stratum(t[t["charon_call"] == "uncalled"]).iloc[0], "conf2-4_low_confidence")
+
     def test_given_reason_wins(self):
         raw = pd.DataFrame([charon_row("g", "uncalled", 2, compression=0.1, mu=0.1)])
         raw["uncalled_reason"] = "low_confidence"
@@ -194,11 +205,11 @@ def uncalled_tables():
            [charon_row(f"g{i}", "uncalled", 1, compression=0.1, mu=0.1) for i in range(4)] + \
            [charon_row("m", "microbial", 20), charon_row("h", "human", 20, p_micro=0.1)]
     charon = cs.charon_table(pd.DataFrame(rows))
-    unc = [kept_read("l0", "strong", uncalled_sampled=True), kept_read("l1", "strong", uncalled_sampled=True),
-           kept_read("l2", "cannot", uncalled_sampled=True), kept_read("l3", "nonhuman"),
+    unc = [kept_read("l0", "strong", blast_sampled=True), kept_read("l1", "strong", blast_sampled=True),
+           kept_read("l2", "cannot", blast_sampled=True), kept_read("l3", "nonhuman"),
            kept_read("l4", "cannot", blast_searched=False), kept_read("l5", "cannot", blast_searched=False),
-           kept_read("g0", "weak_nonhuman", uncalled_sampled=True),
-           kept_read("g1", "cannot", uncalled_sampled=True, blast_searched=False, blast_failed=True),
+           kept_read("g0", "weak_nonhuman", blast_sampled=True),
+           kept_read("g1", "cannot", blast_sampled=True, blast_searched=False, blast_failed=True),
            kept_read("g2", "cannot", blast_searched=False), kept_read("g3", "cannot", blast_searched=False)]
     unc = pd.DataFrame(unc)
     unc["classification"] = ""
@@ -224,7 +235,25 @@ class TestUncalled(unittest.TestCase):
     def test_strata_table_populations(self):
         charon, unc = uncalled_tables()
         ctx = cs.uncalled_context(unc, charon, {"conf2-4_low_confidence": 60, "conf0-2_guard": 40})
-        self.assertEqual(ctx["populations"]["conf2-4_low_confidence"], 59)
+        self.assertEqual(ctx["populations"]["conf2-4_low_confidence"], 60)   # n_reads: BLAST candidates only
+
+    def test_unmapped_outside_without_blast_unmapped(self):
+        charon, unc = uncalled_tables()
+        unmapped = unc["map_state"] == "unmapped"
+        unc.loc[unmapped, "blast_sampled"] = False
+        unc.loc[unmapped, "blast_searched"] = False
+        ctx = cs.uncalled_context(unc, charon)
+        self.assertEqual(ctx["populations"], {"conf2-4_low_confidence": 2})       # l0, l1 (human alignment)
+        self.assertEqual(ctx["outside"], {"conf2-4_low_confidence": 3, "conf0-2_guard": 4})
+        rows = pd.DataFrame(cs.uncalled_estimates(ctx, "S", 1e6))
+        r = rows[(rows["level"] == "reason") & (rows["category"] == "possible_human")].set_index("uncalled_reason")
+        self.assertEqual(r.loc["all", "not_in_blast_population"], 7)
+
+    def test_failing_filter_left_out(self):
+        charon, unc = uncalled_tables()
+        unc.loc[unc["read_id"] == "l4", "passes_filter"] = False
+        ctx = cs.uncalled_context(unc, charon)
+        self.assertEqual(ctx["populations"]["conf2-4_low_confidence"], 4)
 
     def test_own_stratum_column(self):
         charon, unc = uncalled_tables()
@@ -398,35 +427,47 @@ class TestLeakReferences(unittest.TestCase):
 
 class TestAnnotationEnrichment(unittest.TestCase):
     def test_classify(self):
-        self.assertEqual(ae.classify("Satellite/centr"), "satellite_centromeric")
-        self.assertEqual(ae.classify("hsat2"), "satellite_centromeric")
+        self.assertEqual(ae.classify("Satellite/centr"), "satellite")
+        self.assertEqual(ae.classify("hsat2"), "satellite")
         self.assertEqual(ae.classify("Simple_repeat"), "simple_repeat")
         self.assertEqual(ae.classify("(CAG)n"), "simple_repeat")
         self.assertEqual(ae.classify("LINE/L1"), "other_repeat")
         self.assertEqual(ae.classify(""), "unique")
         self.assertEqual(ae.classify(np.nan), "unique")
 
+    def test_pipeline_background_file(self):
+        with tempfile.TemporaryDirectory() as d:
+            os.makedirs(os.path.join(d, "annotation"))
+            pd.DataFrame({"class": ae.CLASSES, "bases": [1, 2, 3, 4], "fraction": [.1, .2, .3, .4]}).to_csv(
+                os.path.join(d, "annotation", "annotation_background.tsv"), sep="\t", index=False)
+            bg_ = ae.load_background(SimpleNamespace(outdir=d, background_tsv=None, annotation_bed=None,
+                                                     genome_fai=None))
+        self.assertEqual(bg_, {"satellite": 1, "simple_repeat": 2, "other_repeat": 3, "unique": 4})
+
     def test_background_priority(self):
         bed = pd.DataFrame({"chrom": "c", "start": [0, 10, 50], "end": [30, 20, 60],
-                            "class": ["other_repeat", "satellite_centromeric", "simple_repeat"]})
+                            "class": ["other_repeat", "satellite", "simple_repeat"]})
         bg_ = ae.background_from_bed(bed, {"c": 100, "d": 10})
-        self.assertEqual(bg_, {"satellite_centromeric": 10, "simple_repeat": 10, "other_repeat": 20, "unique": 70})
+        self.assertEqual(bg_, {"satellite": 10, "simple_repeat": 10, "other_repeat": 20, "unique": 70})
 
     def test_enrichment(self):
-        rows = [kept_read("a", "strong", human_aln_class="Satellite"),
-                kept_read("b", "strong", human_aln_class=""),
-                kept_read("c", "weak", human_aln_class="LINE/L1"),
-                kept_read("d", "cannot", human_aln_class=""),
-                kept_read("e", "nonhuman", human_aln_class="")]
+        rows = [kept_read("a", "strong", annot_class="satellite"),
+                kept_read("b", "strong", annot_class="unique"),
+                kept_read("c", "weak", annot_class="other_repeat"),
+                kept_read("d", "cannot", annot_class=""),
+                kept_read("e", "nonhuman", annot_class=""),
+                kept_read("f", "weak", annot_class="")]
         reads = ae.class_reads("S", {"m": categorised(rows)})
         self.assertEqual(dict(zip(reads["read_id"], reads["annotation_class"])),
-                         {"a": "satellite_centromeric", "b": "unique", "c": "other_repeat", "d": "t2t_unmapped"})
-        bgd = {"satellite_centromeric": 10, "simple_repeat": 10, "other_repeat": 30, "unique": 50}
+                         {"a": "satellite", "b": "unique", "c": "other_repeat", "d": "t2t_unmapped",
+                          "f": "unannotated"})
+        bgd = {"satellite": 10, "simple_repeat": 10, "other_repeat": 30, "unique": 50}
         out = ae.enrichment(reads, bgd, {})
         r = out[(out["method"] == "m") & (out["category"] == "possible_human")].set_index("annotation_class")
-        self.assertAlmostEqual(r.loc["satellite_centromeric", "fraction"], 1 / 3)
-        self.assertAlmostEqual(r.loc["satellite_centromeric", "enrichment"], (1 / 3) / 0.1)
-        self.assertAlmostEqual(r.loc["t2t_unmapped", "fraction"], 1 / 4)
+        self.assertAlmostEqual(r.loc["satellite", "fraction"], 1 / 3)
+        self.assertAlmostEqual(r.loc["satellite", "enrichment"], (1 / 3) / 0.1)
+        self.assertAlmostEqual(r.loc["t2t_unmapped", "fraction"], 1 / 5)
+        self.assertEqual(r.loc["unannotated", "n_reads"], 1)
         self.assertTrue(np.isnan(r.loc["t2t_unmapped", "enrichment"]))
         c = out[(out["method"] == "m") & (out["category"] == "confirmed_human")].set_index("annotation_class")
         self.assertEqual(c.loc["unique", "n_reads"], 1)
@@ -434,32 +475,38 @@ class TestAnnotationEnrichment(unittest.TestCase):
 
 class TestIdentifyingContent(unittest.TestCase):
     def sites(self):
-        return pd.DataFrame({"read_id": ["a", "a", "a", "b"], "ref_contig": "chr1", "ref_pos": [10, 20, 30, 10],
-                             "ref_base": ["A", "C", "G", "A"], "read_base": ["G", "T", "T", "G"],
-                             "donor_hap1_base": ["G", "C", "G", "A"], "donor_hap2_base": ["A", "C", "T", "G"]})
+        return pd.DataFrame({"read_id": ["a", "b"], "kept_by": ["m", "m"], "donor_hap": ["hap1", "hap2"],
+                             "n_compared_t2t": [480, 290], "n_ref_diff_t2t": [5, 2], "n_donor_sites_t2t": [2, 1],
+                             "donor_sites_t2t": ["chr1:10:A>G;chr1:30:G>T", "chr1:10:A>G"],
+                             "n_compared_grch38": [480, 290], "n_ref_diff_grch38": [5, 2],
+                             "n_donor_sites_grch38": [2, 1],
+                             "donor_sites_grch38": ["GRCh38#0#chr1:1:A>G;chr1:2:C>T", "chr1:1:A>G"]})
 
-    def alleles(self):
-        return pd.DataFrame({"read_id": ["a", "a", "b", "b", "b"], "chrom": "chr1", "pos": [1, 2, 1, 3, 4],
-                             "ref": ["A", "C", "A", "G", "AT"], "alt": ["G", "T", "G", "A", "A"],
-                             "read_allele": ["G", "C", "G", "A", "A"], "donor_gt": ["0|1", "1|1", "0|1", "0|0", "0|1"],
-                             "af": [0.001, 0.2, 0.001, 0.5, np.nan]})
+    def variants(self):
+        return {"chr1:1:A>G": 0.001, "chr1:9:G>A": 0.5}
 
-    def test_sites(self):
+    def test_parse_and_sites(self):
+        self.assertEqual(ic.parse_sites("GRCh38#0#chr1:5:a>g;;chrX:7:C>T"), ["chr1:5:A>G", "chrX:7:C>T"])
+        self.assertEqual(ic.parse_sites(np.nan), [])
         s = ic.site_summary(self.sites())
-        self.assertEqual(s.loc["a", "donor_sites"], 2)          # pos 10 (hap1) and 30 (hap2); pos 20 is an error
-        self.assertEqual(s.loc["b", "donor_sites"], 1)
-        self.assertEqual(s.loc["a", "donor_site_keys"], {"chr1:10:G", "chr1:30:T"})
+        self.assertEqual(s.loc["a", "donor_sites"], 2)
+        self.assertEqual(s.loc["a", "donor_site_keys"], {"chr1:10:A>G", "chr1:30:G>T"})
+        self.assertEqual(ic.site_summary(self.sites(), "grch38").loc["a", "donor_site_keys"],
+                         {"chr1:1:A>G", "chr1:2:C>T"})
 
-    def test_own_flag(self):
-        t = self.sites().assign(donor_distinguishing=[False, False, False, True])
-        s = ic.site_summary(t)
-        self.assertEqual((s.loc["a", "donor_sites"], s.loc["b", "donor_sites"]), (0, 1))
+    def test_donor_variants_file(self):
+        with tempfile.TemporaryDirectory() as d:
+            with open(os.path.join(d, "S.tsv"), "w") as f:
+                f.write("GRCh38#0#chr1\t1\tA\tG\t0|1\t0.001\nchr1\t3\tAT\tA\t0|1\t0.2\n"
+                        "chr1\t4\tG\tA\t0|0\t0.3\nchr1\t9\tG\tA\t1|1\t.\n")
+            v = ic.load_donor_variants(d, "S")
+        self.assertEqual(set(v), {"chr1:1:A>G", "chr1:9:G>A"})      # indel and 0|0 dropped
+        self.assertTrue(np.isnan(v["chr1:9:G>A"]))
 
     def test_vcf(self):
-        v = ic.vcf_summary(self.alleles())
-        self.assertEqual(v.loc["a", "n_donor_variants_overlapped"], 2)
-        self.assertEqual(v.loc["a", "n_alt_alleles_carried"], 1)
-        self.assertEqual(v.loc["b", "n_donor_variants_overlapped"], 1)  # 0|0 is not the donor's; AT>A is not an SNV
+        v = ic.vcf_summary(self.sites(), self.variants())
+        self.assertEqual(v.loc["a", "n_vcf_variants_carried"], 1)
+        self.assertEqual(v.loc["a", "n_grch38_sites_not_in_vcf"], 1)
         self.assertEqual(v.loc["a", "variant_keys"], [("chr1:1:A>G", "rare")])
         self.assertEqual(ic.af_bin(0.02), "low_frequency")
         self.assertEqual(ic.af_bin(np.nan), "unknown_af")
@@ -469,14 +516,17 @@ class TestIdentifyingContent(unittest.TestCase):
                                     kept_read("b", "weak", read_length=300, read_mean_q=12),
                                     kept_read("c", "nonhuman")]),
                   "n": categorised([kept_read("a", "strong", read_length=500, read_mean_q=8.5)])}
-        reads = ic.attach(ic.leaked("S", tables, [7, 8, 9, 10], [140]), self.sites(), self.alleles())
+        reads = ic.attach(ic.leaked("S", tables, [7, 8, 9, 10], [140]), self.sites(), self.variants())
         per = pd.DataFrame(ic.per_sample_rows(reads))
         r = per[(per["band_type"] == "all") & (per["category_set"] == "possible_human")].set_index("method")
         self.assertEqual(r.loc["m", "n_reads"], 2)
         self.assertEqual(r.loc["m", "human_bases"], 800)
-        self.assertEqual(r.loc["m", "distinct_donor_sites"], 2)   # chr1:10:G is in both reads
-        self.assertEqual(r.loc["m", "distinct_variants_carried"], 1)   # chr1:1 carried by a and b: one variant
+        self.assertEqual(r.loc["m", "bases_compared"], 770)
+        self.assertEqual(r.loc["m", "donor_sites"], 3)
+        self.assertEqual(r.loc["m", "distinct_donor_sites"], 2)        # chr1:10 is in both reads
+        self.assertEqual(r.loc["m", "distinct_variants_carried"], 1)
         self.assertEqual(r.loc["m", "distinct_variants_rare"], 1)
+        self.assertEqual(r.loc["m", "n_reads_carrying_vcf_variant"], 2)
         self.assertEqual(r.loc["any", "n_reads"], 2)
         q = per[(per["band_type"] == "quality") & (per["method"] == "m")
                 & (per["category_set"] == "possible_human")].set_index("band")
@@ -490,6 +540,7 @@ class TestIdentifyingContent(unittest.TestCase):
         row = ic.summarise(reads)
         self.assertEqual(row["n_reads"], 1)
         self.assertTrue(np.isnan(row["distinct_donor_sites"]))
+        self.assertTrue(np.isnan(row["distinct_variants_carried"]))
 
 
 class TestCommandLine(unittest.TestCase):
@@ -507,11 +558,11 @@ class TestCommandLine(unittest.TestCase):
                                   charon_row("x", "human", 20, p_micro=0.1)])
             write(raw, f"{self.hprc}/{s}/{s}_charon_scores.csv.gz")
             write(unc, f"{self.hprc}/{s}/{s}_charon_uncalled.csv.gz")
-            write(pd.DataFrame([kept_read("m", "nonhuman", human_aln_class=""),
-                                kept_read("k", "strong", human_aln_class="Satellite", nonhuman_bitscore=100,
+            write(pd.DataFrame([kept_read("m", "nonhuman", annot_class=""),
+                                kept_read("k", "strong", annot_class="satellite", nonhuman_bitscore=100,
                                           nonhuman_acc="NZ_1", nonhuman_name="E. coli", nonhuman_taxid=562)]),
                   f"{self.hprc}/{s}/{s}_charon_leaks.csv.gz")
-            write(pd.DataFrame([kept_read("l0", "strong", human_aln_class=""), kept_read("x", "weak"),
+            write(pd.DataFrame([kept_read("l0", "strong", annot_class="unique"), kept_read("x", "weak"),
                                 kept_read("k", "strong", nonhuman_bitscore=100, nonhuman_acc="NZ_1",
                                           nonhuman_name="E. coli", nonhuman_taxid=562)]),
                   f"{self.hprc}/{s}/{s}_deacon_leaks.csv.gz")
@@ -520,9 +571,15 @@ class TestCommandLine(unittest.TestCase):
                                     "classification": raw["classification"], "read_length": 1000,
                                     "read_mean_q": 12.0, "passes_filter": True}),
                       f"{self.hprc}/{s}/{s}_{m}_calls.csv.gz")
-            write(pd.DataFrame({"read_id": ["k", "k"], "ref_contig": "chr1", "ref_pos": [5, 6],
-                                "ref_base": ["A", "A"], "read_base": ["G", "T"], "donor_hap1_base": ["G", "A"],
-                                "donor_hap2_base": ["A", "A"]}), f"{self.hprc}/{s}/{s}_donor_sites.csv.gz")
+            write(pd.DataFrame({"read_id": ["k"], "sample_id": s, "kept_by": "charon,deacon", "donor_hap": "hap1",
+                                "n_compared_t2t": [900], "n_ref_diff_t2t": [3], "n_donor_sites_t2t": [1],
+                                "donor_sites_t2t": ["chr1:5:A>G"], "n_compared_grch38": [900],
+                                "n_ref_diff_grch38": [3], "n_donor_sites_grch38": [1],
+                                "donor_sites_grch38": ["chr1:105:A>G"]}), f"{self.hprc}/{s}/{s}_donor_sites.csv.gz")
+            os.makedirs(os.path.join(d, "variants"), exist_ok=True)
+            with open(os.path.join(d, "variants", f"{s}.tsv"), "w") as f:
+                f.write("chr1\t105\tA\tG\t0|1\t0.001\n")
+        self.variants = os.path.join(d, "variants")
         hall = [charon_row("m1", "microbial", 20), charon_row("m2", "uncalled", 4), charon_row("h1", "human", 20,
                                                                                                p_micro=0.1)]
         hall = pd.DataFrame(hall)
@@ -584,8 +641,10 @@ class TestCommandLine(unittest.TestCase):
         self.run_script("annotation_enrichment.py", "--outdir", self.hprc, "--methods", "charon", "deacon",
                         "--results", os.path.join(self.results, "ae"))
         self.run_script("identifying_content.py", "--outdir", self.hprc, "--methods", "charon", "deacon",
-                        "--first_group_size", "1", "--results", os.path.join(self.results, "ic"))
+                        "--donor_variants_dir", self.variants, "--first_group_size", "1",
+                        "--results", os.path.join(self.results, "ic"))
         ident = pd.read_csv(os.path.join(self.results, "ic", "identifying_pooled.tsv"), sep="\t")
         r = ident[(ident["group"] == "all") & (ident["method"] == "charon") & (ident["band_type"] == "all")
                   & (ident["category_set"] == "confirmed_human")]
         self.assertEqual(r["distinct_donor_sites"].iloc[0], 2)   # one per sample (each its own donor), summed
+        self.assertEqual(r["distinct_variants_rare"].iloc[0], 2)

@@ -22,7 +22,7 @@ which the low-complexity guard was tuned, against the later 20, the clean test) 
 | | `hall_fate_by_band.tsv` | Fig. 4b: the filter's microbial cost per band |
 | `leak_references.py` | `leak_microbial_refs.tsv`, `leak_microbial_refs_reads.tsv.gz` | Fig. 3d, ED7: microbial reference (BLAST) behind released confirmed / possible human reads |
 | `annotation_enrichment.py` | `annotation_enrichment.tsv`, `annotation_background.tsv` | Fig. 3b: possible-human reads by T2T annotation class vs genome background; T2T-unmapped bar |
-| `identifying_content.py` | `identifying_per_sample.tsv`, `identifying_pooled.tsv`, `identifying_reads.tsv.gz` | Fig. 4c-d: human bases, donor-distinguishing sites (per read, distinct), donor variants carried split rare / low frequency / common, per method and band |
+| `identifying_content.py` | `identifying_per_sample.tsv`, `identifying_pooled.tsv`, `identifying_reads.tsv.gz` | Fig. 4c-d: human bases, donor-distinguishing sites (per read, distinct), graph-VCF donor variants carried split rare / low frequency / common, per method and band |
 
 Shared code: `paper_common.py` (C1's column and file names, stratified estimate, loading), `bands_groups.py` (bands
 and groups, also used by `five_categories.py`).
@@ -38,9 +38,8 @@ and groups, also used by `five_categories.py`).
   least the comparator's; `matched` False if none reaches it.
 - **Uncalled reads:** only reads flagged as in the stratified sample count towards the estimate (reads BLASTed because
   another method kept them are not in it). Reads mapping to a non-human contig are counted exactly when the table
-  holds every mapped uncalled read, and taken out of the populations. Strata populations come from
-  `<sample>_charon_uncalled_strata.csv` (n_reads, assumed to include non-human-contig reads), else from the scores
-  table. Intervals: sums of per-stratum Wilson bounds (conservative), plus a normal approximation, as in
+  holds every mapped uncalled read. Strata populations are `n_reads` of `<sample>_charon_uncalled_strata.csv` (BLAST
+  candidates), else the candidates counted in the uncalled table; non-candidates are `not_in_blast_population`. Intervals: sums of per-stratum Wilson bounds (conservative), plus a normal approximation, as in
   `five_categories.py`'s extrapolation. Sampled reads whose BLAST failed are left out of the sample.
 - **Uncalled reason:** the pipeline's column when present, else recomputed: guard if compression < 0.25 and
   microbial-unique share < 0.3 (`--guard_compression`, `--guard_microbial_unique`; the guard is not final).
@@ -49,23 +48,37 @@ and groups, also used by `five_categories.py`).
   bands below the cutoff show the sample only (`filtered_extrapolation.tsv` scales it).
 - **Identifying content:** pooled "distinct sites" is the sum of the per-sample distinct counts (each sample is its own
   donor). Biallelic SNVs only for the VCF route; a donor variant is one whose genotype contains allele 1.
-- **Annotation class:** a mapped read with an empty class is `unique`; overlapping annotations in the background go to
-  satellite, then simple repeat, then other repeat.
+- **Annotation class:** the pipeline's `annot_class`; a human-aligned read with an empty class is `unannotated` and
+  left out of the fractions; T2T-unmapped reads are their own bar.
 
-## Columns assumed from paper-scores-pipeline (C1), all in `paper_common.SCORE_COLUMNS`, `FILES`, and in
-`identifying_content.SITE_COLUMNS` / `VCF_COLUMNS`
-- `<sample>_charon_scores` (else `_calls`, else `_leaks`): `read_id`, `status`, `classification`, `confidence`,
-  `compression`, `p_human`, `p_microbial`, `human_prop`, `microbial_prop`, `human_unique_prop`,
-  `microbial_unique_prop`, `uncalled_reason` (guard / low_confidence), `read_length`, `read_mean_q`, `passes_filter`.
-  Host-only names (`p_host`, `p_non_host`, ...) are accepted.
-- `<sample>_charon_uncalled`: the uncalled reads passing the filter with branch A's mapping and BLAST columns, plus
-  `uncalled_sampled` (else `blast_sampled`) and `uncalled_stratum` (else `blast_stratum`; else computed as
-  `conf<lo>-<hi>_<reason>` from `--uncalled_confidence_bands`, default 2 4 7); `<sample>_charon_uncalled_strata.csv`
-  with `stratum`, `n_reads`.
-- `human_aln_class` in the leaks tables: annotation class of the best human alignment (raw RepeatMasker / censat names
-  are mapped by `annotation_enrichment.classify`). Genome background: `--background_tsv` or `--annotation_bed` +
-  `--genome_fai`. `human_aln_length` for aligned bases.
-- `<sample>_donor_sites`: `read_id`, `ref_contig`, `ref_pos`, `ref_base`, `read_base`, `donor_hap1_base`,
-  `donor_hap2_base` (or `donor_distinguishing`), one row per read position differing from the reference.
-- `<sample>_donor_vcf_alleles`: `read_id`, `chrom`, `pos`, `ref`, `alt`, `read_allele`, `donor_gt`, `af` (GRCh38,
-  graph VCF genotypes, gnomAD/1000G frequency).
+## Columns of paper-scores-pipeline (C1, interface fixed 2026-12-11)
+All in `paper_common.SCORE_COLUMNS`, `SCORE_FALLBACKS`, `FILES` and `identifying_content.SITE_COLUMNS`. The full
+list is in C1's note, `charon_docs/notes/paper-scores-pipeline_columns.md`.
+- `<sample>_charon_scores`: every Charon read (C, U, F). Read here: `status`, `call` (human / microbial /
+  unclassified / filtered), `confidence`, `compression`, `p_<cat>`, `<cat>_prop`, `<cat>_unique_prop`,
+  `uncalled_reason` (guard / low_confidence), `confidence_band`, `read_length`, `read_mean_q`, `passes_filter`.
+  Older runs: the calls or leaks table, with `classification`; host-only names (`p_host`, ...) are accepted.
+- `<sample>_charon_uncalled`: every U read, with the scores, A's mapping and BLAST columns, `uncalled_stratum`
+  (`<band>_<reason>`, empty when failing the filter) and `annot_*`. The BLAST sample is marked by `blast_sampled`.
+  `<sample>_charon_uncalled_strata.csv`: `n_reads` is the stratum's population (passing BLAST candidates: a human or
+  `both` alignment, or unmapped with `--blast_unmapped`); non-human-only reads are counted exactly here, other
+  non-candidates (unmapped without `--blast_unmapped`) are reported as `not_in_blast_population`.
+- `annot_class` (satellite, simple_repeat, other_repeat, unique; empty without a human alignment or without annotation
+  inputs) in the leaks tables; `human_aln_length` for aligned bases; the background
+  `<outdir>/annotation/annotation_background.tsv` (class, bases, fraction), used by default.
+- `<sample>_donor_sites`: one row per candidate read kept by any method: `n_compared_{t2t,grch38}`,
+  `n_ref_diff_*`, `n_donor_sites_*`, `donor_sites_*` (`chr:pos:ref>alt;...`). Substitutions only.
+- The graph-VCF join is done here: `--donor_variants_dir` holds `<sample>.tsv[.gz]` (no header: chrom, pos, ref,
+  alt, gt, af), the donor's biallelic SNVs. Read GRCh38 donor sites are matched by `chrom:pos:ref>alt` (contig
+  prefixes `GRCh38#0#` and `GRCh38.` are dropped). Making those tables (on ohta/kimura), per donor, e.g.:
+
+      bcftools view -s HG00099 -m2 -M2 -v snps hprc-v2.1-mc-grch38.vcf.gz -Ou \
+        | bcftools view -i 'GT="alt"' -Ou \
+        | bcftools annotate -a gnomad.genomes.sites.vcf.gz -c INFO/AF -Ou \
+        | bcftools query -f '%CHROM\t%POS\t%REF\t%ALT\t[%GT]\t%INFO/AF\n' | gzip > donor_variants/HG00099.tsv.gz
+
+  (The gnomAD annotation needs matching contig names; without it, use `.` for af and every variant is `unknown_af`.)
+  Only reads that differ from GRCh38 are seen, so "reads overlapping a donor variant but carrying the reference
+  allele" cannot be counted from substitution lists; reported instead: GRCh38 donor sites in and not in the VCF.
+- Methods default to charon, deacon, deacon_sensitive, nohuman and the extra `nohuman_r2` (missing tables are
+  skipped).
