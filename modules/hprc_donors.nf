@@ -3,7 +3,7 @@
 // Specific to samples whose donors have HPRC assemblies and genotypes; the rest of the pipeline is general.
 
 include { minimap2_preset } from './utils'
-include { ca_bundle; url_name } from './fetch'
+include { url_name } from './fetch'
 
 // The kept reads of a sample investigated for donor-distinguishing sites (the BLAST candidates of every method: a human
 // alignment, or none with --blast_unmapped), each once, and which methods kept each (read<TAB>method)
@@ -137,7 +137,7 @@ function norm(c) {
 '''
 }
 
-// A donor's SNVs from the HPRC CHM13 graph VCF, read over https (or from a local copy) for that one sample:
+// A donor's SNVs from the HPRC CHM13 graph VCF (downloaded once, or a local copy), for that one sample:
 // chrom (chr1 form), pos, ref, alt, gt; one alternative allele per row. Alleles the donor lacks are trimmed (-a),
 // multiallelic records split, and only SNVs kept; a GT with a missing haplotype (.|1) is kept.
 process donor_snvs {
@@ -147,7 +147,7 @@ process donor_snvs {
     container 'quay.io/biocontainers/bcftools:1.22--h3a4d415_1'
 
     input:
-    tuple val(donor), val(vcf_tag), val(source), path(local_vcf)
+    tuple val(donor), val(vcf_tag), val(source), path(vcf_files)
 
     output:
     tuple val(donor), path("${donor}.snvs.tsv.gz")
@@ -155,7 +155,6 @@ process donor_snvs {
     script:
     """
     set -o pipefail
-    ${ca_bundle()}
     bcftools query -l '${source}' > samples.txt
     grep -qx '${donor}' samples.txt || { echo "${donor} is not a sample of ${source}" >&2; exit 1; }
     bcftools view -s '${donor}' -a -Ou '${source}' \\

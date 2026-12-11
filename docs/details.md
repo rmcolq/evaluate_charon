@@ -342,7 +342,7 @@ download fails its task and stores nothing; `-resume` retries it. At most `--max
 | --- | --- | --- | --- |
 | T2T RepeatMasker `.out` and Cen/Sat BED | `--annotation` (`--annotation_repeatmasker`, `--annotation_censat` paths) | `<store_dir>/t2t_annotation/` | none published |
 | donor assemblies, both haplotypes of the run's samples | `--hprc_donors`, `--donor_assembly_index` (`--donor_assemblies` CSV) | `<store_dir>/hprc_assemblies/<sample>/` | each assembly's `.md5` file |
-| donor SNVs from the HPRC release 2 MC v2.1 CHM13 VCF | `--hprc_vcf` URL (a local copy) | `<store_dir>/donor_variants/<vcf>/<sample>/` | none (read, not stored) |
+| donor SNVs from the HPRC release 2 MC v2.1 CHM13 VCF | `--hprc_vcf` URL (a local copy) | `<store_dir>/hprc_vcf/` (the VCF, 2.5 GB, once), `<store_dir>/donor_variants/<vcf>/<sample>/` | none published |
 | allele frequencies: 1000 Genomes CHM13v2.0 (24 VCFs) or gnomAD | `--af_source` (`--af_vcfs` glob) | `<store_dir>/allele_freq/<source>/` | gnomAD: Ensembl's md5sum.txt; 1000G: none published |
 
 - **Donor assemblies.** `resources/hprc_release2_assemblies.csv` lists both haplotypes of the 30 HPRC release 2 donors
@@ -351,13 +351,13 @@ download fails its task and stores nothing; `-resume` retries it. At most `--max
   columns and can be given as `--donor_assembly_index` for other samples. Trio-phased haplotype 1 is paternal, 2
   maternal; Hi-C-phased 1 and 2 are hap1 and hap2. Only the run's samples are downloaded (about 0.9 GB per haplotype).
   The CSV the run used is written to `<outdir>/donor_assemblies.csv`.
-- **Donor SNVs.** Each donor's SNVs are read from `--hprc_vcf` with bcftools over https, for that one sample: the VCF
-  (2.5 GB) is streamed once per donor, never stored, and only the donor's table is kept:
+- **Donor SNVs.** The VCF at `--hprc_vcf` (2.5 GB, with its `.tbi`) is downloaded once into `<store_dir>/hprc_vcf/`,
+  and each donor's SNVs are read from that copy, one table per donor:
   `bcftools view -s <donor> -a | bcftools norm -m -any | bcftools view -v snps`. `-a` trims the alleles the donor
   lacks and multiallelic records are split, so an SNV at a multiallelic site is kept (`-m2 -M2` would drop it), and a
   genotype with one missing haplotype (`.|1`, common in this VCF) is kept. Contigs are written as `chr1`..`chrY`. A
-  donor missing from the VCF fails the task. With a local copy (`--hprc_vcf <path>`, with its `.tbi`) it is read from
-  disk instead.
+  donor missing from the VCF fails the task. With a local copy (`--hprc_vcf <path>`, with its `.tbi`) nothing is
+  downloaded.
 - **Allele frequencies.** The frequency VCFs are downloaded once per source. Per donor, only the donor's positions are
   read from them (`bcftools view -R`), multiallelic records split, and the frequency joined to each SNV by
   chrom:pos:ref>alt with contig names compared in one form (RefSeq/GenBank accessions, PanSN, `1`/`chr1`), as `af`

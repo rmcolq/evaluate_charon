@@ -4,13 +4,14 @@
 // general evaluation (modules/evaluate_dehosting.nf) and uses its candidate reads, mapping index and read qualities.
 //   donor assemblies    <store_dir>/hprc_assemblies/<sample>/               --donor_assembly_index, or --donor_assemblies
 //   donor sites         <outdir>/<sample>/<sample>_donor_sites               (with --evaluate_microbial)
-//   donor SNVs          <store_dir>/donor_variants/<vcf>/<sample>/          --hprc_vcf (read over https, not stored)
+//   HPRC CHM13 VCF      <store_dir>/hprc_vcf/ (2.5 GB, once)                 --hprc_vcf
+//   donor SNVs          <store_dir>/donor_variants/<vcf>/<sample>/
 //   allele frequencies  <store_dir>/allele_freq/<source>/ and, per donor,
 //                       <store_dir>/donor_variants/<vcf>/<sample>/<source>/ --af_source, --af_vcfs
 //   per-donor tables    <outdir>/donor_variants/<sample>.tsv.gz
 
 include { resolve_path } from '../modules/utils'
-include { download as download_assembly; download as download_af; url_name; is_url } from '../modules/fetch'
+include { download as download_assembly; download as download_vcf; download as download_af; url_name; is_url } from '../modules/fetch'
 include { donor_reads; donor_align; donor_sites_table; donor_snvs; donor_af; publish_donor_variants; af_source_files } from '../modules/hprc_donors'
 
 // [sample, hap1, hap2] of the run's samples listed in --donor_assembly_index (sample_id, haplotype 1/2, assembly URL,
@@ -43,15 +44,16 @@ workflow donor_variant_tables {
     main:
     def vcf = params.hprc_vcf.toString()
     def vcf_tag = url_name(vcf).replaceAll(/\.vcf\.gz$|\.bcf$/, '')
-    def no_file = file("${projectDir}/assets/NO_FILE", checkIfExists: true)
+    // the VCF and its index: downloaded once into <store_dir>/hprc_vcf/ (no md5 is published), or a local copy
     if (is_url(vcf)) {
-        snv_in = donor_ids.map{ id -> [id, vcf_tag, vcf, no_file] }
+        download_vcf(channel.fromList([[url_name(vcf), "hprc_vcf", vcf, "", url_name(vcf)],
+                                       ["${url_name(vcf)}.tbi".toString(), "hprc_vcf", "${vcf}.tbi".toString(), "", "${url_name(vcf)}.tbi".toString()]]))
+        vcf_files = download_vcf.out.map{ _key, f -> f }.toSortedList{ a, b -> a.name <=> b.name }
     } else {
         def local = file(resolve_path(vcf), type: "file", checkIfExists: true)
-        def index = [file("${local}.tbi"), file("${local}.csi")].findAll{ f -> f.exists() }
-        snv_in = donor_ids.map{ id -> [id, vcf_tag, local.name, [local] + index] }
+        vcf_files = channel.value([local] + [file("${local}.tbi"), file("${local}.csi")].findAll{ f -> f.exists() })
     }
-    donor_snvs(snv_in)
+    donor_snvs(donor_ids.combine(vcf_files.map{ files -> [files] }).map{ id, files -> [id, vcf_tag, files[0].name, files] })
 
     if (params.af_source == "none") {
         annotated = donor_snvs.out

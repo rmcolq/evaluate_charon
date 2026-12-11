@@ -101,7 +101,7 @@ Main options:
 | `--hprc_donors` | `false` | HPRC donor analysis (`workflows/hprc_donors.nf`; only for samples from HPRC donors): donor-distinguishing sites (T2T coordinates); each sample's two HPRC release 2 assemblies downloaded once (md5-checked) into `<store_dir>/hprc_assemblies/<sample>/` and listed in `<outdir>/donor_assemblies.csv` |
 | `--donor_assembly_index` | `resources/hprc_release2_assemblies.csv` | where the assemblies come from: CSV `sample_id,haplotype,assembly,assembly_md5` (the 30 donors of `manifests/human_nanopore.csv`; HPRC's own release 2 index has the same columns) |
 | `--donor_assemblies` | unset | your own CSV `sample_id,hap1,hap2` instead of the download (implies `--hprc_donors`) |
-| `--hprc_vcf` | the HPRC release 2 MC v2.1 CHM13 wave VCF (URL) | with `--hprc_donors`: each donor's SNVs, read over https for that one sample (not downloaded) into `<store_dir>/donor_variants/`; a local copy (with `.tbi`) instead, or `''` for none |
+| `--hprc_vcf` | the HPRC release 2 MC v2.1 CHM13 wave VCF (URL) | with `--hprc_donors`: each donor's SNVs into `<store_dir>/donor_variants/`; the URL is downloaded once (2.5 GB, with `.tbi`) into `<store_dir>/hprc_vcf/`; a local copy (with `.tbi`) instead, or `''` for none |
 | `--af_source`, `--af_vcfs`, `--af_tag` | `1000g`, unset, `AF` | allele frequencies of the donors' SNVs: `1000g` (1000 Genomes on CHM13v2.0, 24 VCFs downloaded once, ~10 GB), `gnomad` (gnomAD v3.1.2 on CHM13, 43 GB, md5-checked) or `none`; `--af_vcfs` a glob of local VCFs instead. Written with the SNVs to `<outdir>/donor_variants/<sample>.tsv.gz` |
 | `--max_downloads` | `4` | input downloads at once |
 | `--max_cpus`, `--max_memory` | `16`, `128.GB` | caps for any one task; `-profile local` suits a laptop |
