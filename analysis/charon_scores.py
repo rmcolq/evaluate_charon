@@ -40,7 +40,10 @@ Outputs, in --results (pooled rows have sample = all or a group name, see --samp
 Release rule at a threshold t (the default threshold is --charon_confidence): a read Charon called microbial is
 released if its confidence >= t; below the default, a read uncalled for low confidence whose more probable side is
 microbial (p_microbial > p_human, else microbial_prop > human_prop) is also released if t <= confidence < default.
-Guard reads stay held back (--release_guard releases them like low-confidence reads). With the filter applied (the
+The curves and the matched-recall table are given for two guard settings (column guard; --guard_settings): "held",
+the guard keeps its reads at every threshold (only the confidence threshold moves, as in Charon), and "released",
+the guard switched off, so a guard read whose more probable side is microbial is released when its confidence >= t,
+at any t (at the default threshold too, so there "released" differs from Charon's own calls). With the filter applied (the
 default; --no_filter disables it), reads failing --min_qual / --min_length are never released, as for every method.
 
   analysis/charon_scores.py --hprc_outdir out_hprc --hall_outdir out_hall --hall_samples artificial_ont \\
@@ -113,22 +116,26 @@ def call_with_reason(charon):
     return c
 
 
-def relaxable(charon, threshold, release_guard=False):
-    """Uncalled reads a looser threshold would release: uncalled for low confidence (or by the guard with
-    release_guard), microbial the more probable side, confidence below the default threshold."""
-    reason_ok = charon["uncalled_reason"].eq("low_confidence")
+GUARD_SETTINGS = {"held": False, "released": True}
+
+
+def uncalled_released(charon, t, threshold, release_guard=False):
+    """Uncalled reads released at threshold t: reads uncalled for low confidence whose more probable side is microbial,
+    with t <= confidence < the default threshold (so none at or above the default); and, with release_guard (the
+    guard switched off), guard reads whose more probable side is microbial with confidence >= t, at any t."""
+    unc = charon["charon_call"].eq("uncalled") & charon["side"].eq("microbial")
+    conf = charon["confidence"]
+    rel = unc & charon["uncalled_reason"].eq("low_confidence") & (conf >= t) & (conf < threshold)
     if release_guard:
-        reason_ok |= charon["uncalled_reason"].eq("guard")
-    return (charon["charon_call"].eq("uncalled") & reason_ok & charon["side"].eq("microbial")
-            & (charon["confidence"] < threshold))
+        rel |= unc & charon["uncalled_reason"].eq("guard") & (conf >= t)
+    return rel.eq(True)
 
 
 def released_at(charon, t, threshold, release_guard=False, apply_filter=True):
-    """Whether each read is released at threshold t."""
+    """Whether each read is released at threshold t: called microbial with confidence >= t, or uncalled_released."""
     conf = charon["confidence"]
     rel = charon["charon_call"].eq("microbial") & (conf.isna() | (conf >= t))
-    if t < threshold:
-        rel |= relaxable(charon, threshold, release_guard) & (conf >= t)
+    rel |= uncalled_released(charon, t, threshold, release_guard)
     if apply_filter:
         rel &= charon["passes_filter"]
     return rel
@@ -424,10 +431,10 @@ def hprc_curve_sample(kept, ctx, thresholds, threshold, release_guard=False):
         exact = {k: int(v.sum()) for k, v in _masks(rel).items()}
         exact["not_assessed"] = int(rel["category"].eq("not_assessed").sum())
         est = {k: {"estimate": 0.0, "lo": 0.0, "hi": 0.0, "unestimated": 0.0} for k in exact}
-        estimated = thr < threshold
+        estimated = thr < threshold or release_guard     # uncalled reads can be released
         if estimated and ctx is not None:
             def relmask(frame):
-                return (relaxable(frame, threshold, release_guard) & (frame["confidence"] >= thr)).eq(True)
+                return uncalled_released(frame, thr, threshold, release_guard)
             smp, nh = ctx["sample"], ctx["nonhuman"]
             masks = _masks(smp, relmask(smp)) if len(smp) else {k: pd.Series(dtype=bool) for k in exact}
             nh_rel = nh[relmask(nh)] if len(nh) else nh
@@ -455,8 +462,8 @@ def pool_curve(per_sample, groups, n_input):
         if g.empty:
             continue
         n = sum(n_input.get(s, 0) for s in g["sample"].unique())
-        for (thr, cat), h in g.groupby(["threshold", "category"], sort=False):
-            row = {"sample": gname, "n_samples": h["sample"].nunique(), "threshold": thr,
+        for (guard, thr, cat), h in g.groupby(["guard", "threshold", "category"], sort=False):
+            row = {"sample": gname, "n_samples": h["sample"].nunique(), "guard": guard, "threshold": thr,
                    "is_default": bool(h["is_default"].iloc[0]), "category": cat, "n_input_reads": n,
                    "uncalled_estimated": bool(h["uncalled_estimated"].all())}
             for c in ["exact", "uncalled_estimate", "estimate", "lo", "hi", "unestimated_reads"]:
@@ -494,35 +501,39 @@ def matched_threshold(curve, recall):
 
 
 def matched_table(hall_curves, comp_recalls, hprc_curve, comp_leaks, threshold):
-    """hall_curves: {hall_sample: DataFrame}; comp_recalls: {(hall_sample, method): dict}; hprc_curve: pooled curve;
-    comp_leaks: comparator_leaks output."""
+    """hall_curves: {hall_sample: DataFrame with a guard column}; comp_recalls: {(hall_sample, method): dict};
+    hprc_curve: pooled curve (with guard); comp_leaks: comparator_leaks output. One row per Hall sample, comparator,
+    guard setting (held: the guard keeps its reads at every threshold; released: the guard switched off) and HPRC
+    group."""
     rows = []
     for (hall_sample, method), cr in comp_recalls.items():
-        curve = hall_curves.get(hall_sample)
-        if curve is None or curve.empty:
+        curves = hall_curves.get(hall_sample)
+        if curves is None or curves.empty:
             continue
-        t, ok = matched_threshold(curve, cr["recall"])
-        at_t = curve[curve["threshold"] == t].iloc[0]
-        at_default = curve[curve["is_default"]]
-        for gname in hprc_curve["sample"].unique() if len(hprc_curve) else []:
-            row = {"hall_sample": hall_sample, "comparator": method, "hprc_group": gname,
-                   "comparator_recall": cr["recall"], "comparator_recall_lo": cr["recall_lo"],
-                   "comparator_recall_hi": cr["recall_hi"], "matched_threshold": t, "matched": ok,
-                   "charon_recall_at_matched": at_t["recall"],
-                   "charon_recall_default": at_default["recall"].iloc[0] if len(at_default) else np.nan}
-            for cat in ["possible_human", "confirmed_human"]:
-                c = comp_leaks[(comp_leaks["sample"] == gname) & (comp_leaks["method"] == method)
-                               & (comp_leaks["category"] == cat)] if len(comp_leaks) else comp_leaks
-                row[f"comparator_{cat}_per_million"] = c["per_million"].iloc[0] if len(c) else np.nan
-                row[f"comparator_{cat}_lo"] = c["per_million_lo"].iloc[0] if len(c) else np.nan
-                row[f"comparator_{cat}_hi"] = c["per_million_hi"].iloc[0] if len(c) else np.nan
-                for label, thr in (("matched", t), ("default", threshold)):
-                    h = hprc_curve[(hprc_curve["sample"] == gname) & (hprc_curve["threshold"] == thr)
-                                   & (hprc_curve["category"] == cat)]
-                    row[f"charon_{label}_{cat}_per_million"] = h["estimate_per_million"].iloc[0] if len(h) else np.nan
-                    row[f"charon_{label}_{cat}_lo"] = h["lo_per_million"].iloc[0] if len(h) else np.nan
-                    row[f"charon_{label}_{cat}_hi"] = h["hi_per_million"].iloc[0] if len(h) else np.nan
-            rows.append(row)
+        for guard, curve in curves.groupby("guard", sort=False):
+            t, ok = matched_threshold(curve, cr["recall"])
+            at_t = curve[curve["threshold"] == t].iloc[0]
+            at_default = curve[curve["is_default"]]
+            hprc = hprc_curve[hprc_curve["guard"] == guard] if len(hprc_curve) else hprc_curve
+            for gname in hprc["sample"].unique() if len(hprc) else []:
+                row = {"hall_sample": hall_sample, "comparator": method, "guard": guard, "hprc_group": gname,
+                       "comparator_recall": cr["recall"], "comparator_recall_lo": cr["recall_lo"],
+                       "comparator_recall_hi": cr["recall_hi"], "matched_threshold": t, "matched": ok,
+                       "charon_recall_at_matched": at_t["recall"],
+                       "charon_recall_default": at_default["recall"].iloc[0] if len(at_default) else np.nan}
+                for cat in ["possible_human", "confirmed_human"]:
+                    c = comp_leaks[(comp_leaks["sample"] == gname) & (comp_leaks["method"] == method)
+                                   & (comp_leaks["category"] == cat)] if len(comp_leaks) else comp_leaks
+                    row[f"comparator_{cat}_per_million"] = c["per_million"].iloc[0] if len(c) else np.nan
+                    row[f"comparator_{cat}_lo"] = c["per_million_lo"].iloc[0] if len(c) else np.nan
+                    row[f"comparator_{cat}_hi"] = c["per_million_hi"].iloc[0] if len(c) else np.nan
+                    for label, thr in (("matched", t), ("default", threshold)):
+                        h = hprc[(hprc["sample"] == gname) & (hprc["threshold"] == thr) & (hprc["category"] == cat)]
+                        row[f"charon_{label}_{cat}_per_million"] = \
+                            h["estimate_per_million"].iloc[0] if len(h) else np.nan
+                        row[f"charon_{label}_{cat}_lo"] = h["lo_per_million"].iloc[0] if len(h) else np.nan
+                        row[f"charon_{label}_{cat}_hi"] = h["hi_per_million"].iloc[0] if len(h) else np.nan
+                rows.append(row)
     return pd.DataFrame(rows)
 
 
@@ -561,8 +572,9 @@ def parse_args(argv=None):
                     help="Charon's calling threshold (--confidence) in the runs: the default release threshold")
     ap.add_argument("--guard_compression", type=float, default=pc.DEFAULTS["guard_compression"])
     ap.add_argument("--guard_microbial_unique", type=float, default=pc.DEFAULTS["guard_microbial_unique"])
-    ap.add_argument("--release_guard", action="store_true",
-                    help="at looser thresholds, release guard reads too (default: the guard always holds them)")
+    ap.add_argument("--guard_settings", nargs="+", choices=list(GUARD_SETTINGS), default=list(GUARD_SETTINGS),
+                    help="curves and matched recall with the guard holding its reads at every threshold (held) and "
+                         "with the guard switched off (released); default both")
     ap.add_argument("--thresholds", nargs="+", type=float, default=[float(x) for x in range(0, 51)],
                     help="confidence thresholds of the curve (default 0..50); the default threshold is added")
     ap.add_argument("--uncalled_confidence_bands", nargs="+", type=float, default=UNCALLED_CONFIDENCE_EDGES,
@@ -654,8 +666,9 @@ def run_hprc(args, groups, params, results):
         # the curve
         if ck is not None:
             kc = kept_all[-1]
-            for r in hprc_curve_sample(kc, ctx, args.thresholds, args.charon_confidence, args.release_guard):
-                curve_rows.append({"sample": sample, **r})
+            for guard in args.guard_settings:
+                for r in hprc_curve_sample(kc, ctx, args.thresholds, args.charon_confidence, GUARD_SETTINGS[guard]):
+                    curve_rows.append({"sample": sample, "guard": guard, **r})
     cat = lambda xs: pd.concat(xs, ignore_index=True) if xs else pd.DataFrame()  # noqa: E731
     kept_all, unc_frames, leaked, union = cat(kept_all), cat(unc_frames), cat(leaked), cat(union)
     scores_by_category({"charon_kept": kept_all, "charon_uncalled_sampled": unc_frames}, groups) \
@@ -696,8 +709,9 @@ def run_hall(args, results):
             print(f"skip Hall {sample}: no reads with truth")
             continue
         if charon is not None:
-            c = pd.DataFrame(hall_curve(charon, truth, args.thresholds, args.charon_confidence, args.release_guard,
-                                        not args.no_filter))
+            c = pd.concat([pd.DataFrame(hall_curve(charon, truth, args.thresholds, args.charon_confidence,
+                                                   GUARD_SETTINGS[g], not args.no_filter)).assign(guard=g)
+                           for g in args.guard_settings], ignore_index=True)
             curves[sample] = c
             rows += [{"sample": sample, "method": args.charon_method, "kind": "curve", **r}
                      for r in c.to_dict("records")]
@@ -706,7 +720,7 @@ def run_hall(args, results):
                 continue
             r = comparator_recall(cdf, truth, not args.no_filter, args.min_qual, args.min_length)
             comp[(sample, m)] = r
-            rows.append({"sample": sample, "method": m, "kind": "point", **r})
+            rows.append({"sample": sample, "method": m, "kind": "point", "guard": "", **r})
     pd.DataFrame(rows).to_csv(os.path.join(results, "hall_recall_curve.tsv"), sep="\t", index=False)
     return curves, comp
 

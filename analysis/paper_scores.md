@@ -31,9 +31,13 @@ and groups, also used by `five_categories.py`).
 - **Release rule at a threshold t** (`charon_scores.py`): a read Charon called microbial is released if confidence
   >= t. Below the default threshold (`--charon_confidence`, 7), an uncalled read is also released if it was uncalled
   for low confidence, its more probable side is microbial (`p_microbial > p_human`, else `microbial_prop >
-  human_prop`), and t <= confidence < default. Guard reads stay held back at every threshold (`--release_guard` to
-  change). At t = default this reproduces Charon's calls. Reads failing the filter are never released, for any
-  method (`--no_filter` for Hall).
+  human_prop`), and t <= confidence < default. Reads failing the filter are never released, for any method
+  (`--no_filter` for Hall).
+- **Two guard settings** (column `guard` in `hall_recall_curve.tsv`, `hprc_leak_curve.tsv`, `matched_recall.tsv`;
+  `--guard_settings`): `held`, the guard keeps its reads at every threshold, so only the confidence threshold moves,
+  as in Charon (at t = default this reproduces Charon's calls); `released`, the guard switched off, so a guard read
+  whose more probable side is microbial is released when its confidence >= t, at any t, the default included.
+  Comparing the two shows what the guard costs in microbial recall and saves in human reads.
 - **Matched threshold:** the strictest threshold on the grid (`--thresholds`, default 0-50) whose Hall recall is at
   least the comparator's; `matched` False if none reaches it.
 - **Uncalled reads:** only reads flagged as in the stratified sample count towards the estimate (reads BLASTed because
