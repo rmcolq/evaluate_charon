@@ -149,11 +149,13 @@ workflow charon {
 
         run_charon(fastq_ch.combine(indexes))
 
-        if ( params.publish_reads ) {
+        // the uncalled reads are needed to publish them and to investigate them (--evaluate_microbial: mapped, and a
+        // stratified sample BLASTed, in modules/evaluate_dehosting.nf)
+        if ( params.publish_reads || params.evaluate_microbial ) {
             extract_unclassified_reads(fastq_ch.combine(
                 run_charon.out.classified.map{ id, name, kept, host, report -> [id, name, report] }, by: 0))
             unclassified = extract_unclassified_reads.out
-            if ( params.map_unclassified ) {
+            if ( params.publish_reads && params.map_unclassified ) {
                 minimap2_unclassified(unclassified, refs)
                 alignment_table(minimap2_unclassified.out, file(resolve_path(params.ref_bed), type: "file", checkIfExists: true))
             }

@@ -11,7 +11,9 @@ from simplesam import Reader
 import re
 from collections import defaultdict
 
+import annotation_class
 import blast_scope
+import charon_scores
 
 ebv_accs = ["NC_007605.1","NC_009334.1"]
 # The human contigs of the mapping reference (--ref_bed): accession -> short name, e.g. "chr1" or "chrM". A read mapped
@@ -120,7 +122,7 @@ def load_map_info_from_sam(sam):
     sys.stderr.write("Found " + str(df.shape)  + " entries\n")
     return df
 
-ALN_FIELDS = ["ref", "ref_name", "pos", "mapq", "length", "prop", "identity", "type"]
+ALN_FIELDS = ["ref", "ref_name", "pos", "end", "mapq", "length", "prop", "identity", "type"]
 ALN_COLUMNS = ["read_id"] + [f"{side}_aln_{f}" for side in ("human", "nonhuman") for f in ALN_FIELDS]
 MAP_STATES = ["unmapped", "human_good", "human_weak", "non_human", "both"]
 
@@ -135,7 +137,7 @@ def load_alignment_details(sams):
     record: primary, supplementary and secondary (the kept reads are mapped with --secondary=yes -N 5, so a non-human
     alignment beside a human primary is seen). A read's first SAM wins if it is in several. The best alignment of a
     side is the primary if it is on that side, otherwise the one with the highest alignment score (AS), then the longest.
-    For each side: ref, ref_name, pos (1-based), mapq (minimap2 gives a secondary MAPQ 0), length (read bases aligned),
+    For each side: ref, ref_name, pos (1-based), end (1-based, inclusive: the last reference base aligned), mapq (minimap2 gives a secondary MAPQ 0), length (read bases aligned),
     prop (length / read length; for a primary, its mate's supplementary pieces are added, as for tier 2's
     total_aligned_prop), identity (1 - NM / alignment columns, M+I+D) and type (primary, supplementary, secondary).
     Also has_human / has_nonhuman: any record on that side."""
@@ -163,6 +165,7 @@ def load_alignment_details(sams):
                 clip_left, clip_right, aligned = cigar_summary(fields[5])
                 read_len = sum(n for n, op in ops if op in "MIS=XH")
                 columns = sum(n for n, op in ops if op in "MID=X")
+                ref_span = sum(n for n, op in ops if op in "MDN=X")
                 nm = _aln_tag(fields, "NM")
                 score = _aln_tag(fields, "AS")
                 kind = "secondary" if flag & 0x100 else "supplementary" if flag & 0x800 else "primary"
@@ -170,7 +173,8 @@ def load_alignment_details(sams):
                 if kind == "supplementary":
                     supp[(read_id, mate)] += aligned
                 records[read_id].append({
-                    "ref": fields[2], "pos": int(fields[3]), "mapq": int(fields[4]), "length": aligned,
+                    "ref": fields[2], "pos": int(fields[3]), "end": int(fields[3]) + ref_span - 1,
+                    "mapq": int(fields[4]), "length": aligned,
                     "read_len": read_len, "identity": 1 - float(nm) / columns if nm is not None and columns else np.nan,
                     "type": kind, "mate": mate, "score": float(score) if score is not None else -1.0,
                     "human": fields[2] in human_contigs})
@@ -185,7 +189,7 @@ def load_alignment_details(sams):
                 r = max(cands, key=lambda r: (r["type"] == "primary", r["score"], r["length"]))
                 length = r["length"] + (supp.get((read_id, r["mate"]), 0) if r["type"] == "primary" else 0)
                 row.update({f"{side}_aln_ref": r["ref"], f"{side}_aln_ref_name": ref_name(r["ref"]),
-                            f"{side}_aln_pos": r["pos"], f"{side}_aln_mapq": r["mapq"],
+                            f"{side}_aln_pos": r["pos"], f"{side}_aln_end": r["end"], f"{side}_aln_mapq": r["mapq"],
                             f"{side}_aln_length": r["length"],
                             f"{side}_aln_prop": length / r["read_len"] if r["read_len"] else np.nan,
                             f"{side}_aln_identity": r["identity"], f"{side}_aln_type": r["type"]})
@@ -962,6 +966,11 @@ def main():
     parser.add_argument("--read_quals", dest="read_quals", default=None, help="read_id, length and mean_q of every input read (read_qualities.py), for the leak rates on reads passing --min_eval_qual and --min_eval_length")
     parser.add_argument("--min_eval_qual", dest="min_eval_qual", type=float, default=7, help="Mean quality a read needs for the leak rates on passing reads")
     parser.add_argument("--min_eval_length", dest="min_eval_length", type=int, default=140, help="Length a read needs for the leak rates on passing reads")
+    parser.add_argument("--annotation_classes", dest="annotation_classes", default=None, help="Annotation classes of T2T (annotation_class.py prepare), for annot_class of each read's best human alignment")
+    parser.add_argument("--guard_compression", dest="guard_compression", type=float, default=None, help="Charon's low-complexity guard compression threshold (uncalled_reason); default Charon's for the read type")
+    parser.add_argument("--guard_unique_prop", dest="guard_unique_prop", type=float, default=None, help="Charon's low-complexity guard microbial-unique share threshold (uncalled_reason); default Charon's for the read type")
+    parser.add_argument("--paired", dest="paired", action="store_true", help="Read pairs (for Charon's guard defaults)")
+    parser.add_argument("--confidence_edges", dest="confidence_edges", default="2,4,7", help="Edges of Charon's confidence bands (confidence_band), comma-separated")
 
     args = parser.parse_args()
     human_contigs.update(load_ref_bed(args.ref_bed))
@@ -1012,6 +1021,7 @@ def main():
     mapped = (kept & (not args.no_microbial_mapping)) | \
         (~kept & classifier_df["host_sampled"] & (classifier_df["classification"] == "human"))
     classifier_df = add_map_state(classifier_df, args.min_aligned_prop, args.min_mapq, mapped)
+    classifier_df = annotation_class.annotate(classifier_df, annotation_class.load_classes(args.annotation_classes))
     classifier_df = add_leak_tiers(classifier_df, args.min_blast_cov, args.min_blast_pident, args.bitscore_ratio,
                                    args.min_aligned_prop, args.min_mapq)
     classifier_df.to_csv(Path(args.prefix + "_full.csv"), index=False)
@@ -1026,6 +1036,15 @@ def main():
     write_compact_tables(classifier_df, args.prefix)
 
     summary = {"sample_id": sample_id}
+    if classifier.startswith("charon"):
+        # Charon's scores for every read, why each uncalled read was left uncalled (charon_scores.py)
+        guard = charon_scores.guard_thresholds("", args.paired, args.guard_compression, args.guard_unique_prop)
+        classifier_df = charon_scores.add_scores(classifier_df, classifier, guard[0], guard[1], args.confidence_edges)
+        write_table(charon_scores.scores_table(classifier_df), f"{args.prefix}_scores")
+        summary["charon_guard_compression"], summary["charon_guard_unique_prop"] = guard
+        summary["uncalled_confidence_edges"] = ",".join(f"{e:g}" for e in charon_scores.parse_edges(args.confidence_edges))
+        for reason in charon_scores.REASONS:
+            summary[f"num_uncalled_{reason}_{classifier}"] = int((classifier_df["uncalled_reason"] == reason).sum())
     summary.update(generate_summary(classifier_df, args.prefix, classifier, quals, args.min_eval_qual,
                                     args.min_eval_length, host_mapped=not args.no_host_mapping,
                                     microbial_mapped=not args.no_microbial_mapping,

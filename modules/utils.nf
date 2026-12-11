@@ -60,6 +60,29 @@ def minimap2_secondary() {
     return "--secondary=yes -N 5"
 }
 
+// Charon's low-complexity guard (v1.2.0+), for each uncalled read's reason (bin/charon_scores.py): [compression,
+// microbial-unique share]. --charon_guard_compression / --charon_guard_unique_prop if given, else the values in
+// --charon_args (--low_complexity_compression / --low_complexity_unique_prop), else Charon's defaults: 0.25 and 0.3 for
+// single-end reads, 0.3 and 0.3 for pairs. A compression threshold of 0 means no guard (Charon before v1.2.0).
+// The value of an option in --charon_args (e.g. --low_complexity_compression 0.2), or null
+def charon_arg(String name) {
+    def tokens = params.charon_args.toString().replace('=', ' ').tokenize(' ')
+    def i = tokens.indexOf(name)
+    return (i >= 0 && i + 1 < tokens.size()) ? tokens[i + 1] as double : null
+}
+
+def charon_guard() {
+    def c = params.charon_guard_compression != null ? params.charon_guard_compression as double : charon_arg('--low_complexity_compression')
+    def u = params.charon_guard_unique_prop != null ? params.charon_guard_unique_prop as double : charon_arg('--low_complexity_unique_prop')
+    def defaults = paired_input() ? [0.3, 0.3] : [0.25, 0.3]
+    return [c != null ? c : defaults[0], u != null ? u : defaults[1]]
+}
+
+def charon_guard_args() {
+    def (c, u) = charon_guard()
+    return "--guard_compression ${c} --guard_unique_prop ${u} --confidence_edges ${params.uncalled_confidence_edges}"
+}
+
 def blast_min_pident() {
     return params.blast_min_pident != null ? params.blast_min_pident : (noisy_reads() ? 70 : 90)
 }
@@ -580,6 +603,8 @@ process evaluate_summary {
     input:
     tuple val(unique_id), val(classifier), path(report), path(host_sam), path(host_sampled_ids), path(microbial_sam), path(blast_result), path(complexity), path(read_quals)
     path(ref_bed)
+    // annotation classes of T2T (annotation_class.py prepare), or NO_FILE
+    path(annotation_classes)
 
     output:
     tuple val(unique_id), val(classifier), emit: done
@@ -590,6 +615,8 @@ process evaluate_summary {
     path "${unique_id}*_data.csv", emit: data
     path "${unique_id}*_strata.csv", emit: strata
     path "${unique_id}*_accs.csv", emit: accs, optional:true
+    // Charon's scores for every read (charon methods only)
+    path "${unique_id}*_scores.*", emit: scores, optional:true
 
     script:
     """
@@ -615,6 +642,8 @@ process evaluate_summary {
       --read_quals ${read_quals} \
       --min_eval_qual ${params.min_eval_qual} \
       --min_eval_length ${params.min_eval_length} \
+      ${annotation_classes.name == "NO_FILE" ? "" : "--annotation_classes ${annotation_classes}"} \
+      ${classifier.startsWith("charon") ? charon_guard_args() : ""} ${paired_input() ? "--paired" : ""} \
       -p "${unique_id}_${classifier}"
     """
 
@@ -627,6 +656,7 @@ process evaluate_summary {
     printf 'read_id\\n' | gzip > ${prefix}_leaks.csv.gz
     printf 'read_id\\n' > ${prefix}_microbial_data.csv
     printf 'sample_id,classifier,stratum,n_reads,n_sampled,n_searched,n_failed\\n' > ${prefix}_strata.csv
+    ${classifier.startsWith("charon") ? "printf 'read_id\\n' | gzip > ${prefix}_scores.csv.gz" : ""}
     """
 }
 // ---- Truth check: the reads with non-human truth that a method did not keep (samples with a truth table) ----
@@ -705,6 +735,7 @@ process truth_check_table {
     input:
     tuple val(unique_id), path(ids, stageAs: "ids/*"), path(truth), path(sam), path(blast_result), path(read_quals)
     path(ref_bed)
+    path(annotation_classes)
 
     output:
     path "${unique_id}_truth_check.*"
@@ -717,7 +748,8 @@ process truth_check_table {
       ${params.blast_nonhuman ? "--blast_nonhuman" : ""} ${params.blast_unmapped ? "--blast_unmapped" : ""} \
       --min_blast_cov ${blast_min_cov()} --min_blast_pident ${blast_min_pident()} --bitscore_ratio ${params.blast_bitscore_ratio} \
       --min_aligned_prop ${params.leak_min_aligned_prop} --min_mapq ${params.leak_min_mapq} \
-      --min_eval_qual ${params.min_eval_qual} --min_eval_length ${params.min_eval_length} --prefix ${unique_id}_truth_check
+      --min_eval_qual ${params.min_eval_qual} --min_eval_length ${params.min_eval_length} --prefix ${unique_id}_truth_check \
+      ${annotation_classes.name == "NO_FILE" ? "" : "--annotation_classes ${annotation_classes}"}
     """
 
     stub:

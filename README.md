@@ -82,6 +82,8 @@ Main options:
 | Option | Default | |
 | --- | --- | --- |
 | `--charon`, `--deacon`, `--deacon_sensitive`, `--nohuman`, `--charon_host_only` | `false` | the tools to compare |
+| `--nohuman_r2` | `false` | nohuman again with its HPRC release 2 index, as the method `nohuman_r2` (donor-in-index test) |
+| `--nohuman_db_version`, `--nohuman_r2_db_version` | `HPRC.r1`, `HPRC.r2` | nohuman index versions of `nohuman` and `nohuman_r2` |
 | `--read_type` | `ont` | `ont` or `illumina` (pairs are always mapped as short reads) |
 | `--charon_args` | | extra options for `charon dehost`, e.g. `"--confidence 10"` |
 | `--evaluate_host`, `--evaluate_microbial` | `false` | map the host and microbial calls to find mistakes |
@@ -90,6 +92,11 @@ Main options:
 | `--blast_threads` | `16` | threads for each local BLAST task; at most `--max_cpus`, so raise both on a large machine |
 | `--min_eval_qual`, `--min_eval_length` | `7`, `140` | the evaluation filter: the reads passing these are BLAST searched, and the summary also gives leak rates on them, the same reads for every method (see [docs/details.md](docs/details.md)) |
 | `--blast_filtered_per_stratum` | `0` | filtered reads BLAST searched per stratum (quality band x length band), sample and method, a seeded random sample |
+| `--blast_uncalled_per_stratum` | `0` | Charon's uncalled reads BLAST searched per stratum (confidence band x uncalled reason), sample and method, a seeded random sample |
+| `--uncalled_confidence_edges` | `2,4,7` | Charon confidence band edges (`confidence_band`, the uncalled strata) |
+| `--charon_guard_compression`, `--charon_guard_unique_prop` | from `--charon_args`, else Charon's | Charon's low-complexity guard thresholds, for `uncalled_reason` |
+| `--annotation_repeatmasker`, `--annotation_censat` | unset | T2T RepeatMasker (`.out`) and Cen/Sat (BED) annotation, for `annot_class` |
+| `--donor_assemblies`, `--grch38` | unset | CSV `sample_id,hap1,hap2` of donor assemblies, and GRCh38 FASTA, for the donor-distinguishing sites |
 | `--max_cpus`, `--max_memory` | `16`, `128.GB` | caps for any one task; `-profile local` suits a laptop |
 
 `nextflow run main.nf --help` lists every parameter (from `nextflow_schema.json`). Parameters are checked against it
@@ -119,6 +126,11 @@ Per sample, in `<outdir>/<sample>/`:
   (1 called microbial, 2 maps to human, 3 BLAST human hit, 4 human-specific BLAST hit);
 - `<sample>_<tool>_calls.csv.gz`: every read and its call (both are `.parquet` instead when `pyarrow` is installed);
 - `<sample>_<tool>_strata.csv`: the BLAST scope's strata sizes (see [docs/details.md](docs/details.md));
+- `<sample>_<charon method>_scores.parquet`: Charon's scores for every read, with `uncalled_reason` and `confidence_band`;
+  `<sample>_<charon method>_uncalled.parquet` and `_uncalled_strata.csv`: the uncalled reads, mapped, with their BLAST
+  sample (with `--evaluate_microbial`);
+- `annotation/annotation_background.tsv`: bases per annotation class of T2T (with the annotation options);
+- `<sample>_donor_sites.parquet`: donor-distinguishing sites of the reads kept (with `--donor_assemblies`);
 - `<sample>_truth_check.csv.gz` and `<sample>_truth_check_strata.csv`: for a sample with a `truth` table, the reads
   with non-human truth that a method did not keep, mapped and BLASTed;
 - `blast/`, `mapped/`, `reads/`: BLAST results, alignments and the reads each tool kept.
