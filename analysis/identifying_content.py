@@ -7,15 +7,22 @@ outline, Result 4, settled 2026-12-10):
 
 A. Donor-distinguishing sites, from the donor's own HPRC assembly (the per-read measure). The pipeline writes
    <outdir>/<sample>/<sample>_donor_sites (paper-scores-pipeline; SITE_COLUMNS): one row per read kept by any method
-   that is a BLAST candidate, aligned to T2T (and GRCh38) and to the donor's better haplotype; n_compared (bases
-   aligned in both), n_ref_diff (read differs from the reference), n_donor_sites (differs from the reference and
-   equals the donor) and the sites themselves, "chr:pos:ref>alt;...". Substitutions only. --coords picks T2T (default)
-   or GRCh38 for the site counts.
-B. Donor variants of the Minigraph-Cactus v2.1 GRCh38 graph VCF, with a population frequency, for the common/rare
-   split (joined here). --donor_variants_dir holds one table per donor, <sample>.tsv or .tsv.gz, no header, columns
-   chrom, pos, ref, alt, gt[, af]: the donor's biallelic SNVs with an alternative allele (see the PR text for the
-   bcftools command; af from gnomAD or 1000G via bcftools annotate, or "." when unknown). A read's GRCh38 donor sites
-   are matched to these by chrom:pos:ref>alt; contig names are compared without a "GRCh38#0#" or "GRCh38." prefix.
+   that is a BLAST candidate, aligned to T2T-CHM13 and to the donor's better haplotype; n_compared (bases aligned in
+   both), n_ref_diff (read differs from the reference), n_donor_sites (differs from the reference and equals the
+   donor) and the sites themselves, "chr:pos:ref>alt;...". Substitutions only, in T2T-CHM13 coordinates.
+B. Donor variants of the HPRC release 2 Minigraph-Cactus v2.1 CHM13 graph VCF, with a population allele frequency, for
+   the common/rare split (joined here, all in CHM13 coordinates). --donor_variants_dir holds one table per donor,
+   <sample>.tsv or .tsv.gz, no header, columns chrom, pos, ref, alt, gt[, af]: the donor's SNVs carrying an
+   alternative allele, one alternative allele per row. --af_table (chrom, pos, ref, alt, af; no header) gives the
+   frequencies, from the source named by --af_source (default 1000 Genomes on CHM13v2.0, 2504 unrelated samples);
+   it takes precedence over an af column of the donor tables. A donor variant without a frequency is "unknown_af".
+   A read's donor sites are matched to the donor's variants by chrom:pos:ref>alt. Contig names are compared in one
+   form, chr1..chr22, chrX, chrY, chrM: the T2T mapping reference's RefSeq accessions (NC_060925.1, ...), GenBank
+   accessions (CP068277.2, ...), PanSN names (CHM13#0#chr1), "CHM13." prefixes and bare names (1, X, MT) all map to
+   it. The bcftools commands that make both tables are in analysis/paper_scores.md; the "regions" subcommand writes
+   the positions of the donors' variants, in a frequency VCF's own contig names, to fetch only those frequencies:
+
+     analysis/identifying_content.py regions --donor_variants_dir donor_variants --contigs contigs.txt --out regions.tsv
 
 It is an upper bound on information present, not a re-identification: no matching is attempted. Below the cutoff a
 non-reference base may be a basecall error, so per-band counts at low quality are inflated; the headline is taken
@@ -26,16 +33,18 @@ Outputs, in --results (band_type all, quality and length; --quality_bands, --len
                               category set and band: leaked reads, human bases, reads with site data, bases compared,
                               donor-distinguishing sites (total, per read, distinct, reads with any), and with
                               --donor_variants_dir the graph-VCF variants carried (reads, distinct, per frequency bin)
-                              and the GRCh38 donor sites not in the VCF
+                              and the donor sites not in the VCF; af_source names the frequency source
   identifying_pooled.tsv      the same summed over samples per group (all, and --sample_groups / --first_group_size),
                               with the per-sample median and range of distinct sites and the samples with none
   identifying_reads.tsv.gz    per read: its counts
 
-  analysis/identifying_content.py --outdir out_hprc --donor_variants_dir donor_variants --first_group_size 10 \\
-      --results results/identifying_content
+  analysis/identifying_content.py --outdir out_hprc --donor_variants_dir donor_variants --af_table af.tsv.gz \\
+      --first_group_size 10 --results results/identifying_content
 """
 import argparse
 import os
+import sys
+import warnings
 
 import numpy as np
 import pandas as pd
@@ -43,12 +52,20 @@ import pandas as pd
 import five_categories as fc
 import paper_common as pc
 
-# Columns of the pipeline's <sample>_donor_sites (paper-scores-pipeline, 2026-12-11); {c} is t2t or grch38
+# Columns of the pipeline's <sample>_donor_sites (paper-scores-pipeline, 2026-12-11; T2T only since 2026-12-11)
 SITE_COLUMNS = {"read_id": "read_id", "kept_by": "kept_by", "donor_hap": "donor_hap",
-                "n_compared": "n_compared_{c}", "n_ref_diff": "n_ref_diff_{c}", "n_donor_sites": "n_donor_sites_{c}",
-                "donor_sites": "donor_sites_{c}"}
+                "n_compared": "n_compared_t2t", "n_ref_diff": "n_ref_diff_t2t", "n_donor_sites": "n_donor_sites_t2t",
+                "donor_sites": "donor_sites_t2t"}
 SITE_FILE = "{sample}_donor_sites"
 VCF_COLUMNS = ["chrom", "pos", "ref", "alt", "gt", "af"]     # --donor_variants_dir/<sample>.tsv[.gz], no header
+AF_COLUMNS = ["chrom", "pos", "ref", "alt", "af"]            # --af_table, no header
+AF_SOURCE = "1000G_CHM13v2.0_unrelated_2504"
+# T2T-CHM13v2.0 (GCA_009914755.4 / GCF_009914755.1) accessions, from NCBI's assembly report
+CHM13_ACCESSIONS = {**{f"CP0682{77 - i:02d}.2": f"chr{i + 1}" for i in range(22)},
+                    **{f"NC_0609{25 + i:02d}.1": f"chr{i + 1}" for i in range(22)},
+                    "CP068255.2": "chrX", "NC_060947.1": "chrX", "CP086569.2": "chrY", "NC_060948.1": "chrY",
+                    "CP068254.1": "chrM"}
+BARE = {**{str(i): f"chr{i}" for i in range(1, 23)}, "X": "chrX", "Y": "chrY", "M": "chrM", "MT": "chrM"}
 AF_EDGES = [0.01, 0.05]          # rare < 0.01 <= low_frequency < 0.05 <= common
 BINS = ["rare", "low_frequency", "common", "unknown_af"]
 CATEGORY_SETS = {"possible_human": fc.LEAK_CATEGORIES, "confirmed_human": ["strong_human"]}
@@ -65,9 +82,12 @@ def find_table(directory, sample, pattern):
 
 
 def contig(name):
-    """chr1 from GRCh38#0#chr1 or GRCh38.chr1."""
+    """chr1 from NC_060925.1, CP068277.2, CHM13#0#chr1, CHM13.chr1, chr1 or 1 (chrM from MT); other names unchanged."""
     name = str(name).rsplit("#", 1)[-1]
-    return name[len("GRCh38."):] if name.startswith("GRCh38.") else name
+    for prefix in ("CHM13.", "chm13."):
+        if name.startswith(prefix):
+            name = name[len(prefix):]
+    return CHM13_ACCESSIONS.get(name) or BARE.get(name) or ("chrM" if name == "chrMT" else name)
 
 
 def parse_sites(value):
@@ -83,13 +103,12 @@ def parse_sites(value):
     return out
 
 
-def site_summary(sites, coords="t2t"):
-    """Per read (index read_id): n_compared, n_ref_diff, donor_sites and donor_site_keys (a set) in the chosen
-    coordinates."""
+def site_summary(sites):
+    """Per read (index read_id): n_compared, n_ref_diff, donor_sites and donor_site_keys (a set), T2T coordinates."""
     cols = ["n_compared", "n_ref_diff", "donor_sites", "donor_site_keys"]
     if sites is None or sites.empty:
         return pd.DataFrame(columns=cols)
-    c = {k: v.format(c=coords) for k, v in SITE_COLUMNS.items()}
+    c = SITE_COLUMNS
     s = sites.drop_duplicates("read_id").set_index("read_id")
     out = pd.DataFrame(index=s.index)
     for name, col in (("n_compared", c["n_compared"]), ("n_ref_diff", c["n_ref_diff"]),
@@ -100,24 +119,77 @@ def site_summary(sites, coords="t2t"):
     return out
 
 
-def load_donor_variants(directory, sample):
-    """{chrom:pos:ref>alt: af} of the donor's biallelic SNVs carrying the alternative allele, or None."""
+def variant_path(directory, sample):
     for ext in (".tsv.gz", ".tsv"):
         path = os.path.join(directory, sample + ext)
         if os.path.exists(path):
-            t = pd.read_csv(path, sep="\t", header=None, dtype=str)   # no comment="#": contigs may hold "#"
-            t = t[~t.iloc[:, 0].str.startswith("#")]
-            t = t.iloc[:, :len(VCF_COLUMNS)]
-            t.columns = VCF_COLUMNS[:t.shape[1]]
-            if "af" not in t.columns:
-                t["af"] = np.nan
-            ref, alt = t["ref"].str.upper(), t["alt"].str.upper()
-            keep = ref.str.match(r"^[ACGT]$") & alt.str.match(r"^[ACGT]$") & \
-                t["gt"].astype(str).str.contains("1", regex=False)
-            t, ref, alt = t[keep], ref[keep], alt[keep]
-            key = t["chrom"].map(contig) + ":" + t["pos"].astype(str) + ":" + ref + ">" + alt
-            return dict(zip(key, pd.to_numeric(t["af"], errors="coerce")))
+            return path
     return None
+
+
+def read_rows(path, columns, chunksize=None):
+    """A headerless TSV with these columns (extra columns dropped, missing ones NaN), "#" lines skipped."""
+    # names and index_col=False: short rows get NaN, extra columns are dropped (with a ParserWarning, silenced);
+    # no comment="#": contig names may hold "#"
+    kw = {"sep": "\t", "header": None, "dtype": str, "names": list(columns), "index_col": False}
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", pd.errors.ParserWarning)
+        chunks = pd.read_csv(path, chunksize=chunksize, **kw) if chunksize else [pd.read_csv(path, **kw)]
+        for t in chunks:
+            yield t[~t["chrom"].astype(str).str.startswith("#")]
+
+
+def snv_keys(t):
+    """(keys chrom:pos:REF>ALT, mask of single-base ACGT ref and alt) of a table with chrom, pos, ref, alt."""
+    ref, alt = t["ref"].astype(str).str.upper(), t["alt"].astype(str).str.upper()
+    keep = ref.str.match(r"^[ACGT]$") & alt.str.match(r"^[ACGT]$")
+    return t["chrom"].map(contig) + ":" + t["pos"].astype(str) + ":" + ref + ">" + alt, keep
+
+
+def load_donor_variants(directory, sample):
+    """{chrom:pos:ref>alt: af} of the donor's SNVs carrying the alternative allele, or None."""
+    path = variant_path(directory, sample)
+    if path is None:
+        return None
+    t = next(read_rows(path, VCF_COLUMNS))
+    key, keep = snv_keys(t)
+    keep &= t["gt"].astype(str).str.contains("1", regex=False)
+    return dict(zip(key[keep], pd.to_numeric(t.loc[keep, "af"], errors="coerce")))
+
+
+def load_af_table(path, keys=None, chunksize=2_000_000):
+    """{chrom:pos:ref>alt: af} of a frequency table (chrom, pos, ref, alt, af), only the keys given if any."""
+    out = {}
+    for t in read_rows(path, AF_COLUMNS, chunksize):
+        key, keep = snv_keys(t)
+        if keys is not None:
+            keep &= key.isin(keys)
+        out.update(zip(key[keep], pd.to_numeric(t.loc[keep, "af"], errors="coerce")))
+    return out
+
+
+def add_af(variants, af):
+    """The donor's variants with the frequency table's af where it has one (NaN where it has none)."""
+    if variants is None or af is None:
+        return variants
+    return {k: af.get(k, np.nan) for k in variants}
+
+
+def regions(directory, contigs, samples=None):
+    """chrom, pos of every donor's variants (sorted, unique), with the contig named as in `contigs` (a frequency
+    VCF's own names, e.g. from bcftools index -s); variants on contigs not there are left out."""
+    names = {contig(c): c for c in contigs}
+    files = sorted(f for f in os.listdir(directory) if f.endswith((".tsv", ".tsv.gz")))
+    rows = set()
+    for f in files:
+        sample = f[:-len(".tsv.gz")] if f.endswith(".gz") else f[:-len(".tsv")]
+        if samples and sample not in samples:
+            continue
+        for key in load_donor_variants(directory, sample) or {}:
+            chrom, pos, _ = key.rsplit(":", 2)
+            if chrom in names:
+                rows.add((names[chrom], int(pos)))
+    return pd.DataFrame(sorted(rows), columns=["chrom", "pos"])
 
 
 def af_bin(af, edges=AF_EDGES):
@@ -131,17 +203,17 @@ def af_bin(af, edges=AF_EDGES):
 
 
 def vcf_summary(sites, variants, edges=AF_EDGES):
-    """Per read: n_vcf_variants_carried, n_grch38_sites_not_in_vcf and variant_keys [(key, af bin)], matching the
-    read's GRCh38 donor sites to the donor's graph-VCF SNVs."""
-    cols = ["n_vcf_variants_carried", "n_grch38_sites_not_in_vcf", "variant_keys"]
+    """Per read: n_vcf_variants_carried, n_sites_not_in_vcf and variant_keys [(key, af bin)], matching the read's
+    T2T donor sites to the donor's CHM13 graph-VCF SNVs."""
+    cols = ["n_vcf_variants_carried", "n_sites_not_in_vcf", "variant_keys"]
     if sites is None or sites.empty or variants is None:
         return pd.DataFrame(columns=cols)
-    grch38 = site_summary(sites, "grch38")
+    t2t = site_summary(sites)
     rows = []
-    for keys in grch38["donor_site_keys"]:
+    for keys in t2t["donor_site_keys"]:
         hit = [(k, af_bin(variants[k], edges)) for k in sorted(keys) if k in variants]
         rows.append((len(hit), len(keys) - len(hit), hit))
-    return pd.DataFrame(rows, columns=cols, index=grch38.index)
+    return pd.DataFrame(rows, columns=cols, index=t2t.index)
 
 
 def leaked(sample, tables, quality_edges, length_edges):
@@ -161,10 +233,10 @@ def leaked(sample, tables, quality_edges, length_edges):
     return pc.add_bands(pd.concat(frames, ignore_index=True), quality_edges, length_edges)
 
 
-def attach(reads, sites, variants=None, coords="t2t", af_edges=AF_EDGES):
+def attach(reads, sites, variants=None, af_edges=AF_EDGES):
     """The leaked reads with their site counts (NaN where the sample has no site table) and VCF matches."""
     out = reads.copy()
-    s = site_summary(sites, coords).reindex(out["read_id"])
+    s = site_summary(sites).reindex(out["read_id"])
     out["has_site_data"] = s["n_compared"].notna().values if sites is not None else False
     for c in ("n_compared", "n_ref_diff", "donor_sites"):
         out[c] = s[c].values if sites is not None else np.nan
@@ -173,7 +245,7 @@ def attach(reads, sites, variants=None, coords="t2t", af_edges=AF_EDGES):
     v = vcf_summary(sites, variants, af_edges).reindex(out["read_id"])
     out["has_vcf_data"] = has_vcf
     out["n_vcf_variants_carried"] = v["n_vcf_variants_carried"].values if has_vcf else np.nan
-    out["n_grch38_sites_not_in_vcf"] = v["n_grch38_sites_not_in_vcf"].values if has_vcf else np.nan
+    out["n_sites_not_in_vcf"] = v["n_sites_not_in_vcf"].values if has_vcf else np.nan
     out["variant_keys"] = [k if isinstance(k, list) else [] for k in v["variant_keys"]]
     return out
 
@@ -199,7 +271,7 @@ def summarise(g):
            "distinct_donor_sites": len(keys) if has_sites else np.nan,
            "n_reads_carrying_vcf_variant": int((pd.to_numeric(g["n_vcf_variants_carried"]) > 0).sum())
            if has_vcf else np.nan,
-           "grch38_sites_not_in_vcf": float(pd.to_numeric(g["n_grch38_sites_not_in_vcf"]).sum())
+           "sites_not_in_vcf": float(pd.to_numeric(g["n_sites_not_in_vcf"]).sum())
            if has_vcf else np.nan,
            "distinct_variants_carried": len(var) if has_vcf else np.nan}
     for b in BINS:
@@ -229,7 +301,7 @@ def pool(per_sample, groups):
     if per_sample.empty:
         return per_sample
     sums = [c for c in per_sample.columns
-            if c.startswith(("n_", "human_bases", "bases_", "ref_diff", "donor_sites", "grch38", "distinct_"))
+            if c.startswith(("n_", "human_bases", "bases_", "ref_diff", "donor_sites", "sites_", "distinct_"))
             and "per_read" not in c]
     out = []
     for gname, g in pc.group_views(per_sample, groups):
@@ -247,15 +319,33 @@ def pool(per_sample, groups):
     return pd.DataFrame(out)
 
 
+def regions_main(argv):
+    ap = argparse.ArgumentParser(prog="identifying_content.py regions",
+                                 description="positions of the donors' variants, for bcftools view -R on a frequency VCF")
+    ap.add_argument("--donor_variants_dir", required=True)
+    ap.add_argument("--contigs", required=True, help="the frequency VCF's contig names, one per line (first column)")
+    ap.add_argument("--samples", nargs="+")
+    ap.add_argument("--out", required=True)
+    args = ap.parse_args(argv)
+    contigs = pd.read_csv(args.contigs, sep="\t", header=None, dtype=str, usecols=[0])[0].tolist()
+    r = regions(args.donor_variants_dir, contigs, args.samples)
+    r.to_csv(args.out, sep="\t", header=False, index=False)
+    print(f"wrote {len(r)} positions to {args.out}")
+
+
 def main(argv=None):
+    argv = sys.argv[1:] if argv is None else argv
+    if argv and argv[0] == "regions":
+        return regions_main(argv[1:])
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--outdir", required=True)
     ap.add_argument("--samples", nargs="+")
     ap.add_argument("--methods", nargs="+", default=pc.METHODS)
-    ap.add_argument("--coords", choices=["t2t", "grch38"], default="t2t",
-                    help="reference of the donor-site counts (default t2t, the pipeline's reference)")
     ap.add_argument("--donor_variants_dir",
-                    help="the donors' graph-VCF SNVs, <sample>.tsv[.gz] with columns chrom pos ref alt gt af")
+                    help="the donors' CHM13 graph-VCF SNVs, <sample>.tsv[.gz] with columns chrom pos ref alt gt [af]")
+    ap.add_argument("--af_table", help="allele frequencies in CHM13 coordinates, chrom pos ref alt af (no header); "
+                                       "takes precedence over the donor tables' af")
+    ap.add_argument("--af_source", default=AF_SOURCE, help=f"name of the frequency source (default {AF_SOURCE})")
     ap.add_argument("--af_bins", nargs=2, type=float, default=AF_EDGES,
                     help="allele-frequency edges: rare < first <= low_frequency < second <= common")
     ap.add_argument("--quality_bands", nargs="+", type=float, default=pc.QUALITY_EDGES)
@@ -268,6 +358,13 @@ def main(argv=None):
     params = pc.category_params(args)
     samples = args.samples or pc.discover_samples(args.outdir)
     groups = pc.load_groups(args, samples)
+    af = None
+    if args.af_table and args.donor_variants_dir:
+        wanted = set()
+        for sample in samples:
+            wanted.update(load_donor_variants(args.donor_variants_dir, sample) or {})
+        af = load_af_table(args.af_table, wanted)
+        print(f"{len(af)} of {len(wanted)} donor variants have a frequency in {args.af_table}")
     frames = []
     for sample in samples:
         tables = {m: pc.categorised_kept(args.outdir, sample, m, params) for m in args.methods}
@@ -275,16 +372,21 @@ def main(argv=None):
         if r.empty:
             continue
         sites = find_table(args.outdir, sample, SITE_FILE)
-        variants = load_donor_variants(args.donor_variants_dir, sample) if args.donor_variants_dir else None
+        variants = add_af(load_donor_variants(args.donor_variants_dir, sample), af) if args.donor_variants_dir else None
         if sites is None:
             print(f"{sample}: no donor sites table; only reads and bases are counted")
         elif args.donor_variants_dir and variants is None:
             print(f"{sample}: no donor variant table in {args.donor_variants_dir}")
-        frames.append(attach(r, sites, variants, args.coords, sorted(args.af_bins)))
+        frames.append(attach(r, sites, variants, sorted(args.af_bins)))
     reads = pd.concat(frames, ignore_index=True) if frames else pd.DataFrame()
     per_sample = pd.DataFrame(per_sample_rows(reads))
+    pooled = pool(per_sample, groups)
+    for table in (per_sample, pooled):
+        if len(table):
+            table["af_source"] = (args.af_source if args.af_table else "donor_tables") if args.donor_variants_dir \
+                else ""
     per_sample.to_csv(os.path.join(results, "identifying_per_sample.tsv"), sep="\t", index=False)
-    pool(per_sample, groups).to_csv(os.path.join(results, "identifying_pooled.tsv"), sep="\t", index=False)
+    pooled.to_csv(os.path.join(results, "identifying_pooled.tsv"), sep="\t", index=False)
     if len(reads):
         out = reads.drop(columns=["donor_site_keys", "variant_keys"])
         out["n_distinct_variants_carried"] = [len(v) for v in reads["variant_keys"]]

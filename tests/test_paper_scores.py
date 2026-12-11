@@ -4,6 +4,7 @@ added to five_categories.py, on made-up tables. Run from the repository root wit
 
     python -m unittest discover -s tests
 """
+import gzip
 import os
 import subprocess
 import sys
@@ -58,6 +59,12 @@ def charon_row(read_id, call, confidence, p_micro=0.9, compression=0.5, mu=0.5, 
 def write(df, path):
     os.makedirs(os.path.dirname(path), exist_ok=True)
     df.to_csv(path, index=False)
+
+
+def write_text(path, text):
+    with open(path, "w") as f:
+        f.write(text)
+    return path
 
 
 class TestBandsGroups(unittest.TestCase):
@@ -477,37 +484,68 @@ class TestIdentifyingContent(unittest.TestCase):
     def sites(self):
         return pd.DataFrame({"read_id": ["a", "b"], "kept_by": ["m", "m"], "donor_hap": ["hap1", "hap2"],
                              "n_compared_t2t": [480, 290], "n_ref_diff_t2t": [5, 2], "n_donor_sites_t2t": [2, 1],
-                             "donor_sites_t2t": ["chr1:10:A>G;chr1:30:G>T", "chr1:10:A>G"],
-                             "n_compared_grch38": [480, 290], "n_ref_diff_grch38": [5, 2],
-                             "n_donor_sites_grch38": [2, 1],
-                             "donor_sites_grch38": ["GRCh38#0#chr1:1:A>G;chr1:2:C>T", "chr1:1:A>G"]})
+                             # the T2T mapping reference names chr1 by its RefSeq accession
+                             "donor_sites_t2t": ["NC_060925.1:10:A>G;NC_060925.1:30:G>T", "NC_060925.1:10:A>G"]})
 
     def variants(self):
-        return {"chr1:1:A>G": 0.001, "chr1:9:G>A": 0.5}
+        return {"chr1:10:A>G": 0.001, "chr1:9:G>A": 0.5}
+
+    def test_contig(self):
+        for name in ("NC_060925.1", "CP068277.2", "CHM13#0#chr1", "CHM13.chr1", "chr1", "1"):
+            self.assertEqual(ic.contig(name), "chr1")
+        self.assertEqual([ic.contig(n) for n in ("NC_060946.1", "CP068256.2", "NC_060947.1", "CP068255.2",
+                                                 "NC_060948.1", "CP086569.2", "MT", "CP068254.1")],
+                         ["chr22", "chr22", "chrX", "chrX", "chrY", "chrY", "chrM", "chrM"])
+        self.assertEqual(ic.contig("JAGYVL020000058.1"), "JAGYVL020000058.1")
 
     def test_parse_and_sites(self):
-        self.assertEqual(ic.parse_sites("GRCh38#0#chr1:5:a>g;;chrX:7:C>T"), ["chr1:5:A>G", "chrX:7:C>T"])
+        self.assertEqual(ic.parse_sites("CHM13#0#chr1:5:a>g;;NC_060947.1:7:C>T"), ["chr1:5:A>G", "chrX:7:C>T"])
         self.assertEqual(ic.parse_sites(np.nan), [])
         s = ic.site_summary(self.sites())
         self.assertEqual(s.loc["a", "donor_sites"], 2)
         self.assertEqual(s.loc["a", "donor_site_keys"], {"chr1:10:A>G", "chr1:30:G>T"})
-        self.assertEqual(ic.site_summary(self.sites(), "grch38").loc["a", "donor_site_keys"],
-                         {"chr1:1:A>G", "chr1:2:C>T"})
 
     def test_donor_variants_file(self):
         with tempfile.TemporaryDirectory() as d:
             with open(os.path.join(d, "S.tsv"), "w") as f:
-                f.write("GRCh38#0#chr1\t1\tA\tG\t0|1\t0.001\nchr1\t3\tAT\tA\t0|1\t0.2\n"
-                        "chr1\t4\tG\tA\t0|0\t0.3\nchr1\t9\tG\tA\t1|1\t.\n")
+                f.write("CHM13#0#chr1\t1\tA\tG\t0|1\t0.001\nchr1\t3\tAT\tA\t0|1\t0.2\n"
+                        "chr1\t4\tG\tA\t0|0\t0.3\nchr1\t9\tG\tA\t1|1\t.\nchr1\t12\tC\tT\t1\n")
             v = ic.load_donor_variants(d, "S")
-        self.assertEqual(set(v), {"chr1:1:A>G", "chr1:9:G>A"})      # indel and 0|0 dropped
+        self.assertEqual(set(v), {"chr1:1:A>G", "chr1:9:G>A", "chr1:12:C>T"})  # indel and 0|0 dropped
         self.assertTrue(np.isnan(v["chr1:9:G>A"]))
+        self.assertTrue(np.isnan(v["chr1:12:C>T"]))                             # no af column
+
+    def test_af_table(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "af.tsv.gz")
+            with gzip.open(path, "wt") as f:
+                f.write("chr1\t10\tA\tG\t0.2\n1\t9\tG\tA\t0.004\nchr1\t9\tG\tC\t0.3\nchr2\t5\tA\tAT\t0.1\n")
+            self.assertEqual(ic.load_af_table(path), {"chr1:10:A>G": 0.2, "chr1:9:G>A": 0.004, "chr1:9:G>C": 0.3})
+            af = ic.load_af_table(path, {"chr1:9:G>A", "chr1:11:A>C"}, chunksize=1)
+        self.assertEqual(af, {"chr1:9:G>A": 0.004})
+        v = ic.add_af({"chr1:9:G>A": 0.5, "chr1:11:A>C": 0.5}, af)
+        self.assertEqual(v["chr1:9:G>A"], 0.004)
+        self.assertTrue(np.isnan(v["chr1:11:A>C"]))                 # not in the frequency source: unknown_af
+
+    def test_regions(self):
+        with tempfile.TemporaryDirectory() as d:
+            with open(os.path.join(d, "A.tsv"), "w") as f:
+                f.write("CHM13#0#chr1\t9\tG\tA\t0|1\nCHM13#0#chr2\t3\tC\tT\t1|1\nCHM13#0#chr1\t4\tAT\tA\t0|1\n")
+            with open(os.path.join(d, "B.tsv"), "w") as f:
+                f.write("chr1\t9\tG\tC\t0|1\nchrX\t7\tA\tG\t1\n")
+            r = ic.regions(d, ["NC_060925.1", "NC_060926.1"])       # the frequency VCF's names; no chrX there
+            self.assertEqual(r.values.tolist(), [["NC_060925.1", 9], ["NC_060926.1", 3]])
+            contigs = write_text(os.path.join(d, "contigs.txt"), "chr1\t1\nchrX\t2\n")
+            out = os.path.join(d, "regions.tsv")
+            ic.main(["regions", "--donor_variants_dir", d, "--contigs", contigs, "--samples", "B", "--out", out])
+            with open(out) as f:
+                self.assertEqual(f.read(), "chr1\t9\nchrX\t7\n")
 
     def test_vcf(self):
         v = ic.vcf_summary(self.sites(), self.variants())
         self.assertEqual(v.loc["a", "n_vcf_variants_carried"], 1)
-        self.assertEqual(v.loc["a", "n_grch38_sites_not_in_vcf"], 1)
-        self.assertEqual(v.loc["a", "variant_keys"], [("chr1:1:A>G", "rare")])
+        self.assertEqual(v.loc["a", "n_sites_not_in_vcf"], 1)
+        self.assertEqual(v.loc["a", "variant_keys"], [("chr1:10:A>G", "rare")])
         self.assertEqual(ic.af_bin(0.02), "low_frequency")
         self.assertEqual(ic.af_bin(np.nan), "unknown_af")
 
@@ -573,13 +611,12 @@ class TestCommandLine(unittest.TestCase):
                       f"{self.hprc}/{s}/{s}_{m}_calls.csv.gz")
             write(pd.DataFrame({"read_id": ["k"], "sample_id": s, "kept_by": "charon,deacon", "donor_hap": "hap1",
                                 "n_compared_t2t": [900], "n_ref_diff_t2t": [3], "n_donor_sites_t2t": [1],
-                                "donor_sites_t2t": ["chr1:5:A>G"], "n_compared_grch38": [900],
-                                "n_ref_diff_grch38": [3], "n_donor_sites_grch38": [1],
-                                "donor_sites_grch38": ["chr1:105:A>G"]}), f"{self.hprc}/{s}/{s}_donor_sites.csv.gz")
+                                "donor_sites_t2t": ["NC_060925.1:5:A>G"]}), f"{self.hprc}/{s}/{s}_donor_sites.csv.gz")
             os.makedirs(os.path.join(d, "variants"), exist_ok=True)
             with open(os.path.join(d, "variants", f"{s}.tsv"), "w") as f:
-                f.write("chr1\t105\tA\tG\t0|1\t0.001\n")
+                f.write("CHM13#0#chr1\t5\tA\tG\t0|1\n")
         self.variants = os.path.join(d, "variants")
+        self.af = write_text(os.path.join(d, "af.tsv"), "chr1\t5\tA\tG\t0.001\n")
         hall = [charon_row("m1", "microbial", 20), charon_row("m2", "uncalled", 4), charon_row("h1", "human", 20,
                                                                                                p_micro=0.1)]
         hall = pd.DataFrame(hall)
@@ -641,10 +678,11 @@ class TestCommandLine(unittest.TestCase):
         self.run_script("annotation_enrichment.py", "--outdir", self.hprc, "--methods", "charon", "deacon",
                         "--results", os.path.join(self.results, "ae"))
         self.run_script("identifying_content.py", "--outdir", self.hprc, "--methods", "charon", "deacon",
-                        "--donor_variants_dir", self.variants, "--first_group_size", "1",
+                        "--donor_variants_dir", self.variants, "--af_table", self.af, "--first_group_size", "1",
                         "--results", os.path.join(self.results, "ic"))
         ident = pd.read_csv(os.path.join(self.results, "ic", "identifying_pooled.tsv"), sep="\t")
         r = ident[(ident["group"] == "all") & (ident["method"] == "charon") & (ident["band_type"] == "all")
                   & (ident["category_set"] == "confirmed_human")]
         self.assertEqual(r["distinct_donor_sites"].iloc[0], 2)   # one per sample (each its own donor), summed
         self.assertEqual(r["distinct_variants_rare"].iloc[0], 2)
+        self.assertEqual(r["af_source"].iloc[0], ic.AF_SOURCE)

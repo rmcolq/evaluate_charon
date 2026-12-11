@@ -66,19 +66,70 @@ list is in C1's note, `charon_docs/notes/paper-scores-pipeline_columns.md`.
 - `annot_class` (satellite, simple_repeat, other_repeat, unique; empty without a human alignment or without annotation
   inputs) in the leaks tables; `human_aln_length` for aligned bases; the background
   `<outdir>/annotation/annotation_background.tsv` (class, bases, fraction), used by default.
-- `<sample>_donor_sites`: one row per candidate read kept by any method: `n_compared_{t2t,grch38}`,
-  `n_ref_diff_*`, `n_donor_sites_*`, `donor_sites_*` (`chr:pos:ref>alt;...`). Substitutions only.
-- The graph-VCF join is done here: `--donor_variants_dir` holds `<sample>.tsv[.gz]` (no header: chrom, pos, ref,
-  alt, gt, af), the donor's biallelic SNVs. Read GRCh38 donor sites are matched by `chrom:pos:ref>alt` (contig
-  prefixes `GRCh38#0#` and `GRCh38.` are dropped). Making those tables (on ohta/kimura), per donor, e.g.:
+- `<sample>_donor_sites`: one row per candidate read kept by any method: `n_compared_t2t`, `n_ref_diff_t2t`,
+  `n_donor_sites_t2t`, `donor_sites_t2t` (`chr:pos:ref>alt;...`, T2T-CHM13 coordinates; the contig is the mapping
+  reference's RefSeq accession, e.g. `NC_060925.1`). Substitutions only. There is no GRCh38 alignment.
+- The population context is joined here, all in CHM13 coordinates. `--donor_variants_dir` holds `<sample>.tsv[.gz]`
+  (no header: chrom, pos, ref, alt, gt[, af]), the donor's SNVs from the HPRC release 2 Minigraph-Cactus v2.1 CHM13
+  VCF; `--af_table` (chrom, pos, ref, alt, af) holds their population allele frequencies, from the source named by
+  `--af_source` (default `1000G_CHM13v2.0_unrelated_2504`, written to the `af_source` column). Contig names are
+  compared as chr1..chr22, chrX, chrY, chrM: RefSeq (`NC_060925.1`) and GenBank (`CP068277.2`) accessions, PanSN
+  (`CHM13#0#chr1`), `CHM13.chr1` and bare (`1`, `MT`) names all map to that, so the three sources need not agree.
+  A donor variant missing from the frequency source is `unknown_af`. Making the tables on ohta/kimura (bcftools
+  and htslib's tabix):
 
-      bcftools view -s HG00099 -m2 -M2 -v snps hprc-v2.1-mc-grch38.vcf.gz -Ou \
-        | bcftools view -i 'GT="alt"' -Ou \
-        | bcftools annotate -a gnomad.genomes.sites.vcf.gz -c INFO/AF -Ou \
-        | bcftools query -f '%CHROM\t%POS\t%REF\t%ALT\t[%GT]\t%INFO/AF\n' | gzip > donor_variants/HG00099.tsv.gz
+  ```bash
+  # 1. The donors' SNVs, from the HPRC release 2 MC v2.1 CHM13 VCF (the wave VCF: 2.5 GB + 2.3 MB index)
+  HPRC=https://s3-us-west-2.amazonaws.com/human-pangenomics/pangenomes/freeze/release2/minigraph-cactus/v2.1/hprc-v2.1-mc-chm13
+  VCF=hprc-v2.1-mc-chm13.wave.vcf.gz
+  wget -c $HPRC/$VCF $HPRC/$VCF.tbi
+  bcftools view -h $VCF | grep -m3 '^##contig'      # any CHM13 naming is accepted
+  bcftools query -l $VCF | head                      # the donors' ids, as in --donor_assemblies
+  mkdir -p donor_variants
+  for D in $(tail -n +2 donor_assemblies.csv | cut -d, -f1); do
+    bcftools view -s $D -a -Ou $VCF \
+      | bcftools norm -m -any -Ou \
+      | bcftools view -v snps -Ou \
+      | bcftools query -f '%CHROM\t%POS\t%REF\t%ALT\t[%GT]\n' | gzip > donor_variants/$D.tsv.gz
+  done
 
-  (The gnomAD annotation needs matching contig names; without it, use `.` for af and every variant is `unknown_af`.)
-  Only reads that differ from GRCh38 are seen, so "reads overlapping a donor variant but carrying the reference
-  allele" cannot be counted from substitution lists; reported instead: GRCh38 donor sites in and not in the VCF.
+  # 2. Their frequencies, from 1000 Genomes on CHM13v2.0 (2504 unrelated samples, per-superpopulation counts;
+  #    24 VCFs, about 10 GB)
+  KG=https://s3-us-west-2.amazonaws.com/human-pangenomics/T2T/CHM13/assemblies/variants/1000_Genomes_Project/chm13v2.0/unrelated_samples_2504/allele_freq
+  mkdir -p kg
+  for c in $(seq 1 22) X Y; do
+    F=1KGP.CHM13v2.0.chr$c.recalibrated.snp_indel.pass.withafinfo.vcf.gz
+    wget -c -P kg $KG/$F $KG/$F.tbi
+  done
+  bcftools view -h kg/1KGP.CHM13v2.0.chr21.recalibrated.snp_indel.pass.withafinfo.vcf.gz \
+    | grep -E '^##INFO=<ID=A[CN]_' | head -20        # expect AC_<superpop>_unrel (Number=A) and AN_<superpop>_unrel
+  for f in kg/*.withafinfo.vcf.gz; do tabix -l $f; done | sort -u > kg_contigs.txt
+  analysis/identifying_content.py regions --donor_variants_dir donor_variants --contigs kg_contigs.txt --out kg_regions.tsv
+  # global AF = summed AC / summed AN over the five superpopulations (adjust the labels to the header above)
+  FMT='%CHROM\t%POS\t%REF\t%ALT'
+  for p in AFR AMR EAS EUR SAS; do FMT="$FMT\t%INFO/AC_${p}_unrel\t%INFO/AN_${p}_unrel"; done
+  for f in kg/*.withafinfo.vcf.gz; do
+    bcftools view -R kg_regions.tsv -v snps -Ou $f | bcftools norm -m -any -Ou | bcftools query -f "$FMT\n"
+  done | awk -F'\t' -v OFS='\t' '{ac = 0; an = 0; for (i = 5; i < NF; i += 2) { if ($i != ".") ac += $i;
+           if ($(i + 1) != ".") an += $(i + 1) } print $1, $2, $3, $4, (an > 0 ? ac / an : ".") }' \
+    | gzip > af_1000g.tsv.gz
+
+  # 2'. Or gnomAD v3.1.2 lifted to CHM13 (Ensembl rapid release; one 43 GB VCF, read over https by region)
+  GN=https://ftp.ensembl.org/pub/rapid-release/species/Homo_sapiens/GCA_009914755.4/ensembl/variation/2022_10/vcf/Homo_sapiens-GCA_009914755.4-2022_10-gnomad.vcf.gz
+  bcftools view -h $GN | grep '^##INFO' | head      # the allele-frequency tag: AF is assumed below
+  tabix -l $GN > gnomad_contigs.txt
+  analysis/identifying_content.py regions --donor_variants_dir donor_variants --contigs gnomad_contigs.txt --out gnomad_regions.tsv
+  bcftools view -R gnomad_regions.tsv -v snps -Ou $GN | bcftools norm -m -any -Ou \
+    | bcftools query -f '%CHROM\t%POS\t%REF\t%ALT\t%INFO/AF\n' | gzip > af_gnomad.tsv.gz
+
+  # 3. The analysis
+  analysis/identifying_content.py --outdir out_hprc --donor_variants_dir donor_variants --af_table af_1000g.tsv.gz \
+    --first_group_size 10 --results results/identifying_content
+  #   gnomAD instead: --af_table af_gnomad.tsv.gz --af_source gnomAD_v3.1.2_CHM13_liftover
+  ```
+
+  Only reads that differ from T2T are seen, so "reads overlapping a donor variant but carrying the reference allele"
+  cannot be counted from substitution lists; reported instead: donor sites in the VCF (`n_vcf_variants_carried`) and
+  not in it (`sites_not_in_vcf`).
 - Methods default to charon, deacon, deacon_sensitive, nohuman and the extra `nohuman_r2` (missing tables are
   skipped).
