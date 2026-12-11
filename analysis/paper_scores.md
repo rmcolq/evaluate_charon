@@ -114,8 +114,10 @@ list is in C1's note, `charon_docs/notes/paper-scores-pipeline_columns.md`.
            if ($(i + 1) != ".") an += $(i + 1) } print $1, $2, $3, $4, (an > 0 ? ac / an : ".") }' \
     | gzip > af_1000g.tsv.gz
 
-  # 2'. Or gnomAD v3.1.2 lifted to CHM13 (Ensembl rapid release; one 43 GB VCF, read over https by region)
-  GN=https://ftp.ensembl.org/pub/rapid-release/species/Homo_sapiens/GCA_009914755.4/ensembl/variation/2022_10/vcf/Homo_sapiens-GCA_009914755.4-2022_10-gnomad.vcf.gz
+  # 2'. Or gnomAD v3.1.2 lifted to CHM13 (Ensembl rapid release; one 43 GB VCF + 2.7 MB index; download it first:
+  #     bcftools -R over https with millions of positions would be very slow)
+  wget -c https://ftp.ensembl.org/pub/rapid-release/species/Homo_sapiens/GCA_009914755.4/ensembl/variation/2022_10/vcf/Homo_sapiens-GCA_009914755.4-2022_10-gnomad.vcf.gz https://ftp.ensembl.org/pub/rapid-release/species/Homo_sapiens/GCA_009914755.4/ensembl/variation/2022_10/vcf/Homo_sapiens-GCA_009914755.4-2022_10-gnomad.vcf.gz.tbi
+  GN=Homo_sapiens-GCA_009914755.4-2022_10-gnomad.vcf.gz
   bcftools view -h $GN | grep '^##INFO' | head      # the allele-frequency tag: AF is assumed below
   tabix -l $GN > gnomad_contigs.txt
   analysis/identifying_content.py regions --donor_variants_dir donor_variants --contigs gnomad_contigs.txt --out gnomad_regions.tsv
