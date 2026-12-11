@@ -59,13 +59,16 @@
                 "deacon": {"type": "boolean", "default": false, "description": "deacon with its defaults."},
                 "deacon_sensitive": {"type": "boolean", "default": false, "description": "deacon with -a 1 -r 0 (its high sensitivity settings)."},
                 "nohuman": {"type": "boolean", "default": false, "description": "nohuman."},
+                "nohuman_r2": {"type": "boolean", "default": false, "description": "nohuman with --nohuman_r2_db_version (HPRC release 2) as an extra method, nohuman_r2 (donor-in-index test)."},
                 "db": {"type": "string", "description": "Charon index (uncompressed), a path or URL. Unset: the prebuilt index of size --charon_index for --read_type, fetched from Zenodo."},
                 "db_host_only": {"type": "string", "description": "Charon host-only index for --charon_host_only. Unset: the prebuilt big host-only index."},
                 "charon_index": {"type": "string", "default": "big", "enum": ["big", "small"], "description": "Prebuilt Charon index fetched when --db is unset."},
                 "charon_index_record": {"type": "string", "description": "Zenodo record to fetch the prebuilt indexes from (pins a version); unset: the latest version."},
                 "charon_container": {"type": "string", "default": "docker.io/rmcolq/charon:v1.2.0", "description": "Charon container image (v1.1.9 or later)."},
                 "charon_args": {"type": "string", "default": "", "description": "Extra options for charon dehost, e.g. \"--confidence 10\"."},
-                "deacon_index": {"type": "string", "default": "panhuman-1", "description": "deacon index to fetch."}
+                "deacon_index": {"type": "string", "default": "panhuman-1", "description": "deacon index to fetch."},
+                "nohuman_db_version": {"type": "string", "default": "HPRC.r1", "description": "nohuman index version (nohuman --list-db-versions) of the nohuman method; HPRC.r1 for the main comparison."},
+                "nohuman_r2_db_version": {"type": "string", "default": "HPRC.r2", "description": "nohuman index version of the nohuman_r2 method."}
             }
         },
         "evaluation": {
@@ -88,7 +91,11 @@
                 "leak_min_aligned_prop": {"type": "number", "default": 0.5, "description": "Leak tier 2: the fraction of the read its human alignment must cover."},
                 "leak_min_mapq": {"type": "integer", "default": 10, "description": "Leak tier 2: the MAPQ the human alignment needs."},
                 "publish_reads": {"type": "boolean", "default": true, "description": "Copy the reads each method keeps (and Charon leaves unclassified) to <outdir>/<sample>/reads."},
-                "map_unclassified": {"type": "boolean", "default": true, "description": "Map the reads Charon leaves unclassified (with --publish_reads)."}
+                "map_unclassified": {"type": "boolean", "default": true, "description": "Map the reads Charon leaves unclassified (with --publish_reads)."},
+                "annotation_repeatmasker": {"type": "string", "description": "T2T-CHM13 RepeatMasker annotation (.out, or BED with the class in column 4), for annot_class; a path or URL."},
+                "annotation_censat": {"type": "string", "description": "T2T-CHM13 Cen/Sat annotation (BED), for annot_class; a path or URL."},
+                "donor_assemblies": {"type": "string", "format": "file-path", "description": "CSV sample_id,hap1,hap2: each donor's two haplotype assemblies (FASTA, may be gzipped), for the donor-distinguishing sites."},
+                "grch38": {"type": "string", "description": "GRCh38 FASTA (e.g. the no-alt analysis set), for the donor-distinguishing sites in GRCh38 coordinates; a path or URL."}
             }
         },
         "blast": {
@@ -110,6 +117,10 @@
                 "blast_max_reads": {"type": "integer", "description": "Search a fixed random sample of this many of the reads passing the evaluation filter per sample and method. Unset: all of them."},
                 "truth_human_labels": {"type": "string", "default": "human", "description": "Comma-separated labels of the human reads in the samplesheet's truth tables; any other label is not human."},
                 "blast_filtered_per_stratum": {"type": "integer", "default": 0, "minimum": 0, "description": "Filtered reads (failing --min_eval_qual or --min_eval_length) searched per stratum (quality band x length band), sample and method, a seeded random sample. 0: none."},
+                "blast_uncalled_per_stratum": {"type": "integer", "default": 0, "minimum": 0, "description": "Charon's uncalled reads passing the evaluation filter BLASTed per stratum (confidence band x uncalled reason), sample and Charon method, a seeded random sample. 0: none."},
+                "uncalled_confidence_edges": {"type": "string", "default": "2,4,7", "pattern": "^[0-9.]+(,[0-9.]+)*$", "description": "Edges of Charon's confidence bands (confidence_band, the uncalled strata), comma-separated."},
+                "charon_guard_compression": {"type": "number", "minimum": 0, "description": "Charon's low-complexity guard compression threshold, for uncalled_reason. Unset: from --charon_args, else Charon's default (0.25; pairs 0.3). 0: no guard."},
+                "charon_guard_unique_prop": {"type": "number", "minimum": 0, "description": "Charon's low-complexity guard microbial-unique share threshold, for uncalled_reason. Unset: from --charon_args, else Charon's default (0.3)."},
                 "blast_skip_methods": {"type": "string", "description": "Comma-separated methods to search nothing new for (only their cached results count)."},
                 "blast_cache": {"type": "boolean", "default": true, "description": "Keep BLAST results per read in <store_dir>/blast_cache for later runs."},
                 "blast_remote_timeout": {"type": "string", "default": "20m", "description": "Longest a single remote search may take before it counts as a failed attempt."}

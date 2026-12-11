@@ -241,6 +241,87 @@ read: `truth`, `not_kept_by` (the methods that did not keep it, comma-separated)
 `<sample>_truth_check_strata.csv`. Without a `truth` column nothing changes. With the kept reads' `*_leaks` tables this
 covers every read whose call disagrees with the truth, for the disagreement table.
 
+### Charon's scores and uncalled reads
+
+For each Charon method (`charon`, `charon_host_only`), `<sample>_<method>_scores.parquet` (or `.csv.gz`) has one row per
+read of Charon's report, every read (C, U and F), not only the leaks, so it can be joined on `read_id` to any method's
+tables (`bin/charon_scores.py`):
+
+| Column | Meaning |
+| --- | --- |
+| `read_id`, `sample_id`, `classifier`, `status` | as in `*_calls`; `status` is C (called), U (uncalled) or F (filtered) |
+| `call` | `human`, `microbial` (host-only: `non_host` reads count as `microbial`, as in `*_calls`), `unclassified` or `filtered` |
+| `length`, `mean_quality`, `num_hashes`, `confidence`, `compression` | Charon's own columns |
+| `p_<cat>`, `<cat>_num_hits`, `<cat>_prop`, `<cat>_unique_prop` | per index category (full index: `human`, `microbial`): probability, k-mer hits, share of hits, share of hits unique to the category |
+| `uncalled_reason` | for U reads: `guard` if the read meets Charon's low-complexity guard (v1.2.0: `compression` below `--low_complexity_compression` and `microbial_unique_prop` below `--low_complexity_unique_prop`; such a read would otherwise have been called microbial), else `low_confidence`. Recomputed from the report: Charon does not record it. A U read meeting the guard condition is `guard` even if it might also have failed the confidence test. Host-only index: always `low_confidence` (no microbial category, no guard) |
+| `confidence_band` | `conf0-2`, `conf2-4`, `conf4-7`, `conf7+` (edges `--uncalled_confidence_edges`, each band `[lo, hi)`) |
+| `read_length`, `read_mean_q`, `passes_filter`, `filter_stratum` | the read's own length and quality, and the evaluation filter, as in the other tables |
+
+Scores are stored as 32-bit floats. Size: about 1 M reads per HPRC sample; a worst case with random floats was 97 MB for
+1.26 M reads, and real scores (many 0s and 1s) compress better. The guard thresholds come from
+`--charon_guard_compression` / `--charon_guard_unique_prop`, else from `--charon_args`, else Charon's defaults (0.25 and
+0.3; pairs 0.3 and 0.3); the summary records them (`charon_guard_compression`, `charon_guard_unique_prop`,
+`uncalled_confidence_edges`) with `num_uncalled_guard_<method>` and `num_uncalled_low_confidence_<method>`. For a
+Charon release before v1.2.0 (no guard) give `--charon_guard_compression 0`.
+
+**Uncalled reads** are held back, not released and not discarded, so with `--evaluate_microbial` they are investigated
+like the kept reads: all of them mapped with the kept reads' settings (`<sample>/mapped/<sample>.<method>_uncalled.microbial.sam`),
+and a seeded stratified sample of them BLASTed through the same pooled, cached search, as the label `<method>_uncalled`.
+The strata are `uncalled_stratum` = `<confidence_band>_<uncalled_reason>` (8 with the defaults), among the U reads
+passing the evaluation filter that are BLAST candidates (a human or `both` alignment, or none with `--blast_unmapped`;
+non-human-only reads are not searched). `--blast_uncalled_per_stratum` reads (default 0, none) are sampled per sample,
+method and stratum, by the same seeded hash as the filtered reads' sample. The result is
+`<sample>_<method>_uncalled.parquet`: one row per U read, with the scores table's columns, `uncalled_stratum` and the
+per-read mapping and BLAST columns of the leak tables (`blast_sampled` and `blast_stratum` mark the sample), and
+`<sample>_<method>_uncalled_strata.csv`: `n_uncalled` (every U read in the stratum), `n_reads` (the BLAST population),
+`n_sampled`, `n_searched`, `n_failed` and the guard thresholds. Only sampled reads get BLAST results, even if another
+method's search also covered them, so the sample's weights hold.
+
+### Annotation class of the human alignments
+
+With `--annotation_repeatmasker` (T2T-CHM13 RepeatMasker, `.out`, or a BED with the class/family in column 4) and/or
+`--annotation_censat` (Cen/Sat BED), `annotation_classes` (`bin/annotation_class.py prepare`) builds one set of
+non-overlapping intervals per class, with priority where annotations overlap:
+
+- `satellite`: every Cen/Sat interval (satellite arrays, HORs, centromeric transitions), and RepeatMasker `Satellite/*`;
+- `simple_repeat`: RepeatMasker `Simple_repeat` and `Low_complexity`;
+- `other_repeat`: any other RepeatMasker class (LINE, SINE, LTR, DNA, rRNA, Unknown, ...);
+- `unique`: none of these.
+
+Chromosome names may be `chr1` or the reference's accessions. The genome background is
+`<outdir>/annotation/annotation_background.tsv` (`class`, `bases`, `fraction` of the human contigs of `--ref_bed`). Every
+per-read table with alignments (`*_full`, `*_leaks`, `<sample>_truth_check`, `*_uncalled`) gets `annot_class`, the class
+with the most bases of the best human alignment's reference span (`human_aln_pos` to `human_aln_end`), and
+`annot_satellite_prop`, `annot_simple_repeat_prop`, `annot_other_repeat_prop`, the fraction of the span in each (unique
+is the rest). Empty without a human alignment or without annotation inputs. `human_aln_end` and `nonhuman_aln_end` (the
+1-based last reference base of the alignment) are new alignment columns.
+
+### Donor-distinguishing sites
+
+With `--donor_assemblies` (CSV `sample_id,hap1,hap2`: each donor's two haplotype assemblies, FASTA, may be gzipped;
+samples not listed are skipped) the reads a method may release are compared with their donor's genome
+(`bin/donor_sites.py`). The reads are every method's BLAST candidates in the sample (kept, with a human or `both`
+alignment, or none with `--blast_unmapped`), each once. They are aligned with minimap2 (`--cs`, primary only) to T2T
+(the mapping index), to each haplotype and, with `--grch38`, to GRCh38. The donor alignment is the primary alignment to
+the haplotype with the higher alignment score. With the read's own bases as the common frame, a **donor-distinguishing
+site** is a read base that is a substitution against the reference (read != reference) and a match against the donor
+(read == donor). A sequencing error differs from both and is not counted; indels are left out, as most nanopore errors
+are indels. `<sample>/<sample>_donor_sites.parquet`, one row per read:
+
+| Column | Meaning |
+| --- | --- |
+| `read_id`, `sample_id`, `kept_by` | the methods that kept the read, comma-separated |
+| `read_length`, `read_mean_q`, `passes_filter` | as in the other tables |
+| `t2t_aln`, `t2t_aln_identity` | the primary T2T alignment (`chr:pos`) and its identity |
+| `donor_hap`, `donor_aln_identity` | the haplotype aligned to (`hap1`/`hap2`) and its identity |
+| `n_compared_t2t`, `n_ref_diff_t2t`, `n_donor_sites_t2t` | read bases aligned in both alignments; of those, substitutions against T2T; and donor-distinguishing sites |
+| `donor_sites_t2t` | the sites, `chr:pos:ref>alt;...` (1-based reference coordinate, reference base, read base, on the reference's forward strand) |
+| `*_grch38` | the same against GRCh38 (with `--grch38`), for the GRCh38 graph-VCF lookup |
+
+For read pairs the counts of both mates are summed under the pair id. The SAM files are in `<sample>/mapped/` as
+`<sample>.{t2t,hap1,hap2,grch38}.donor.sam`. GRCh38's minimap2 index is built once into `<store_dir>/minimap2/`; each
+haplotype is indexed on the fly (a few minutes and ~10-15 GB per haplotype for nanopore).
+
 ### Reads kept for a closer look
 
 With `--publish_reads` (the default) the reads each method calls microbial are copied to
@@ -268,7 +349,12 @@ are told apart, and `analysis/resources.py` summarises them per method.
 
 ## Classifiers compared
 
-`--charon`, `--deacon` and `--nohuman` each run one tool with its default settings. `--deacon_sensitive` runs deacon again as a
+`--charon`, `--deacon` and `--nohuman` each run one tool with its default settings, except that nohuman uses the
+HPRC release 1 index (`--nohuman_db_version HPRC.r1`, not nohuman's own default `HPRC.r2`): release 2 contains every one
+of the 30 HPRC evaluation donors, release 1 only a few (see the paper notes), and deacon's `panhuman-1` index is also
+built from HPRC release 1 (Year 1). `--nohuman_r2` runs nohuman again with `--nohuman_r2_db_version` (default `HPRC.r2`)
+as a separate method, `nohuman_r2`, for the donor-in-index test. Each index version is stored in
+`<store_dir>/nohuman/<version>/`. `--deacon_sensitive` runs deacon again as a
 separate comparator (named `deacon_sensitive` in all outputs) with its high sensitivity settings, an absolute threshold of 1 and
 no relative threshold (`-a 1 -r 0`). nohuman has no equivalent mode.
 
