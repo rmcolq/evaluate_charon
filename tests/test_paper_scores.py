@@ -1,322 +1,650 @@
-"""Tests of the paper-scores-pipeline additions: Charon's scores table and uncalled reason (charon_scores.py), the
-uncalled reads' strata and table (uncalled.py), the preset-strata BLAST sample (pool_blast_queries.py), the annotation
-class (annotation_class.py) and the donor-distinguishing sites (donor_sites.py).
+"""Tests of the scripts (charon_scores.py, hall_fate.py, leak_references.py,
+annotation_enrichment.py, identifying_content.py, bands_groups.py, paper_common.py) and of the band and group outputs
+added to five_categories.py, on made-up tables. Run from the repository root with
 
     python -m unittest discover -s tests
 """
-import gzip
 import os
 import subprocess
 import sys
 import tempfile
 import unittest
+from types import SimpleNamespace
 
 import numpy as np
 import pandas as pd
 
-BIN = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "bin")
-sys.path.insert(0, BIN)
-import annotation_class  # noqa: E402
-import charon_scores  # noqa: E402
-import donor_sites  # noqa: E402
-import evaluate  # noqa: E402
-import pool_blast_queries  # noqa: E402
-
-REF_BED = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "resources", "T2T_ref.bed")
-CHR1 = "NC_060925.1"
-FUNGUS = "NC_001133.9"
-
-
-def write(path, text):
-    with open(path, "w") as f:
-        f.write(text)
-    return path
+ANALYSIS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "analysis")
+sys.path.insert(0, ANALYSIS)
+import annotation_enrichment as ae  # noqa: E402
+import bands_groups as bg  # noqa: E402
+import charon_scores as cs  # noqa: E402
+import five_categories as fc  # noqa: E402
+import hall_fate as hf  # noqa: E402
+import identifying_content as ic  # noqa: E402
+import leak_references as lr  # noqa: E402
+import paper_common as pc  # noqa: E402
 
 
-def read_table(prefix):
-    if os.path.exists(prefix + ".parquet"):
-        return pd.read_parquet(prefix + ".parquet")
-    return pd.read_csv(prefix + ".csv.gz")
+def kept_read(read_id, category_case="strong", passes=True, **extra):
+    """A kept read whose five category is fixed by category_case: strong (M1 B2 -> strong_human), weak (M1 no hit ->
+    weak_human), cannot (unmapped no hit -> cannot_exclude), nonhuman (non-human contig -> strong_non_human),
+    weak_nonhuman (unmapped, non-human higher)."""
+    row = {"read_id": read_id, "classification": "microbial", "status": "C", "map_state": "human_good",
+           "passes_filter": passes, "blast_sampled": False, "blast_searched": True, "blast_failed": False,
+           "blast_nonhuman_run": True, "human_bitscore": np.nan, "human_qcov": np.nan, "human_pident": np.nan,
+           "nonhuman_bitscore": np.nan, "read_length": 1000, "read_mean_q": 12.0}
+    if category_case == "strong":
+        row.update(human_bitscore=500, human_qcov=95, human_pident=99)
+    elif category_case == "cannot":
+        row.update(map_state="unmapped")
+    elif category_case == "nonhuman":
+        row.update(map_state="non_human", blast_searched=False)
+    elif category_case == "weak_nonhuman":
+        row.update(map_state="unmapped", human_bitscore=100, human_qcov=50, human_pident=90, nonhuman_bitscore=300)
+    row.update(extra)
+    return row
 
 
-# A Charon report: status, read id, call, length, num_hashes, mean quality, confidence, compression, details
-REPORT = "".join([
-    "C\thost\thuman\t500\t10\t20\t30\t0.4\thuman:9:0.9:0.9:1 microbial:1:0.1:0.1:0.01 \n",
-    "C\tbug\tmicrobial\t500\t10\t20\t30\t0.4\thuman:1:0.1:0.1:0.01 microbial:9:0.9:0.9:1 \n",
-    # guard: low complexity and few microbial-unique k-mers
-    "U\tguarded\t\t500\t10\t20\t12\t0.2\thuman:1:0.3:0.05:0.1 microbial:5:0.7:0.1:0.9 \n",
-    # low complexity but many microbial-unique k-mers: the guard would not stop it, so low confidence
-    "U\tlowconf\t\t500\t10\t20\t1\t0.2\thuman:4:0.5:0.2:0.5 microbial:4:0.5:0.5:0.5 \n",
-    # complex, uncalled: low confidence; fails the evaluation filter (Q5)
-    "U\tlowq\t\t500\t10\t5\t3\t0.5\thuman:4:0.5:0.2:0.5 microbial:4:0.5:0.1:0.5 \n",
-    "F\tshort\t\t100\t0\t5\t0\tNA\tfilter:too_short\n",
-])
-QUALS = ("read_id\tlength\tmean_q\nhost\t500\t20\nbug\t500\t20\nguarded\t500\t20\nlowconf\t500\t20\n"
-         "lowq\t500\t5\nshort\t100\t5\n")
+def charon_row(read_id, call, confidence, p_micro=0.9, compression=0.5, mu=0.5, passes=True):
+    status = {"human": "C", "microbial": "C", "uncalled": "U", "filtered": "F"}[call]
+    cls = call if call in ("human", "microbial") else ""
+    return {"read_id": read_id, "status": status, "classification": cls, "confidence": confidence,
+            "p_human": 1 - p_micro, "p_microbial": p_micro, "human_prop": 1 - p_micro, "microbial_prop": p_micro,
+            "human_unique_prop": 0.1, "microbial_unique_prop": mu, "compression": compression,
+            "read_length": 1000, "read_mean_q": 12.0, "passes_filter": passes}
 
 
-class GuardAndBands(unittest.TestCase):
-    def test_thresholds(self):
-        self.assertEqual(charon_scores.guard_thresholds(""), (0.25, 0.3))
-        self.assertEqual(charon_scores.guard_thresholds("", paired=True), (0.3, 0.3))
-        self.assertEqual(charon_scores.guard_thresholds("--confidence 10 --low_complexity_compression 0.2"), (0.2, 0.3))
-        self.assertEqual(charon_scores.guard_thresholds("--low_complexity_unique_prop=0.4"), (0.25, 0.4))
-        self.assertEqual(charon_scores.guard_thresholds("--low_complexity_compression 0.2", compression=0.1), (0.1, 0.3))
-
-    def test_bands(self):
-        s = pd.Series([0, 1.9, 2, 6.99, 7, 50, np.nan])
-        self.assertEqual(charon_scores.confidence_band(s, "2,4,7").tolist(),
-                         ["conf0-2", "conf0-2", "conf2-4", "conf4-7", "conf7+", "conf7+", None])
-        self.assertEqual(charon_scores.confidence_bands("7,2"), ["conf0-2", "conf2-7", "conf7+"])
-        self.assertEqual(len(charon_scores.uncalled_strata("2,4,7")), 8)
-
-    def test_reason(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            _, df = evaluate.load_output(write(os.path.join(tmp, "r.out"), REPORT), "charon")
-        reason = charon_scores.uncalled_reason(df, 0.25, 0.3)
-        self.assertEqual(dict(zip(df["read_id"], reason)),
-                         {"host": None, "bug": None, "guarded": "guard", "lowconf": "low_confidence",
-                          "lowq": "low_confidence", "short": None})
-        # no guard (compression threshold 0, as before Charon v1.2.0)
-        self.assertNotIn("guard", charon_scores.uncalled_reason(df, 0, 0.3).tolist())
-
-    def test_host_only_has_no_guard(self):
-        report = "C\th\thuman\t250\t12\t19\t30\t0.4\thuman:9:0.9:0.9:1 \nU\tr\t\t250\t12\t19\t5\t0.1\thuman:4:0.3:0.01:1 \n"
-        with tempfile.TemporaryDirectory() as tmp:
-            _, df = evaluate.load_output(write(os.path.join(tmp, "r.out"), report), "charon_host_only")
-        self.assertEqual(charon_scores.uncalled_reason(df, 0.25, 0.3).tolist(), [None, "low_confidence"])
+def write(df, path):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    df.to_csv(path, index=False)
 
 
-class ScoresTable(unittest.TestCase):
-    def test_every_read_with_scores(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            files = {n: write(os.path.join(tmp, n), t) for n, t in [
-                ("report.out", REPORT), ("micro.sam", ""), ("host.sam", ""), ("sampled.txt", ""),
-                ("blast.txt", ""), ("quals.tsv", QUALS)]}
-            subprocess.run([sys.executable, os.path.join(BIN, "evaluate.py"), "-i", files["report.out"],
-                            "--microbial_sam", files["micro.sam"], "--host_sam", files["host.sam"],
-                            "--host_sampled_ids", files["sampled.txt"], "--blast_result", files["blast.txt"],
-                            "--classifier", "charon", "--sample_id", "s", "--ref_bed", REF_BED,
-                            "--read_quals", files["quals.tsv"], "--guard_compression", "0.25",
-                            "--guard_unique_prop", "0.3", "-p", "s_charon"],
-                           cwd=tmp, check=True, capture_output=True)
-            scores = read_table(os.path.join(tmp, "s_charon_scores")).set_index("read_id")
-            summary = pd.read_csv(os.path.join(tmp, "s_charon_summary.csv")).iloc[0]
-        self.assertEqual(len(scores), 6)
-        self.assertEqual(scores.loc["guarded", "uncalled_reason"], "guard")
-        self.assertEqual(scores.loc["lowconf", "uncalled_reason"], "low_confidence")
-        self.assertTrue(pd.isna(scores.loc["bug", "uncalled_reason"]))
-        self.assertEqual(scores.loc["bug", "call"], "microbial")
-        self.assertEqual(scores.loc["short", "call"], "filtered")
-        self.assertEqual(scores.loc["lowconf", "call"], "unclassified")
-        self.assertEqual(scores.loc["guarded", "confidence_band"], "conf7+")
-        self.assertAlmostEqual(float(scores.loc["guarded", "microbial_unique_prop"]), 0.1, places=5)
-        for column in ["p_human", "p_microbial", "human_prop", "microbial_unique_prop", "confidence", "compression",
-                       "status", "sample_id", "classifier", "passes_filter", "read_mean_q"]:
-            self.assertIn(column, scores.columns)
-        self.assertFalse(scores.loc["lowq", "passes_filter"])
-        self.assertEqual(summary["charon_guard_compression"], 0.25)
-        self.assertEqual(summary["num_uncalled_guard_charon"], 1)
-        self.assertEqual(summary["num_uncalled_low_confidence_charon"], 2)
+class TestBandsGroups(unittest.TestCase):
+    def test_band_names_edges_and_missing(self):
+        b = bg.band(pd.Series([3, 7, 7.5, 9.99, 10, 25, np.nan]), [7, 8, 9, 10], "q")
+        self.assertEqual(list(b), ["q0-7", "q7-8", "q7-8", "q9-10", "q10+", "q10+", "na"])
+        self.assertEqual(bg.band_order([70, 140], "len"), ["len0-70", "len70-140", "len140+"])
 
-    def test_not_for_other_methods(self):
-        report = "read_id\tclassification\nr1\tmicrobial\nr2\thuman\n"
-        with tempfile.TemporaryDirectory() as tmp:
-            files = {n: write(os.path.join(tmp, n), t) for n, t in [
-                ("r.out", report), ("m.sam", ""), ("h.sam", ""), ("b.txt", "")]}
-            subprocess.run([sys.executable, os.path.join(BIN, "evaluate.py"), "-i", files["r.out"],
-                            "--microbial_sam", files["m.sam"], "--host_sam", files["h.sam"],
-                            "--blast_result", files["b.txt"], "--classifier", "deacon", "--sample_id", "s",
-                            "--ref_bed", REF_BED, "-p", "s_deacon"], cwd=tmp, check=True, capture_output=True)
-            self.assertFalse([f for f in os.listdir(tmp) if "_scores" in f])
+    def test_add_bands(self):
+        df = bg.add_bands(pd.DataFrame({"read_mean_q": [8.5], "read_length": [150]}), [7, 9], [140, 500])
+        self.assertEqual((df["quality_band"][0], df["length_band"][0]), ("q7-9", "len140-500"))
+
+    def test_first_group_size(self):
+        g = bg.load_groups(SimpleNamespace(sample_groups=None, first_group_size=2), ["a", "b", "c"])
+        self.assertEqual(g, {"a": "first_2", "b": "first_2", "c": "later_1"})
+
+    def test_group_file_and_views(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = os.path.join(d, "g.tsv")
+            with open(p, "w") as f:
+                f.write("sample\tgroup\na\ttuning\nb\theld_out\n")
+            g = bg.load_groups(SimpleNamespace(sample_groups=p, first_group_size=None), ["a", "b"])
+        self.assertEqual(g, {"a": "tuning", "b": "held_out"})
+        df = pd.DataFrame({"sample": ["a", "b", "b"]})
+        views = dict((k, len(v)) for k, v in bg.group_views(df, g))
+        self.assertEqual(views, {"all": 3, "tuning": 1, "held_out": 2})
+        self.assertEqual([k for k, _ in bg.group_views(df, {})], ["all"])
 
 
-class Uncalled(unittest.TestCase):
-    SAM = (f"@SQ\tSN:{CHR1}\tLN:248387328\n@SQ\tSN:{FUNGUS}\tLN:230218\n"
-           f"guarded\t0\t{CHR1}\t1000\t60\t500M\t*\t0\t0\t*\t*\tNM:i:5\tAS:i:900\n"
-           f"lowconf\t0\t{FUNGUS}\t100\t60\t500M\t*\t0\t0\t*\t*\tNM:i:5\tAS:i:900\n")
+class TestFiveCategoriesExtensions(unittest.TestCase):
+    def reads(self):
+        df = pd.DataFrame([kept_read("a", "strong", read_mean_q=7.5), kept_read("b", "weak", read_mean_q=11),
+                           kept_read("c", "strong", read_mean_q=5, passes=False, blast_sampled=True),
+                           kept_read("d", "strong", read_mean_q=5, passes=False)])
+        return fc.assign_categories(df)
 
-    def common(self, tmp):
-        return {n: write(os.path.join(tmp, n), t) for n, t in [
-            ("r.out", REPORT), ("q.tsv", QUALS), ("u.sam", self.SAM),
-            ("b.txt", "sampled\tguarded\tconf7+_guard\nsearched\tguarded\n")]}
+    def test_count_by_band(self):
+        rows = pd.DataFrame(fc.count_by_band(self.reads(), "S", "m", {"n_input_reads": 1e6, "input_bases": 1e9},
+                                             [7, 8, 10], [140]))
+        q = rows[(rows["band_type"] == "quality")].set_index(["band", "category"])
+        self.assertEqual(q.loc[("q7-8", "strong_human"), "n_reads"], 1)
+        self.assertEqual(q.loc[("q10+", "weak_human"), "n_reads"], 1)
+        # below the cutoff: the sampled read keeps its category, the other is not assessed
+        self.assertEqual(q.loc[("q0-7", "strong_human"), "n_sampled"], 1)
+        self.assertEqual(q.loc[("q0-7", "not_assessed"), "n_filtered_not_sampled"], 1)
+        self.assertEqual(q.loc[("q0-7", "possible_human"), "n_reads"], 1)
+        length = rows[rows["band_type"] == "length"].set_index(["band", "category"])
+        self.assertEqual(length.loc[("len140+", "possible_human"), "n_reads"], 3)
 
-    def test_strata(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            f = self.common(tmp)
-            out = os.path.join(tmp, "s.charon_uncalled.strata.tsv")
-            subprocess.run([sys.executable, os.path.join(BIN, "uncalled.py"), "strata", "--report", f["r.out"],
-                            "--classifier", "charon", "--read_quals", f["q.tsv"], "--out", out],
-                           check=True, capture_output=True)
-            strata = pd.read_csv(out, sep="\t", header=None, names=["read_id", "stratum"])
-        # lowq fails the filter, so it is not in the sample's population
-        self.assertEqual(dict(zip(strata["read_id"], strata["stratum"])),
-                         {"guarded": "conf7+_guard", "lowconf": "conf0-2_low_confidence"})
+    def test_pool_groups(self):
+        per = pd.DataFrame([{"sample": s, "method": "m", "category": "strong_human", "n_reads": k,
+                             "n_input_reads": 1000, "bases": 0, "input_bases": 1, "per_million_reads": k * 1000}
+                            for s, k in (("a", 1), ("b", 3))])
+        pooled = fc.pool(per, {"a": "first_1", "b": "later_1"}).set_index("group")
+        self.assertEqual(pooled.loc["all", "n_reads"], 4)
+        self.assertEqual(pooled.loc["first_1", "n_reads"], 1)
+        self.assertEqual(pooled.loc["later_1", "n_reads"], 3)
+        self.assertEqual(list(fc.pool(per)["group"]), ["all"])
 
-    def test_table(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            f = self.common(tmp)
-            prefix = os.path.join(tmp, "s_charon_uncalled")
-            subprocess.run([sys.executable, os.path.join(BIN, "uncalled.py"), "table", "--sample", "s",
-                            "--classifier", "charon", "--report", f["r.out"], "--sam", f["u.sam"],
-                            "--blast_result", f["b.txt"], "--read_quals", f["q.tsv"], "--ref_bed", REF_BED,
-                            "--blast_nonhuman", "--prefix", prefix], check=True, capture_output=True)
-            df = read_table(prefix).set_index("read_id")
-            strata = pd.read_csv(prefix + "_strata.csv").set_index("stratum")
-        self.assertEqual(sorted(df.index), ["guarded", "lowconf", "lowq"])
-        self.assertEqual(df.loc["guarded", "map_state"], "human_good")
-        self.assertEqual(df.loc["lowconf", "map_state"], "non_human")
-        self.assertEqual(df.loc["lowq", "map_state"], "unmapped")
-        self.assertTrue(df.loc["guarded", "blast_sampled"])
-        self.assertEqual(df.loc["guarded", "blast_stratum"], "conf7+_guard")
-        self.assertEqual(df.loc["guarded", "uncalled_stratum"], "conf7+_guard")
-        self.assertTrue(pd.isna(df.loc["lowq", "uncalled_stratum"]))
-        self.assertEqual(df.loc["guarded", "human_aln_end"], 1499)
-        for column in ["blast_human_pass", "blast_human_specific", "passes_filter", "p_microbial", "uncalled_reason",
-                       "annot_class", "nonhuman_aln_ref"]:
-            self.assertIn(column, df.columns)
-        self.assertEqual(strata.loc["conf7+_guard", "n_uncalled"], 1)
-        self.assertEqual(strata.loc["conf7+_guard", "n_reads"], 1)
-        self.assertEqual(strata.loc["conf7+_guard", "n_sampled"], 1)
-        self.assertEqual(strata.loc["conf7+_guard", "n_searched"], 1)
-        # a non-human-only read is not in the BLAST population
-        self.assertEqual(strata.loc["conf0-2_low_confidence", "n_uncalled"], 1)
-        self.assertEqual(strata.loc["conf0-2_low_confidence", "n_reads"], 0)
-        self.assertEqual(len(strata), 8)
+    def test_pool_by_band(self):
+        rows = pd.DataFrame(fc.count_by_band(self.reads(), "S", "m", {"n_input_reads": 1e6, "input_bases": 1e9}))
+        p = fc.pool_by_band(rows)
+        self.assertTrue({"per_million_lo", "per_million_hi", "group"} <= set(p.columns))
 
 
-class PresetStrata(unittest.TestCase):
-    class Args:
-        min_qual, min_length, per_stratum, max_reads, seed, preset_per_stratum = 7, 140, 0, 0, "11", 2
+class TestStratifiedEstimate(unittest.TestCase):
+    def test_scale_and_exact(self):
+        smp = pd.DataFrame({"stratum": ["s1"] * 4 + ["s2"] * 2, "x": [1, 1, 0, 0, 1, 1]})
+        e = pc.stratified_estimate(smp, {"s1": 100, "s2": 10, "s3": 5}, {"x": smp["x"].eq(1)}, {"x": 3})["x"]
+        self.assertAlmostEqual(e["estimate"], 50 + 10 + 3)
+        self.assertEqual(e["unestimated"], 5)
+        self.assertLess(e["lo"], e["estimate"])
+        self.assertGreater(e["hi"], e["estimate"])
 
-    def test_only_a_sample_per_preset_stratum(self):
-        ids = [f"r{i}" for i in range(10)]
-        preset = {f"r{i}": ("a" if i < 6 else "b") for i in range(9)}  # r9 not in the table: never searched
-        quals = {i: (500, 20.0) for i in ids}
-        chosen, reason, sizes = pool_blast_queries.select("S", "charon_uncalled", ids, quals, self.Args, preset)
-        self.assertEqual(sizes, {"a": (6, 2), "b": (3, 2)})
-        self.assertEqual(len(chosen), 4)
-        self.assertNotIn("r9", chosen)
-        self.assertTrue(all(reason[r].startswith("sampled:") for r in chosen))
-        # the same reads whatever the order
-        again, _, _ = pool_blast_queries.select("S", "charon_uncalled", ids[::-1], quals, self.Args, preset)
-        self.assertEqual(sorted(chosen), sorted(again))
-
-    def test_without_preset_unchanged(self):
-        ids = ["r1", "r2"]
-        chosen, reason, _ = pool_blast_queries.select("S", "charon", ids, {"r1": (500, 20.0), "r2": (500, 20.0)},
-                                                      self.Args)
-        self.assertEqual(chosen, ids)
-        self.assertEqual(set(reason.values()), {"pass"})
-
-    def test_load(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            write(os.path.join(tmp, "S.1.charon_uncalled.strata.tsv"), "r1/1\tconf0-2_guard\n")
-            presets = pool_blast_queries.load_preset_strata(tmp)
-        self.assertEqual(presets, {("S.1", "charon_uncalled"): {"r1": "conf0-2_guard"}})
+    def test_census_has_no_width(self):
+        smp = pd.DataFrame({"stratum": ["s"] * 10, "x": [True] * 3 + [False] * 7})
+        e = pc.stratified_estimate(smp, {"s": 10}, {"x": smp["x"]})["x"]
+        self.assertAlmostEqual(e["lo_normal"], 3)
+        self.assertAlmostEqual(e["hi_normal"], 3)
 
 
-class Annotation(unittest.TestCase):
-    RM_OUT = ("   SW  perc perc perc  query      position in query           matching       repeat\n"
-              "score  div. del. ins.  sequence    begin     end    (left)    repeat         class/family\n\n"
-              "  100  1.0  0.0  0.0  chr1        101      200 (1000) +  (CA)n          Simple_repeat\n"
-              "  100  1.0  0.0  0.0  chr1        151      400 (1000) +  L1HS           LINE/L1\n"
-              f"  100  1.0  0.0  0.0  {CHR1}     1001     1100 (1000) +  ALR/Alpha      Satellite/centr\n"
-              "  100  1.0  0.0  0.0  chrUn_x     1        100 (1000) +  L1HS           LINE/L1\n")
-    CENSAT = "chr1\t350\t500\thsat1A_1\t0\t.\n"
+class TestCharonTable(unittest.TestCase):
+    def test_calls_reason_side_filter(self):
+        raw = pd.DataFrame([charon_row("h", "human", 20, p_micro=0.1), charon_row("m", "microbial", 30),
+                            charon_row("g", "uncalled", 2, compression=0.1, mu=0.1),
+                            charon_row("l", "uncalled", 3, p_micro=0.8), charon_row("lh", "uncalled", 3, p_micro=0.2),
+                            charon_row("f", "filtered", np.nan, passes=False)])
+        t = cs.charon_table(raw).set_index("read_id")
+        self.assertEqual(list(t["charon_call"]), ["human", "microbial", "uncalled", "uncalled", "uncalled", "filtered"])
+        self.assertEqual(t.loc["g", "uncalled_reason"], "guard")
+        self.assertEqual(t.loc["l", "uncalled_reason"], "low_confidence")
+        self.assertEqual(t.loc["m", "uncalled_reason"], "")
+        self.assertEqual(t.loc["l", "side"], "microbial")
+        self.assertEqual(t.loc["lh", "side"], "human")
+        self.assertTrue(t["uncalled_reason_recomputed"].all())
 
-    def prepare(self, tmp):
-        out, bg = os.path.join(tmp, "c.tsv.gz"), os.path.join(tmp, "bg.tsv")
-        subprocess.run([sys.executable, os.path.join(BIN, "annotation_class.py"), "prepare",
-                        "--repeatmasker", write(os.path.join(tmp, "rm.out"), self.RM_OUT),
-                        "--censat", write(os.path.join(tmp, "censat.bed"), self.CENSAT), "--ref_bed", REF_BED,
-                        "--out", out, "--background", bg], check=True, capture_output=True)
-        return out, pd.read_csv(bg, sep="\t").set_index("class")
+    def test_c1_scores_table(self):
+        raw = pd.DataFrame([charon_row("m", "microbial", 30), charon_row("u", "uncalled", 3),
+                            charon_row("f", "filtered", np.nan, passes=False)]).drop(columns="classification")
+        raw["call"] = ["microbial", "unclassified", "filtered"]
+        raw["uncalled_reason"] = ["", "low_confidence", ""]
+        raw["confidence_band"] = ["conf7+", "conf2-4", ""]
+        t = cs.charon_table(raw)
+        self.assertEqual(list(t["charon_call"]), ["microbial", "uncalled", "filtered"])
+        self.assertFalse(t["uncalled_reason_recomputed"][0])
+        self.assertEqual(cs.uncalled_stratum(t[t["charon_call"] == "uncalled"]).iloc[0], "conf2-4_low_confidence")
 
-    def test_prepare_priority_and_background(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            out, bg = self.prepare(tmp)
-            classes = pd.read_csv(out, sep="\t")
-        # satellite 350-500 and 1000-1100; simple 100-200; LINE 150-400 less both: 200-350
-        self.assertEqual(int(bg.loc["satellite", "bases"]), 250)
-        self.assertEqual(int(bg.loc["simple_repeat", "bases"]), 100)
-        self.assertEqual(int(bg.loc["other_repeat", "bases"]), 150)
-        self.assertAlmostEqual(bg["fraction"].sum(), 1.0)
-        self.assertEqual(set(classes["chrom"]), {"chr1"})  # the accession is read as chr1; chrUn_x is dropped
+    def test_given_reason_wins(self):
+        raw = pd.DataFrame([charon_row("g", "uncalled", 2, compression=0.1, mu=0.1)])
+        raw["uncalled_reason"] = "low_confidence"
+        self.assertEqual(cs.charon_table(raw)["uncalled_reason"][0], "low_confidence")
 
-    def test_annotate(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            out, _ = self.prepare(tmp)
-            classes = annotation_class.load_classes(out)
-        df = pd.DataFrame({"human_aln_ref_name": ["chr1", "chr1", "chr1", "chr2", None],
-                           "human_aln_pos": [101, 301, 5001, 1, np.nan],     # 1-based
-                           "human_aln_end": [200, 500, 6000, 100, np.nan]})  # inclusive
-        df = annotation_class.annotate(df, classes)
-        self.assertEqual(df["annot_class"].tolist()[:4], ["simple_repeat", "satellite", "unique", "unique"])
-        self.assertIsNone(df["annot_class"].iloc[4])
-        self.assertAlmostEqual(df["annot_simple_repeat_prop"].iloc[0], 1.0)
-        self.assertAlmostEqual(df["annot_other_repeat_prop"].iloc[1], 0.25)   # 300-350 of 300-500
-        self.assertAlmostEqual(df["annot_satellite_prop"].iloc[1], 0.75)
-        self.assertTrue(np.isnan(df["annot_satellite_prop"].iloc[4]))
+    def test_host_only_names_and_filter_from_q(self):
+        raw = pd.DataFrame([{"read_id": "a/1", "status": "C", "classification": "non_host", "confidence": 9,
+                             "p_host": 0.1, "p_non_host": 0.9, "length": 100, "mean_quality": 12}])
+        t = cs.charon_table(raw, min_length=140)
+        self.assertEqual((t["read_id"][0], t["charon_call"][0], t["p_microbial"][0]), ("a", "microbial", 0.9))
+        self.assertFalse(t["passes_filter"][0])
 
-    def test_without_annotation(self):
-        df = annotation_class.annotate(pd.DataFrame({"human_aln_ref_name": ["chr1"], "human_aln_pos": [1],
-                                                     "human_aln_end": [10]}), None)
-        self.assertIsNone(df["annot_class"].iloc[0])
+    def test_release_rule(self):
+        t = cs.charon_table(pd.DataFrame([
+            charon_row("m10", "microbial", 10), charon_row("m7", "microbial", 7),
+            charon_row("u5", "uncalled", 5), charon_row("u5h", "uncalled", 5, p_micro=0.2),
+            charon_row("g5", "uncalled", 5, compression=0.1, mu=0.1), charon_row("h9", "human", 9, p_micro=0.1),
+            charon_row("m8f", "microbial", 8, passes=False)])).set_index("read_id")
+        rel = lambda t_, **kw: set(t.index[cs.released_at(t.reset_index(), t_, 7, **kw).values])  # noqa: E731
+        self.assertEqual(rel(7), {"m10", "m7"})                     # the default reproduces the calls
+        self.assertEqual(rel(8), {"m10"})                           # stricter drops called reads
+        self.assertEqual(rel(5), {"m10", "m7", "u5"})               # looser adds low-confidence microbial-side reads
+        self.assertEqual(rel(5, release_guard=True), {"m10", "m7", "u5", "g5"})
+        self.assertIn("m8f", rel(0, apply_filter=False))
+        self.assertNotIn("m8f", rel(0))
 
-
-class DonorSites(unittest.TestCase):
-    def test_cs(self):
-        matched, subs = donor_sites.parse_cs(":3*ag:2+tt:1-c:4", 99)
-        self.assertEqual(matched, [(0, 3), (4, 6), (8, 9), (9, 13)])
-        self.assertEqual(subs, [(3, 102, "A", "G")])
-
-    def sams(self, tmp, strand=0):
-        # a 20 bp read; against T2T it has substitutions at read bases 5 (donor variant) and 12 (error); the donor
-        # (hap2) matches at 5 and differs at 12; hap1 aligns worse (lower AS)
-        t2t = (f"@SQ\tSN:{CHR1}\tLN:1000\n"
-               f"r\t{strand}\t{CHR1}\t101\t60\t2S18M\t*\t0\t0\t*\t*\tNM:i:2\tAS:i:20\tcs:Z::3*ag:6*ct:7\n")
-        hap2 = "@SQ\tSN:h2c\tLN:1000\n" f"r\t{strand}\th2c\t51\t60\t2S18M\t*\t0\t0\t*\t*\tNM:i:1\tAS:i:30\tcs:Z::10*tc:7\n"
-        hap1 = "@SQ\tSN:h1c\tLN:1000\n" f"r\t{strand}\th1c\t51\t60\t2S18M\t*\t0\t0\t*\t*\tNM:i:3\tAS:i:10\tcs:Z::18\n"
-        return {n: write(os.path.join(tmp, n), t) for n, t in [("t2t.sam", t2t), ("hap1.sam", hap1), ("hap2.sam", hap2)]}
-
-    def test_sites(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            f = self.sams(tmp)
-            df = donor_sites.site_table("S", {"t2t": f["t2t.sam"]}, {"hap1": f["hap1.sam"], "hap2": f["hap2.sam"]},
-                                        evaluate.load_ref_bed(REF_BED))
-        row = df.iloc[0]
-        self.assertEqual(row["donor_hap"], "hap2")
-        self.assertEqual(row["n_compared_t2t"], 18)
-        self.assertEqual(row["n_ref_diff_t2t"], 2)
-        self.assertEqual(row["n_donor_sites_t2t"], 1)
-        self.assertEqual(row["donor_sites_t2t"], "chr1:104:A>G")
-        self.assertEqual(row["t2t_aln"], "chr1:101")
-
-    def test_reverse_strand_same_frame(self):
-        # both alignments on the reverse strand: the read positions still line up
-        with tempfile.TemporaryDirectory() as tmp:
-            f = self.sams(tmp, strand=16)
-            df = donor_sites.site_table("S", {"t2t": f["t2t.sam"]}, {"hap1": f["hap1.sam"], "hap2": f["hap2.sam"]})
-        self.assertEqual(df.iloc[0]["n_donor_sites_t2t"], 1)
-
-    def test_cli(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            f = self.sams(tmp)
-            kept = write(os.path.join(tmp, "kept.tsv"), "r\tdeacon\nr\tnohuman\nq\tcharon\n")
-            quals = write(os.path.join(tmp, "q.tsv"), "read_id\tlength\tmean_q\nr\t20\t12\nq\t500\t20\n")
-            out = os.path.join(tmp, "S_donor_sites")
-            subprocess.run([sys.executable, os.path.join(BIN, "donor_sites.py"), "--sample", "S",
-                            "--t2t_sam", f["t2t.sam"], "--hap1_sam", f["hap1.sam"], "--hap2_sam", f["hap2.sam"],
-                            "--grch38_sam", f["t2t.sam"], "--kept_by", kept, "--read_quals", quals,
-                            "--ref_bed", REF_BED, "--out", out], check=True, capture_output=True)
-            df = read_table(out).set_index("read_id")
-        self.assertEqual(df.loc["r", "kept_by"], "deacon,nohuman")
-        self.assertEqual(df.loc["r", "n_donor_sites_t2t"], 1)
-        self.assertEqual(df.loc["r", "n_donor_sites_grch38"], 1)
-        self.assertEqual(df.loc["q", "n_donor_sites_t2t"], 0)  # not aligned
-        self.assertFalse(df.loc["r", "passes_filter"])  # 20 bp
+    def test_call_with_reason(self):
+        t = cs.charon_table(pd.DataFrame([charon_row("g", "uncalled", 1, compression=0.1, mu=0.1),
+                                          charon_row("l", "uncalled", 1), charon_row("h", "human", 20)]))
+        self.assertEqual(list(cs.call_with_reason(t)), ["uncalled_guard", "uncalled_low_confidence", "human"])
 
 
-if __name__ == "__main__":
-    unittest.main()
+def uncalled_tables():
+    """Scores for 10 uncalled passing reads (6 low confidence conf 3, 4 guard conf 1) plus 2 called; an uncalled
+    table with all 10 mapped: 1 non-human contig (unsampled), 3 low-confidence sampled (2 strong human, 1 cannot
+    exclude), 2 guard sampled (1 weak non-human, 1 not assessed: BLAST failed)."""
+    rows = [charon_row(f"l{i}", "uncalled", 3) for i in range(6)] + \
+           [charon_row(f"g{i}", "uncalled", 1, compression=0.1, mu=0.1) for i in range(4)] + \
+           [charon_row("m", "microbial", 20), charon_row("h", "human", 20, p_micro=0.1)]
+    charon = cs.charon_table(pd.DataFrame(rows))
+    unc = [kept_read("l0", "strong", blast_sampled=True), kept_read("l1", "strong", blast_sampled=True),
+           kept_read("l2", "cannot", blast_sampled=True), kept_read("l3", "nonhuman"),
+           kept_read("l4", "cannot", blast_searched=False), kept_read("l5", "cannot", blast_searched=False),
+           kept_read("g0", "weak_nonhuman", blast_sampled=True),
+           kept_read("g1", "cannot", blast_sampled=True, blast_searched=False, blast_failed=True),
+           kept_read("g2", "cannot", blast_searched=False), kept_read("g3", "cannot", blast_searched=False)]
+    unc = pd.DataFrame(unc)
+    unc["classification"] = ""
+    unc["status"] = "U"
+    return charon, unc
+
+
+class TestUncalled(unittest.TestCase):
+    def test_context_and_estimates(self):
+        charon, unc = uncalled_tables()
+        ctx = cs.uncalled_context(unc, charon)
+        self.assertEqual(ctx["populations"], {"conf2-4_low_confidence": 5, "conf0-2_guard": 4})  # 6 minus 1 non-human
+        self.assertEqual(len(ctx["sample"]), 4)       # the failed BLAST is not in the sample
+        rows = pd.DataFrame(cs.uncalled_estimates(ctx, "S", 1e6))
+        r = rows[rows["level"] == "reason"].set_index(["uncalled_reason", "category"])
+        self.assertAlmostEqual(r.loc[("low_confidence", "strong_human"), "estimate"], 5 * 2 / 3)
+        self.assertAlmostEqual(r.loc[("low_confidence", "strong_non_human"), "estimate"], 1)   # exact, non-human
+        self.assertAlmostEqual(r.loc[("guard", "weak_non_human"), "estimate"], 4)
+        self.assertAlmostEqual(r.loc[("all", "possible_human"), "estimate"], 5)
+        self.assertEqual(r.loc[("all", "possible_human"), "population"], 10)
+        self.assertAlmostEqual(r.loc[("all", "possible_human"), "estimate_per_million"], 5)
+
+    def test_strata_table_populations(self):
+        charon, unc = uncalled_tables()
+        ctx = cs.uncalled_context(unc, charon, {"conf2-4_low_confidence": 60, "conf0-2_guard": 40})
+        self.assertEqual(ctx["populations"]["conf2-4_low_confidence"], 60)   # n_reads: BLAST candidates only
+
+    def test_unmapped_outside_without_blast_unmapped(self):
+        charon, unc = uncalled_tables()
+        unmapped = unc["map_state"] == "unmapped"
+        unc.loc[unmapped, "blast_sampled"] = False
+        unc.loc[unmapped, "blast_searched"] = False
+        ctx = cs.uncalled_context(unc, charon)
+        self.assertEqual(ctx["populations"], {"conf2-4_low_confidence": 2})       # l0, l1 (human alignment)
+        self.assertEqual(ctx["outside"], {"conf2-4_low_confidence": 3, "conf0-2_guard": 4})
+        rows = pd.DataFrame(cs.uncalled_estimates(ctx, "S", 1e6))
+        r = rows[(rows["level"] == "reason") & (rows["category"] == "possible_human")].set_index("uncalled_reason")
+        self.assertEqual(r.loc["all", "not_in_blast_population"], 7)
+
+    def test_failing_filter_left_out(self):
+        charon, unc = uncalled_tables()
+        unc.loc[unc["read_id"] == "l4", "passes_filter"] = False
+        ctx = cs.uncalled_context(unc, charon)
+        self.assertEqual(ctx["populations"]["conf2-4_low_confidence"], 4)
+
+    def test_own_stratum_column(self):
+        charon, unc = uncalled_tables()
+        unc["uncalled_stratum"] = "x"
+        ctx = cs.uncalled_context(unc, charon)
+        self.assertEqual(set(ctx["sample"]["stratum"]), {"x"})
+
+    def test_pool_estimates_groups(self):
+        rows = [{"sample": s, "level": "reason", "stratum": "all", "uncalled_reason": "all", "category": "c",
+                 "population": 10, "n_sampled_assessed": 2, "estimate": e, "lo": 0, "hi": 9, "unestimated": 0,
+                 "n_input_reads": 1e6} for s, e in (("a", 1), ("b", 2))]
+        p = pd.DataFrame(cs.pool_estimates(rows, {"a": "g1", "b": "g2"}, ["level", "stratum", "uncalled_reason",
+                                                                           "category"])).set_index("sample")
+        self.assertEqual(p.loc["all", "estimate"], 3)
+        self.assertEqual(p.loc["g2", "estimate"], 2)
+
+
+class TestScoresVsCategories(unittest.TestCase):
+    def test_scores_by_category(self):
+        df = pd.DataFrame({"sample": ["a", "a", "b"], "category": ["strong_human", "weak_human", "strong_human"],
+                           **{f: [1.0, 3.0, 5.0] for f in pc.SCORE_FIELDS}})
+        out = cs.scores_by_category({"charon_kept": df}, {"a": "g"})
+        r = out[(out["sample"] == "all") & (out["score"] == "confidence")].set_index("category")
+        self.assertEqual(r.loc["strong_human", "n"], 2)
+        self.assertEqual(r.loc["strong_human", "median"], 3.0)
+        self.assertEqual(r.loc["possible_human", "n"], 3)
+        self.assertEqual(r.loc["not_assessed", "n"], 0)
+        self.assertIn("g", set(out["sample"]))
+
+    def test_comparator_calls(self):
+        df = pd.DataFrame({"sample": "a", "method": "deacon", "category": ["strong_human"] * 4,
+                           "charon_call_reason": ["uncalled_low_confidence"] * 3 + ["human"],
+                           **{f: 1.0 for f in pc.SCORE_FIELDS}})
+        out = cs.comparator_calls(df, {}).set_index(["sample", "category", "charon_call"])
+        self.assertEqual(out.loc[("all", "strong_human", "uncalled_low_confidence"), "n_reads"], 3)
+        self.assertAlmostEqual(out.loc[("a", "strong_human", "human"), "fraction"], 0.25)
+        self.assertEqual(out.loc[("a", "strong_human", "missing"), "n_reads"], 0)
+
+    def test_calibration(self):
+        kept = pd.DataFrame({"sample": "a", "category": ["strong_human", "strong_non_human", "strong_non_human",
+                                                         "not_assessed"], "confidence": [8, 8, 40, 40]})
+        charon, unc = uncalled_tables()
+        ctx = cs.uncalled_context(unc, charon)
+        out = cs.calibration(kept, {"a": ctx}, None, [10, 30], {})
+        k = out[out["population"] == "charon_kept"].set_index(["confidence_bin", "category"])
+        self.assertAlmostEqual(k.loc[("conf0-10", "strong_human"), "fraction"], 0.5)
+        self.assertEqual(k.loc[("conf30+", "strong_non_human"), "n_bin"], 1)      # not assessed left out
+        u = out[out["population"] == "charon_uncalled_weighted"].set_index(["confidence_bin", "category"])
+        # weights: low confidence stratum 5/3 per read, guard 4/1: strong human 2*5/3 of 5 + 4
+        self.assertAlmostEqual(u.loc[("conf0-10", "strong_human"), "fraction"], (10 / 3) / 9)
+
+
+class TestMatchedRecall(unittest.TestCase):
+    def hall(self):
+        rows = [charon_row("m1", "microbial", 20), charon_row("m2", "microbial", 8), charon_row("m3", "uncalled", 4),
+                charon_row("m4", "uncalled", 1, compression=0.1, mu=0.1), charon_row("h1", "human", 30, p_micro=0.1),
+                charon_row("h2", "uncalled", 5)]
+        truth = pd.Series({"m1": "microbial", "m2": "microbial", "m3": "microbial", "m4": "microbial",
+                           "h1": "human", "h2": "human"})
+        return cs.charon_table(pd.DataFrame(rows)), truth
+
+    def test_hall_curve(self):
+        charon, truth = self.hall()
+        c = pd.DataFrame(cs.hall_curve(charon, truth, [0, 4, 7, 10], 7)).set_index("threshold")
+        self.assertAlmostEqual(c.loc[7, "recall"], 0.5)
+        self.assertAlmostEqual(c.loc[10, "recall"], 0.25)
+        self.assertAlmostEqual(c.loc[4, "recall"], 0.75)
+        self.assertEqual(c.loc[4, "human_released"], 1)    # h2, uncalled conf 5, microbial side
+        self.assertAlmostEqual(c.loc[0, "recall"], 0.75)   # the guard read stays held back
+
+    def test_comparator_recall_with_filter(self):
+        calls = pd.DataFrame({"read_id": ["m1", "m2", "m3", "h1"], "status": "C",
+                              "classification": ["microbial", "microbial", "human", "microbial"],
+                              "passes_filter": [True, False, True, True]})
+        truth = pd.Series({"m1": "microbial", "m2": "microbial", "m3": "microbial", "m4": "microbial",
+                           "h1": "human"})
+        r = cs.comparator_recall(calls, truth)
+        self.assertAlmostEqual(r["recall"], 0.25)
+        self.assertEqual(r["human_released"], 1)
+        self.assertAlmostEqual(cs.comparator_recall(calls, truth, apply_filter=False)["recall"], 0.5)
+
+    def test_matched_threshold(self):
+        curve = pd.DataFrame({"threshold": [0, 4, 7, 10], "recall": [0.75, 0.75, 0.5, 0.25]})
+        self.assertEqual(cs.matched_threshold(curve, 0.5), (7, True))
+        self.assertEqual(cs.matched_threshold(curve, 0.6), (4, True))
+        self.assertEqual(cs.matched_threshold(curve, 0.9), (0, False))
+
+    def test_hprc_curve_exact_and_estimated(self):
+        charon, unc = uncalled_tables()
+        ctx = cs.uncalled_context(unc, charon)
+        kept = pd.DataFrame({"category": ["strong_human", "strong_non_human"], "confidence": [8, 20]})
+        rows = pd.DataFrame(cs.hprc_curve_sample(kept, ctx, [2, 7, 10], 7)).set_index(["threshold", "category"])
+        self.assertEqual(rows.loc[(7, "confirmed_human"), "estimate"], 1)
+        self.assertEqual(rows.loc[(10, "confirmed_human"), "estimate"], 0)
+        # at 2 the low-confidence uncalled stratum (conf 3) is released: 5 * 2/3 strong human estimated
+        self.assertAlmostEqual(rows.loc[(2, "confirmed_human"), "estimate"], 1 + 10 / 3)
+        self.assertAlmostEqual(rows.loc[(2, "strong_non_human"), "estimate"], 1 + 1)   # the exact non-human read
+        self.assertTrue(rows.loc[(2, "confirmed_human"), "uncalled_estimated"])
+        self.assertFalse(rows.loc[(7, "confirmed_human"), "uncalled_estimated"])
+
+    def test_matched_table(self):
+        curves = {"H": pd.DataFrame({"threshold": [4.0, 7.0], "recall": [0.8, 0.5], "is_default": [False, True]})}
+        comp = {("H", "deacon"): {"recall": 0.7, "recall_lo": 0.6, "recall_hi": 0.8}}
+        hprc = pd.DataFrame([{"sample": "all", "threshold": t, "category": c, "estimate_per_million": v,
+                              "lo_per_million": v, "hi_per_million": v}
+                             for t, v in ((4.0, 3.0), (7.0, 1.0)) for c in ("possible_human", "confirmed_human")])
+        leaks = pd.DataFrame([{"sample": "all", "method": "deacon", "category": c, "per_million": 9.0,
+                               "per_million_lo": 8.0, "per_million_hi": 10.0}
+                              for c in ("possible_human", "confirmed_human")])
+        t = cs.matched_table(curves, comp, hprc, leaks, 7.0).iloc[0]
+        self.assertEqual(t["matched_threshold"], 4.0)
+        self.assertEqual(t["charon_matched_possible_human_per_million"], 3.0)
+        self.assertEqual(t["charon_default_possible_human_per_million"], 1.0)
+        self.assertEqual(t["comparator_possible_human_per_million"], 9.0)
+
+
+class TestHallFate(unittest.TestCase):
+    def test_fates(self):
+        calls = pd.DataFrame({"read_id": ["a", "b", "c", "d", "e"], "status": ["C", "U", "F", "C", "C"],
+                              "classification": ["microbial", "", "", "human", "microbial"],
+                              "read_length": [1000, 1000, 50, 1000, 100], "read_mean_q": [12, 12, 3, 12, 12],
+                              "passes_filter": [True, True, False, True, False]})
+        ids = pd.Index(["a", "b", "c", "d", "e", "z"])
+        f = hf.method_fates(calls, ids)
+        self.assertEqual(list(f["fate"]), ["released", "uncalled", "filtered", "called_human", "filtered", "missing"])
+        self.assertEqual(hf.method_fates(calls, ids, apply_filter=False)["fate"]["e"], "released")
+        truth = pd.Series("microbial", index=ids)
+        rows = pd.DataFrame(hf.fate_rows(f, truth, {"method": "m"})).set_index(["truth_class", "fate"])
+        self.assertEqual(rows.loc[("microbial", "filtered"), "n_reads"], 2)
+        self.assertAlmostEqual(rows.loc[("microbial", "released"), "fraction"], 1 / 6)
+
+    def test_by_band(self):
+        f = pc.add_bands(pd.DataFrame({"fate": ["released", "filtered"], "read_length": [1000, 1000],
+                                       "read_mean_q": [12, 5]}, index=["a", "b"]))
+        rows = pd.DataFrame(hf.fate_rows(f, pd.Series("microbial", index=f.index), {},
+                                         {"quality": "quality_band"}))
+        q = rows[(rows["band_type"] == "quality") & (rows["truth_class"] == "microbial")].set_index(["band", "fate"])
+        self.assertEqual(q.loc[("q0-7", "filtered"), "n_reads"], 1)
+        self.assertEqual(q.loc[("q10+", "released"), "n_reads"], 1)
+
+
+def categorised(rows):
+    df = fc.assign_categories(pd.DataFrame(rows))
+    return df[fc.kept(df)]
+
+
+class TestLeakReferences(unittest.TestCase):
+    def test_references(self):
+        a = categorised([kept_read("r1", "strong", nonhuman_bitscore=100, nonhuman_acc="NZ_1", nonhuman_name="E. coli",
+                                   nonhuman_taxid=562),
+                         kept_read("r2", "strong"), kept_read("r3", "weak", nonhuman_bitscore=50,
+                                                              nonhuman_acc="NZ_2", nonhuman_name="", nonhuman_taxid=1),
+                         kept_read("r4", "nonhuman")])
+        b = categorised([kept_read("r1", "strong", nonhuman_bitscore=100, nonhuman_acc="NZ_1",
+                                   nonhuman_name="E. coli", nonhuman_taxid=562)])
+        reads = lr.leaked_with_refs("S", {"x": a, "y": b})
+        self.assertEqual(set(reads["read_id"]), {"r1", "r2", "r3"})
+        r1 = reads[reads["read_id"] == "r1"].iloc[0]
+        self.assertTrue(r1["leaked_by_all"])
+        self.assertEqual(reads.set_index(["method", "read_id"]).loc[("x", "r2"), "nonhuman_acc"], lr.NO_HIT)
+        self.assertEqual(reads.set_index(["method", "read_id"]).loc[("x", "r3"), "nonhuman_name"], "unknown")
+        out = lr.reference_counts(reads, {})
+        c = out[(out["method"] == "any") & (out["category_set"] == "confirmed_human")
+                & (out["level"] == "accession")].set_index("reference")
+        self.assertEqual(c.loc["NZ_1", "n_reads"], 1)
+        self.assertEqual(c.loc["NZ_1", "n_leaked_by_all_methods"], 1)
+        self.assertAlmostEqual(c.loc[lr.NO_HIT, "fraction"], 0.5)
+        p = out[(out["method"] == "x") & (out["category_set"] == "possible_human") & (out["level"] == "name")]
+        self.assertEqual(p["n_reads"].sum(), 3)
+
+
+class TestAnnotationEnrichment(unittest.TestCase):
+    def test_classify(self):
+        self.assertEqual(ae.classify("Satellite/centr"), "satellite")
+        self.assertEqual(ae.classify("hsat2"), "satellite")
+        self.assertEqual(ae.classify("Simple_repeat"), "simple_repeat")
+        self.assertEqual(ae.classify("(CAG)n"), "simple_repeat")
+        self.assertEqual(ae.classify("LINE/L1"), "other_repeat")
+        self.assertEqual(ae.classify(""), "unique")
+        self.assertEqual(ae.classify(np.nan), "unique")
+
+    def test_pipeline_background_file(self):
+        with tempfile.TemporaryDirectory() as d:
+            os.makedirs(os.path.join(d, "annotation"))
+            pd.DataFrame({"class": ae.CLASSES, "bases": [1, 2, 3, 4], "fraction": [.1, .2, .3, .4]}).to_csv(
+                os.path.join(d, "annotation", "annotation_background.tsv"), sep="\t", index=False)
+            bg_ = ae.load_background(SimpleNamespace(outdir=d, background_tsv=None, annotation_bed=None,
+                                                     genome_fai=None))
+        self.assertEqual(bg_, {"satellite": 1, "simple_repeat": 2, "other_repeat": 3, "unique": 4})
+
+    def test_background_priority(self):
+        bed = pd.DataFrame({"chrom": "c", "start": [0, 10, 50], "end": [30, 20, 60],
+                            "class": ["other_repeat", "satellite", "simple_repeat"]})
+        bg_ = ae.background_from_bed(bed, {"c": 100, "d": 10})
+        self.assertEqual(bg_, {"satellite": 10, "simple_repeat": 10, "other_repeat": 20, "unique": 70})
+
+    def test_enrichment(self):
+        rows = [kept_read("a", "strong", annot_class="satellite"),
+                kept_read("b", "strong", annot_class="unique"),
+                kept_read("c", "weak", annot_class="other_repeat"),
+                kept_read("d", "cannot", annot_class=""),
+                kept_read("e", "nonhuman", annot_class=""),
+                kept_read("f", "weak", annot_class="")]
+        reads = ae.class_reads("S", {"m": categorised(rows)})
+        self.assertEqual(dict(zip(reads["read_id"], reads["annotation_class"])),
+                         {"a": "satellite", "b": "unique", "c": "other_repeat", "d": "t2t_unmapped",
+                          "f": "unannotated"})
+        bgd = {"satellite": 10, "simple_repeat": 10, "other_repeat": 30, "unique": 50}
+        out = ae.enrichment(reads, bgd, {})
+        r = out[(out["method"] == "m") & (out["category"] == "possible_human")].set_index("annotation_class")
+        self.assertAlmostEqual(r.loc["satellite", "fraction"], 1 / 3)
+        self.assertAlmostEqual(r.loc["satellite", "enrichment"], (1 / 3) / 0.1)
+        self.assertAlmostEqual(r.loc["t2t_unmapped", "fraction"], 1 / 5)
+        self.assertEqual(r.loc["unannotated", "n_reads"], 1)
+        self.assertTrue(np.isnan(r.loc["t2t_unmapped", "enrichment"]))
+        c = out[(out["method"] == "m") & (out["category"] == "confirmed_human")].set_index("annotation_class")
+        self.assertEqual(c.loc["unique", "n_reads"], 1)
+
+
+class TestIdentifyingContent(unittest.TestCase):
+    def sites(self):
+        return pd.DataFrame({"read_id": ["a", "b"], "kept_by": ["m", "m"], "donor_hap": ["hap1", "hap2"],
+                             "n_compared_t2t": [480, 290], "n_ref_diff_t2t": [5, 2], "n_donor_sites_t2t": [2, 1],
+                             "donor_sites_t2t": ["chr1:10:A>G;chr1:30:G>T", "chr1:10:A>G"],
+                             "n_compared_grch38": [480, 290], "n_ref_diff_grch38": [5, 2],
+                             "n_donor_sites_grch38": [2, 1],
+                             "donor_sites_grch38": ["GRCh38#0#chr1:1:A>G;chr1:2:C>T", "chr1:1:A>G"]})
+
+    def variants(self):
+        return {"chr1:1:A>G": 0.001, "chr1:9:G>A": 0.5}
+
+    def test_parse_and_sites(self):
+        self.assertEqual(ic.parse_sites("GRCh38#0#chr1:5:a>g;;chrX:7:C>T"), ["chr1:5:A>G", "chrX:7:C>T"])
+        self.assertEqual(ic.parse_sites(np.nan), [])
+        s = ic.site_summary(self.sites())
+        self.assertEqual(s.loc["a", "donor_sites"], 2)
+        self.assertEqual(s.loc["a", "donor_site_keys"], {"chr1:10:A>G", "chr1:30:G>T"})
+        self.assertEqual(ic.site_summary(self.sites(), "grch38").loc["a", "donor_site_keys"],
+                         {"chr1:1:A>G", "chr1:2:C>T"})
+
+    def test_donor_variants_file(self):
+        with tempfile.TemporaryDirectory() as d:
+            with open(os.path.join(d, "S.tsv"), "w") as f:
+                f.write("GRCh38#0#chr1\t1\tA\tG\t0|1\t0.001\nchr1\t3\tAT\tA\t0|1\t0.2\n"
+                        "chr1\t4\tG\tA\t0|0\t0.3\nchr1\t9\tG\tA\t1|1\t.\n")
+            v = ic.load_donor_variants(d, "S")
+        self.assertEqual(set(v), {"chr1:1:A>G", "chr1:9:G>A"})      # indel and 0|0 dropped
+        self.assertTrue(np.isnan(v["chr1:9:G>A"]))
+
+    def test_vcf(self):
+        v = ic.vcf_summary(self.sites(), self.variants())
+        self.assertEqual(v.loc["a", "n_vcf_variants_carried"], 1)
+        self.assertEqual(v.loc["a", "n_grch38_sites_not_in_vcf"], 1)
+        self.assertEqual(v.loc["a", "variant_keys"], [("chr1:1:A>G", "rare")])
+        self.assertEqual(ic.af_bin(0.02), "low_frequency")
+        self.assertEqual(ic.af_bin(np.nan), "unknown_af")
+
+    def test_per_sample_and_pool(self):
+        tables = {"m": categorised([kept_read("a", "strong", read_length=500, read_mean_q=8.5),
+                                    kept_read("b", "weak", read_length=300, read_mean_q=12),
+                                    kept_read("c", "nonhuman")]),
+                  "n": categorised([kept_read("a", "strong", read_length=500, read_mean_q=8.5)])}
+        reads = ic.attach(ic.leaked("S", tables, [7, 8, 9, 10], [140]), self.sites(), self.variants())
+        per = pd.DataFrame(ic.per_sample_rows(reads))
+        r = per[(per["band_type"] == "all") & (per["category_set"] == "possible_human")].set_index("method")
+        self.assertEqual(r.loc["m", "n_reads"], 2)
+        self.assertEqual(r.loc["m", "human_bases"], 800)
+        self.assertEqual(r.loc["m", "bases_compared"], 770)
+        self.assertEqual(r.loc["m", "donor_sites"], 3)
+        self.assertEqual(r.loc["m", "distinct_donor_sites"], 2)        # chr1:10 is in both reads
+        self.assertEqual(r.loc["m", "distinct_variants_carried"], 1)
+        self.assertEqual(r.loc["m", "distinct_variants_rare"], 1)
+        self.assertEqual(r.loc["m", "n_reads_carrying_vcf_variant"], 2)
+        self.assertEqual(r.loc["any", "n_reads"], 2)
+        q = per[(per["band_type"] == "quality") & (per["method"] == "m")
+                & (per["category_set"] == "possible_human")].set_index("band")
+        self.assertEqual(q.loc["q8-9", "distinct_donor_sites"], 2)
+        pooled = ic.pool(per.assign(sample="S"), {"S": "first_1"})
+        self.assertEqual(set(pooled["group"]), {"all", "first_1"})
+
+    def test_no_site_data(self):
+        tables = {"m": categorised([kept_read("a", "strong")])}
+        reads = ic.attach(ic.leaked("S", tables, [7], [140]), None, None)
+        row = ic.summarise(reads)
+        self.assertEqual(row["n_reads"], 1)
+        self.assertTrue(np.isnan(row["distinct_donor_sites"]))
+        self.assertTrue(np.isnan(row["distinct_variants_carried"]))
+
+
+class TestCommandLine(unittest.TestCase):
+    """The scripts end to end on a made-up two-sample HPRC folder and a one-sample Hall folder."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        d = self.tmp.name
+        self.hprc, self.hall = os.path.join(d, "hprc"), os.path.join(d, "hall")
+        for s in ("S1", "S2"):
+            charon, unc = uncalled_tables()
+            raw = pd.DataFrame([charon_row(f"l{i}", "uncalled", 3) for i in range(6)]
+                               + [charon_row(f"g{i}", "uncalled", 1, compression=0.1, mu=0.1) for i in range(4)]
+                               + [charon_row("m", "microbial", 20), charon_row("k", "microbial", 8),
+                                  charon_row("x", "human", 20, p_micro=0.1)])
+            write(raw, f"{self.hprc}/{s}/{s}_charon_scores.csv.gz")
+            write(unc, f"{self.hprc}/{s}/{s}_charon_uncalled.csv.gz")
+            write(pd.DataFrame([kept_read("m", "nonhuman", annot_class=""),
+                                kept_read("k", "strong", annot_class="satellite", nonhuman_bitscore=100,
+                                          nonhuman_acc="NZ_1", nonhuman_name="E. coli", nonhuman_taxid=562)]),
+                  f"{self.hprc}/{s}/{s}_charon_leaks.csv.gz")
+            write(pd.DataFrame([kept_read("l0", "strong", annot_class="unique"), kept_read("x", "weak"),
+                                kept_read("k", "strong", nonhuman_bitscore=100, nonhuman_acc="NZ_1",
+                                          nonhuman_name="E. coli", nonhuman_taxid=562)]),
+                  f"{self.hprc}/{s}/{s}_deacon_leaks.csv.gz")
+            for m in ("charon", "deacon"):
+                write(pd.DataFrame({"read_id": raw["read_id"], "status": raw["status"],
+                                    "classification": raw["classification"], "read_length": 1000,
+                                    "read_mean_q": 12.0, "passes_filter": True}),
+                      f"{self.hprc}/{s}/{s}_{m}_calls.csv.gz")
+            write(pd.DataFrame({"read_id": ["k"], "sample_id": s, "kept_by": "charon,deacon", "donor_hap": "hap1",
+                                "n_compared_t2t": [900], "n_ref_diff_t2t": [3], "n_donor_sites_t2t": [1],
+                                "donor_sites_t2t": ["chr1:5:A>G"], "n_compared_grch38": [900],
+                                "n_ref_diff_grch38": [3], "n_donor_sites_grch38": [1],
+                                "donor_sites_grch38": ["chr1:105:A>G"]}), f"{self.hprc}/{s}/{s}_donor_sites.csv.gz")
+            os.makedirs(os.path.join(d, "variants"), exist_ok=True)
+            with open(os.path.join(d, "variants", f"{s}.tsv"), "w") as f:
+                f.write("chr1\t105\tA\tG\t0|1\t0.001\n")
+        self.variants = os.path.join(d, "variants")
+        hall = [charon_row("m1", "microbial", 20), charon_row("m2", "uncalled", 4), charon_row("h1", "human", 20,
+                                                                                               p_micro=0.1)]
+        hall = pd.DataFrame(hall)
+        write(hall, f"{self.hall}/H/H_charon_scores.csv.gz")
+        write(hall[["read_id", "status", "classification", "read_length", "read_mean_q", "passes_filter"]],
+              f"{self.hall}/H/H_charon_calls.csv.gz")
+        write(pd.DataFrame({"read_id": ["m1", "m2", "h1"], "status": "C",
+                            "classification": ["microbial", "microbial", "microbial"], "read_length": 1000,
+                            "read_mean_q": 12.0, "passes_filter": True}), f"{self.hall}/H/H_deacon_calls.csv.gz")
+        self.truth = os.path.join(d, "truth.tsv")
+        with open(self.truth, "w") as f:
+            f.write("m1\tE_coli\nm2\tE_coli\nh1\thuman\n")
+        self.results = os.path.join(d, "results")
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def run_script(self, name, *args):
+        env = dict(os.environ, PYTHONWARNINGS="error::FutureWarning")
+        p = subprocess.run([sys.executable, os.path.join(ANALYSIS, name), *args], capture_output=True, text=True,
+                           env=env)
+        self.assertEqual(p.returncode, 0, p.stderr[-3000:])
+        return p
+
+    def test_charon_scores(self):
+        out = os.path.join(self.results, "cs")
+        self.run_script("charon_scores.py", "--hprc_outdir", self.hprc, "--hall_outdir", self.hall, "--truth_tsv",
+                        self.truth, "--methods", "charon", "deacon", "--first_group_size", "1", "--thresholds", "0",
+                        "2", "7", "10", "--results", out)
+        for name in ("scores_by_category.tsv", "comparator_reads_charon_call.tsv", "score_calibration.tsv",
+                     "uncalled_categories.tsv", "hall_recall_curve.tsv", "hprc_leak_curve.tsv",
+                     "hprc_comparator_leaks.tsv", "matched_recall.tsv", "charon_scores_reads.tsv.gz"):
+            self.assertTrue(os.path.exists(os.path.join(out, name)), name)
+        m = pd.read_csv(os.path.join(out, "matched_recall.tsv"), sep="\t")
+        self.assertEqual(set(m["hprc_group"]), {"all", "first_1", "later_1"})
+        # deacon releases both microbial reads (recall 1): Charon needs threshold 2 (m2 has confidence 4)
+        self.assertEqual(m["matched_threshold"].iloc[0], 2)
+        cc = pd.read_csv(os.path.join(out, "comparator_reads_charon_call.tsv"), sep="\t")
+        r = cc[(cc["sample"] == "all") & (cc["category"] == "weak_human") & (cc["charon_call"] == "human")]
+        self.assertEqual(r["n_reads"].iloc[0], 2)
+
+    def test_five_categories_bands_groups(self):
+        out = os.path.join(self.results, "fc")
+        self.run_script("five_categories.py", "--outdir", self.hprc, "--methods", "charon", "deacon",
+                        "--first_group_size", "1", "--results", out)
+        p = pd.read_csv(os.path.join(out, "categories_pooled.tsv"), sep="\t")
+        self.assertEqual(set(p["group"]), {"all", "first_1", "later_1"})
+        b = pd.read_csv(os.path.join(out, "categories_by_band_pooled.tsv"), sep="\t")
+        self.assertEqual(set(b["band_type"]), {"quality", "length"})
+
+    def test_other_scripts(self):
+        self.run_script("hall_fate.py", "--outdir", self.hall, "--methods", "charon", "deacon", "--truth_tsv",
+                        self.truth, "--results", os.path.join(self.results, "hf"))
+        f = pd.read_csv(os.path.join(self.results, "hf", "hall_fate.tsv"), sep="\t")
+        r = f[(f["method"] == "charon") & (f["truth_class"] == "microbial")].set_index("fate")
+        self.assertEqual((r.loc["released", "n_reads"], r.loc["uncalled", "n_reads"]), (1, 1))
+        self.run_script("leak_references.py", "--outdir", self.hprc, "--methods", "charon", "deacon",
+                        "--results", os.path.join(self.results, "lr"))
+        self.run_script("annotation_enrichment.py", "--outdir", self.hprc, "--methods", "charon", "deacon",
+                        "--results", os.path.join(self.results, "ae"))
+        self.run_script("identifying_content.py", "--outdir", self.hprc, "--methods", "charon", "deacon",
+                        "--donor_variants_dir", self.variants, "--first_group_size", "1",
+                        "--results", os.path.join(self.results, "ic"))
+        ident = pd.read_csv(os.path.join(self.results, "ic", "identifying_pooled.tsv"), sep="\t")
+        r = ident[(ident["group"] == "all") & (ident["method"] == "charon") & (ident["band_type"] == "all")
+                  & (ident["category_set"] == "confirmed_human")]
+        self.assertEqual(r["distinct_donor_sites"].iloc[0], 2)   # one per sample (each its own donor), summed
+        self.assertEqual(r["distinct_variants_rare"].iloc[0], 2)

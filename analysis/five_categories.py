@@ -38,8 +38,13 @@ Outputs, in --results:
                               and bases per Gb of input. Reads passing the filter only; the filtered reads are one
                               more row, not_assessed_filtered. Also the two headline sums, possible_human (strong +
                               weak + cannot exclude) and confirmed_human (strong).
-  categories_pooled.tsv       the same per method over all samples, with 95% Wilson intervals on the rates per
-                              million and the per-sample median and range
+  categories_pooled.tsv       the same per method over all samples (group "all") and per sample group
+                              (--sample_groups or --first_group_size: the first 10 HPRC samples, on which the guard
+                              was tuned, and the later 20), with 95% Wilson intervals on the rates per million and
+                              the per-sample median and range
+  categories_by_band.tsv      per sample, method, quality band (--quality_bands) and length band (--length_bands),
+                              two separate stratifications, and category: the kept reads, passing the filter or not
+  categories_by_band_pooled.tsv  the same summed per group, with Wilson intervals (Fig. 4a)
   combinations.tsv            per sample and method, the reads in each map_state x BLAST state x rule, with the
                               category, so that any combination the rules do not expect shows as a count
   filtered_extrapolation.tsv  the reads failing the filter, per stratum: the BLAST sample's categories scaled to the
@@ -68,6 +73,8 @@ import os
 import numpy as np
 import pandas as pd
 
+from bands_groups import LENGTH_EDGES, QUALITY_EDGES, add_bands, add_group_args, band_order, group_views, \
+    load_groups
 from tables import read_table, table_path
 
 # ---------------------------------------------------------------------------------------------------------------------
@@ -473,20 +480,75 @@ def count_categories(reads, sample, method, denominators):
     return rows
 
 
-def pool(per_sample):
-    """Per method and category, summed over samples, with Wilson intervals on the rate per million reads."""
+def pool(per_sample, groups=None):
+    """Per method and category, summed over samples, with Wilson intervals on the rate per million reads; for all
+    samples (group "all") and for each sample group ({sample: group}, e.g. the first 10 and the later 20 HPRC
+    samples)."""
     rows = []
-    for (method, category), g in per_sample.groupby(["method", "category"], sort=False):
-        k, n = g["n_reads"].sum(), g["n_input_reads"].sum()
-        b, bases = g["bases"].sum(), g["input_bases"].sum()
-        lo, hi = wilson(k, n)
-        rows.append({"method": method, "category": category, "n_samples": len(g), "n_reads": int(k),
-                     "n_input_reads": n, "per_million_reads": k / n * 1e6 if n else np.nan,
-                     "per_million_lo": lo * 1e6, "per_million_hi": hi * 1e6,
-                     "bases": b, "input_bases": bases, "bases_per_gb": b / bases * 1e9 if bases else np.nan,
-                     "per_sample_median_reads": g["n_reads"].median(), "per_sample_min_reads": g["n_reads"].min(),
-                     "per_sample_max_reads": g["n_reads"].max(),
-                     "per_sample_median_per_million": g["per_million_reads"].median()})
+    for group, view in group_views(per_sample, groups or {}):
+        for (method, category), g in view.groupby(["method", "category"], sort=False):
+            k, n = g["n_reads"].sum(), g["n_input_reads"].sum()
+            b, bases = g["bases"].sum(), g["input_bases"].sum()
+            lo, hi = wilson(k, n)
+            rows.append({"group": group, "method": method, "category": category, "n_samples": len(g),
+                         "n_reads": int(k), "n_input_reads": n, "per_million_reads": k / n * 1e6 if n else np.nan,
+                         "per_million_lo": lo * 1e6, "per_million_hi": hi * 1e6,
+                         "bases": b, "input_bases": bases, "bases_per_gb": b / bases * 1e9 if bases else np.nan,
+                         "per_sample_median_reads": g["n_reads"].median(), "per_sample_min_reads": g["n_reads"].min(),
+                         "per_sample_max_reads": g["n_reads"].max(),
+                         "per_sample_median_per_million": g["per_million_reads"].median()})
+    return pd.DataFrame(rows)
+
+
+def count_by_band(reads, sample, method, denominators, quality_edges=QUALITY_EDGES, length_edges=LENGTH_EDGES):
+    """Rows of categories_by_band.tsv for one sample and method: the kept reads per quality band and per length band
+    (two separate stratifications, band_type quality / length) and category, with possible_human and
+    confirmed_human. Every kept read is counted, passing the filter or not: a filtered read outside the BLAST sample
+    is not_assessed (n_filtered_not_sampled says how many), a sampled one has its category (n_sampled), so the bands
+    below the cutoff show what the sample saw; filtered_extrapolation.tsv scales those to the strata. Rates per
+    million input reads and bases per Gb, as count_categories."""
+    banded = add_bands(reads, quality_edges, length_edges, COLUMNS["read_mean_q"], COLUMNS["read_length"])
+    length = num(banded, "read_length")
+    n_reads, bases = denominators["n_input_reads"], denominators["input_bases"]
+    rows = []
+    for band_type, col, edges, prefix in (("quality", "quality_band", quality_edges, "q"),
+                                          ("length", "length_band", length_edges, "len")):
+        for name in band_order(edges, prefix) + ["na"]:
+            in_band = banded[col] == name
+            if name == "na" and not in_band.any():
+                continue
+            b = banded[in_band]
+            groups = [(c, b["category"] == c) for c in CATEGORIES] + [
+                ("possible_human", b["category"].isin(LEAK_CATEGORIES)),
+                ("confirmed_human", b["category"] == "strong_human")]
+            for category, mask in groups:
+                k = int(mask.sum())
+                kb = float(length[in_band][mask].sum())
+                rows.append({"sample": sample, "method": method, "band_type": band_type, "band": name,
+                             "category": category, "n_reads": k, "n_band": int(in_band.sum()),
+                             "n_passing": int((mask & b["passes_filter"]).sum()),
+                             "n_sampled": int((mask & b["sampled"]).sum()),
+                             "n_filtered_not_sampled": int((mask & ~b["passes_filter"] & ~b["sampled"]).sum()),
+                             "per_million_reads": k / n_reads * 1e6 if n_reads else np.nan,
+                             "bases": kb, "bases_per_gb": kb / bases * 1e9 if bases else np.nan,
+                             "n_input_reads": n_reads, "input_bases": bases})
+    return rows
+
+
+def pool_by_band(per_sample, groups=None):
+    """categories_by_band.tsv summed over samples per group, with Wilson intervals on the rate per million."""
+    rows = []
+    for group, view in group_views(per_sample, groups or {}):
+        for key, g in view.groupby(["method", "band_type", "band", "category"], sort=False):
+            k, n = g["n_reads"].sum(), g["n_input_reads"].sum()
+            lo, hi = wilson(k, n)
+            rows.append({"group": group, **dict(zip(["method", "band_type", "band", "category"], key)),
+                         "n_samples": len(g), "n_reads": int(k), "n_sampled": int(g["n_sampled"].sum()),
+                         "n_filtered_not_sampled": int(g["n_filtered_not_sampled"].sum()), "n_input_reads": n,
+                         "per_million_reads": k / n * 1e6 if n else np.nan, "per_million_lo": lo * 1e6,
+                         "per_million_hi": hi * 1e6, "bases": g["bases"].sum(),
+                         "bases_per_gb": g["bases"].sum() / g["input_bases"].sum() * 1e9
+                         if g["input_bases"].sum() else np.nan})
     return pd.DataFrame(rows)
 
 
@@ -868,6 +930,11 @@ def main():
                        help="every read is human (HPRC), for the disagreement table")
     ap.add_argument("--truth_curated_tsv", help="read_id<TAB>label, curated labels (e.g. read2truth.ont.curated.tsv)")
     ap.add_argument("--human_labels", nargs="+", default=["human"])
+    ap.add_argument("--quality_bands", nargs="+", type=float, default=QUALITY_EDGES,
+                    help="quality band edges of categories_by_band.tsv (default 7 8 9 10)")
+    ap.add_argument("--length_bands", nargs="+", type=float, default=LENGTH_EDGES,
+                    help="length band edges of categories_by_band.tsv (default 70 140 500 1000)")
+    add_group_args(ap)
     args = ap.parse_args()
     if args.bitscore_ratio < 1:
         ap.error("--bitscore_ratio must be at least 1")
@@ -880,7 +947,8 @@ def main():
     truth_tab = load_truth(args.truth_tsv, set(args.human_labels)) if args.truth_tsv else None
     curated = load_truth(args.truth_curated_tsv, set(args.human_labels)) if args.truth_curated_tsv else None
 
-    per_sample, combos, extrap, leaked_all = [], [], [], []
+    groups = load_groups(args, samples)
+    per_sample, combos, extrap, leaked_all, by_band = [], [], [], [], []
     for sample in samples:
         tables, calls_by_method = {}, {}
         for method in args.methods:
@@ -893,7 +961,9 @@ def main():
             df = assign_categories(df, **params)
             tables[method] = df
             reads = df[kept(df)]
-            per_sample += count_categories(reads, sample, method, load_denominators(args.outdir, sample, method, calls))
+            denominators = load_denominators(args.outdir, sample, method, calls)
+            per_sample += count_categories(reads, sample, method, denominators)
+            by_band += count_by_band(reads, sample, method, denominators, args.quality_bands, args.length_bands)
             combos += combinations(reads, sample, method)
             extrap += extrapolate(reads, sample, method, load_strata(args.outdir, sample, method))
             differ = int(df["blast_tests_differ"].sum())
@@ -926,7 +996,11 @@ def main():
         raise SystemExit("no per-read tables found")
     per_sample = pd.DataFrame(per_sample)
     per_sample.to_csv(os.path.join(args.results, "categories_per_sample.tsv"), sep="\t", index=False)
-    pool(per_sample).to_csv(os.path.join(args.results, "categories_pooled.tsv"), sep="\t", index=False)
+    pool(per_sample, groups).to_csv(os.path.join(args.results, "categories_pooled.tsv"), sep="\t", index=False)
+    by_band = pd.DataFrame(by_band)
+    by_band.to_csv(os.path.join(args.results, "categories_by_band.tsv"), sep="\t", index=False)
+    pool_by_band(by_band, groups).to_csv(os.path.join(args.results, "categories_by_band_pooled.tsv"), sep="\t",
+                                         index=False)
     pd.DataFrame(combos).to_csv(os.path.join(args.results, "combinations.tsv"), sep="\t", index=False)
     pd.DataFrame(extrap).to_csv(os.path.join(args.results, "filtered_extrapolation.tsv"), sep="\t", index=False)
     if leaked_all:
