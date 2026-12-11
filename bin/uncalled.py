@@ -11,7 +11,7 @@ are mapped like the kept reads and a seeded stratified sample of them is BLASTed
           (n_uncalled: every U read in it; n_reads: the BLAST population, U reads passing the filter that are BLAST
           candidates; n_sampled, n_searched, n_failed), with the guard thresholds used.
 
-Strata and the uncalled reason: charon_scores.py.
+Strata and the uncalled reason: read_scores.py.
 
   uncalled.py strata --report S_charon.out --classifier charon --read_quals S.read_quals.tsv.gz --out S.charon_uncalled.strata.tsv
   uncalled.py table --sample S --classifier charon --report S_charon.out --sam S.charon_uncalled.microbial.sam \
@@ -24,7 +24,7 @@ import sys
 import pandas as pd
 
 import annotation_class
-import charon_scores
+import read_scores
 import evaluate
 
 
@@ -39,8 +39,8 @@ def uncalled_reads(args):
             .fillna(False).astype(bool)
     else:
         df["passes_filter"] = True
-    guard = charon_scores.guard_thresholds("", args.paired, args.guard_compression, args.guard_unique_prop)
-    df = charon_scores.add_scores(df, args.classifier, guard[0], guard[1], args.confidence_edges)
+    guard = read_scores.guard_thresholds("", args.paired, args.guard_compression, args.guard_unique_prop)
+    df = read_scores.add_scores(df, args.classifier, guard[0], guard[1], args.confidence_edges)
     return df, guard, quals is not None
 
 
@@ -75,7 +75,7 @@ def cmd_table(args):
 
     population = evaluate.blast_population(df, args.blast_unmapped, kept=pd.Series(True, index=df.index))
     rows = []
-    for name in charon_scores.uncalled_strata(args.confidence_edges):
+    for name in read_scores.uncalled_strata(args.confidence_edges):
         in_stratum = df["uncalled_stratum"] == name
         in_population = in_stratum & population
         rows.append({"sample_id": args.sample, "classifier": args.classifier, "stratum": name,
