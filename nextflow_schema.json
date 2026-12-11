@@ -96,8 +96,7 @@
                 "map_unclassified": {"type": "boolean", "default": true, "description": "Map the reads Charon leaves unclassified (with --publish_reads)."},
                 "annotation_repeatmasker": {"type": "string", "description": "T2T-CHM13 RepeatMasker annotation (.out, or BED with the class in column 4), for annot_class; a path or URL."},
                 "annotation_censat": {"type": "string", "description": "T2T-CHM13 Cen/Sat annotation (BED), for annot_class; a path or URL."},
-                "donor_assemblies": {"type": "string", "format": "file-path", "description": "CSV sample_id,hap1,hap2: each donor's two haplotype assemblies (FASTA, may be gzipped), for the donor-distinguishing sites."},
-                "grch38": {"type": "string", "description": "GRCh38 FASTA (e.g. the no-alt analysis set), for the donor-distinguishing sites in GRCh38 coordinates; a path or URL."}
+                "donor_assemblies": {"type": "string", "format": "file-path", "description": "CSV sample_id,hap1,hap2: each donor's two haplotype assemblies (FASTA, may be gzipped), for the donor-distinguishing sites (T2T-CHM13 coordinates)."}
             }
         },
         "blast": {

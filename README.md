@@ -97,7 +97,7 @@ Main options:
 | `--uncalled_confidence_edges` | `2,4,7` | Charon confidence band edges (`confidence_band`, the uncalled strata) |
 | `--charon_guard_compression`, `--charon_guard_unique_prop` | from `--charon_args`, else Charon's | Charon's low-complexity guard thresholds, for `uncalled_reason` |
 | `--annotation_repeatmasker`, `--annotation_censat` | unset | T2T RepeatMasker (`.out`) and Cen/Sat (BED) annotation, for `annot_class` |
-| `--donor_assemblies`, `--grch38` | unset | CSV `sample_id,hap1,hap2` of donor assemblies, and GRCh38 FASTA, for the donor-distinguishing sites |
+| `--donor_assemblies` | unset | CSV `sample_id,hap1,hap2` of donor assemblies, for the donor-distinguishing sites (T2T coordinates) |
 | `--max_cpus`, `--max_memory` | `16`, `128.GB` | caps for any one task; `-profile local` suits a laptop |
 
 `nextflow run main.nf --help` lists every parameter (from `nextflow_schema.json`). Parameters are checked against it

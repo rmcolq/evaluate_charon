@@ -302,11 +302,13 @@ With `--donor_assemblies` (CSV `sample_id,hap1,hap2`: each donor's two haplotype
 samples not listed are skipped) the reads a method may release are compared with their donor's genome
 (`bin/donor_sites.py`). The reads are every method's BLAST candidates in the sample (kept, with a human or `both`
 alignment, or none with `--blast_unmapped`), each once. They are aligned with minimap2 (`--cs`, primary only) to T2T
-(the mapping index), to each haplotype and, with `--grch38`, to GRCh38. The donor alignment is the primary alignment to
+(the mapping index) and to each haplotype. The donor alignment is the primary alignment to
 the haplotype with the higher alignment score. With the read's own bases as the common frame, a **donor-distinguishing
 site** is a read base that is a substitution against the reference (read != reference) and a match against the donor
 (read == donor). A sequencing error differs from both and is not counted; indels are left out, as most nanopore errors
-are indels. `<sample>/<sample>_donor_sites.parquet`, one row per read:
+are indels. The sites are in T2T-CHM13 coordinates only; the population context (the donor's HPRC CHM13 graph-VCF
+variants and their allele frequencies) is joined afterwards by `analysis/identifying_content.py`.
+`<sample>/<sample>_donor_sites.parquet`, one row per read:
 
 | Column | Meaning |
 | --- | --- |
@@ -316,11 +318,9 @@ are indels. `<sample>/<sample>_donor_sites.parquet`, one row per read:
 | `donor_hap`, `donor_aln_identity` | the haplotype aligned to (`hap1`/`hap2`) and its identity |
 | `n_compared_t2t`, `n_ref_diff_t2t`, `n_donor_sites_t2t` | read bases aligned in both alignments; of those, substitutions against T2T; and donor-distinguishing sites |
 | `donor_sites_t2t` | the sites, `chr:pos:ref>alt;...` (1-based reference coordinate, reference base, read base, on the reference's forward strand) |
-| `*_grch38` | the same against GRCh38 (with `--grch38`), for the GRCh38 graph-VCF lookup |
 
 For read pairs the counts of both mates are summed under the pair id. The SAM files are in `<sample>/mapped/` as
-`<sample>.{t2t,hap1,hap2,grch38}.donor.sam`. GRCh38's minimap2 index is built once into `<store_dir>/minimap2/`; each
-haplotype is indexed on the fly (a few minutes and ~10-15 GB per haplotype for nanopore).
+`<sample>.{t2t,hap1,hap2}.donor.sam`. Each haplotype is indexed on the fly (a few minutes and ~10-15 GB per haplotype for nanopore).
 
 ### Reads kept for a closer look
 
