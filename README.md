@@ -83,7 +83,8 @@ Main options:
 | --- | --- | --- |
 | `--charon`, `--deacon`, `--deacon_sensitive`, `--nohuman`, `--charon_host_only` | `false` | the tools to compare |
 | `--nohuman_r2` | `false` | nohuman again with its HPRC release 2 index, as the method `nohuman_r2` (donor-in-index test) |
-| `--nohuman_db_version`, `--nohuman_r2_db_version` | `HPRC.r1`, `HPRC.r2` | nohuman index versions of `nohuman` and `nohuman_r2` |
+| `--nohuman_db_version`, `--nohuman_r2_db_version` | `HPRC.r1`, `HPRC.r2` | nohuman index versions of `nohuman` and `nohuman_r2`, each downloaded the first time it is needed into `<store_dir>/nohuman/<version>/` and reused |
+| `--nohuman_index`, `--nohuman_r2_index` | unset | an existing nohuman database to use instead (a path), which skips the download |
 | `--read_type` | `ont` | `ont` or `illumina` (pairs are always mapped as short reads) |
 | `--charon_args` | | extra options for `charon dehost`, e.g. `"--confidence 10"` |
 | `--evaluate_host`, `--evaluate_microbial` | `false` | map the host and microbial calls to find mistakes |
@@ -91,12 +92,12 @@ Main options:
 | `--max_concurrent_samples` | `1` | samples in flight at once, to limit disk use. The per-step task limits follow it (one task per sample for BAM conversion, staging and nohuman; two for Charon and deacon, which run twice per sample), so give it on the command line (or in `-params-file`), not in a `-c` config, which is read too late to change them. Memory still decides which tasks start |
 | `--blast_threads` | `16` | threads for each local BLAST task; at most `--max_cpus`, so raise both on a large machine |
 | `--min_eval_qual`, `--min_eval_length` | `7`, `140` | the evaluation filter: the reads passing these are BLAST searched, and the summary also gives leak rates on them, the same reads for every method (see [docs/details.md](docs/details.md)) |
-| `--blast_filtered_per_stratum` | `0` | filtered reads BLAST searched per stratum (quality band x length band), sample and method, a seeded random sample |
-| `--blast_uncalled_per_stratum` | `0` | Charon's uncalled reads BLAST searched per stratum (confidence band x uncalled reason), sample and method, a seeded random sample |
+| `--blast_filtered_per_stratum` | `100` | filtered reads BLAST searched per stratum (quality band x length band), sample and method, a seeded random sample: at most 800 per sample and method (0: none) |
+| `--blast_uncalled_per_stratum` | `100` | Charon's uncalled reads BLAST searched per stratum (confidence band x uncalled reason), sample and method, a seeded random sample: at most 800 per sample and method (0: none) |
 | `--uncalled_confidence_edges` | `2,4,7` | Charon confidence band edges (`confidence_band`, the uncalled strata) |
 | `--charon_guard_compression`, `--charon_guard_unique_prop` | from `--charon_args`, else Charon's | Charon's low-complexity guard thresholds, for `uncalled_reason` |
 | `--annotation_repeatmasker`, `--annotation_censat` | unset | T2T RepeatMasker (`.out`) and Cen/Sat (BED) annotation, for `annot_class` |
-| `--donor_assemblies`, `--grch38` | unset | CSV `sample_id,hap1,hap2` of donor assemblies, and GRCh38 FASTA, for the donor-distinguishing sites |
+| `--donor_assemblies` | unset | CSV `sample_id,hap1,hap2` of donor assemblies, for the donor-distinguishing sites (T2T coordinates) |
 | `--max_cpus`, `--max_memory` | `16`, `128.GB` | caps for any one task; `-profile local` suits a laptop |
 
 `nextflow run main.nf --help` lists every parameter (from `nextflow_schema.json`). Parameters are checked against it

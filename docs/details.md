@@ -193,13 +193,13 @@ or Charon's `F` status (`bin/blast_scope.py`, used by `pool_blast_queries.py` an
   non-human alignments (`map_state` `both`) is searched.
 - **Passing reads** (`passes_filter`: mean quality at least `--min_eval_qual`, default 7, and length at least
   `--min_eval_length`, default 140) are all searched.
-- **Filtered reads** are searched only as a stratified random sample: `--blast_filtered_per_stratum` reads (default 0,
-  none) per sample, method and stratum. The strata are a cross of quality bands (`q0-4`, `q4-7`, `q7+`) and length bands
+- **Filtered reads** are searched only as a stratified random sample: `--blast_filtered_per_stratum` reads (default
+  100; 0 for none) per sample, method and stratum, so at most 800 per sample and method. The strata are a cross of quality bands (`q0-4`, `q4-7`, `q7+`) and length bands
   (`len0-70`, `len70-140`, `len140+`), less the passing cell (`q7+_len140+`): 8 strata. The band edges follow the
   cutoffs (with `--min_eval_qual 10` the quality bands are `q0-4`, `q4-10`, `q10+`). A stratum's sample is the reads
   with the lowest SHA-1 of `<--shuffle_seed><TAB><sample><TAB><read id>`: a uniform random sample, the same every run,
   and a read sampled for one method is sampled for every method whose stratum holds it, so the cache serves them all.
-  The paper runs need a number per stratum, chosen from the BLAST budget.
+  The default, 100, is the paper runs' number.
 
 The stratum sizes, for extrapolating from the sample to every filtered read, are in `<sample>_<method>_strata.csv`
 (`stratum`, `n_reads` the candidates in it, `n_sampled`, `n_searched`, `n_failed`; the stratum `pass` is the passing
@@ -269,8 +269,8 @@ like the kept reads: all of them mapped with the kept reads' settings (`<sample>
 and a seeded stratified sample of them BLASTed through the same pooled, cached search, as the label `<method>_uncalled`.
 The strata are `uncalled_stratum` = `<confidence_band>_<uncalled_reason>` (8 with the defaults), among the U reads
 passing the evaluation filter that are BLAST candidates (a human or `both` alignment, or none with `--blast_unmapped`;
-non-human-only reads are not searched). `--blast_uncalled_per_stratum` reads (default 0, none) are sampled per sample,
-method and stratum, by the same seeded hash as the filtered reads' sample. The result is
+non-human-only reads are not searched). `--blast_uncalled_per_stratum` reads (default 100, so at most 800 per sample
+and Charon method; 0 for none) are sampled per sample, method and stratum, by the same seeded hash as the filtered reads' sample. The result is
 `<sample>_<method>_uncalled.parquet`: one row per U read, with the scores table's columns, `uncalled_stratum` and the
 per-read mapping and BLAST columns of the leak tables (`blast_sampled` and `blast_stratum` mark the sample), and
 `<sample>_<method>_uncalled_strata.csv`: `n_uncalled` (every U read in the stratum), `n_reads` (the BLAST population),
@@ -302,11 +302,13 @@ With `--donor_assemblies` (CSV `sample_id,hap1,hap2`: each donor's two haplotype
 samples not listed are skipped) the reads a method may release are compared with their donor's genome
 (`bin/donor_sites.py`). The reads are every method's BLAST candidates in the sample (kept, with a human or `both`
 alignment, or none with `--blast_unmapped`), each once. They are aligned with minimap2 (`--cs`, primary only) to T2T
-(the mapping index), to each haplotype and, with `--grch38`, to GRCh38. The donor alignment is the primary alignment to
+(the mapping index) and to each haplotype. The donor alignment is the primary alignment to
 the haplotype with the higher alignment score. With the read's own bases as the common frame, a **donor-distinguishing
 site** is a read base that is a substitution against the reference (read != reference) and a match against the donor
 (read == donor). A sequencing error differs from both and is not counted; indels are left out, as most nanopore errors
-are indels. `<sample>/<sample>_donor_sites.parquet`, one row per read:
+are indels. The sites are in T2T-CHM13 coordinates only; the population context (the donor's HPRC CHM13 graph-VCF
+variants and their allele frequencies) is joined afterwards by `analysis/identifying_content.py`.
+`<sample>/<sample>_donor_sites.parquet`, one row per read:
 
 | Column | Meaning |
 | --- | --- |
@@ -316,11 +318,9 @@ are indels. `<sample>/<sample>_donor_sites.parquet`, one row per read:
 | `donor_hap`, `donor_aln_identity` | the haplotype aligned to (`hap1`/`hap2`) and its identity |
 | `n_compared_t2t`, `n_ref_diff_t2t`, `n_donor_sites_t2t` | read bases aligned in both alignments; of those, substitutions against T2T; and donor-distinguishing sites |
 | `donor_sites_t2t` | the sites, `chr:pos:ref>alt;...` (1-based reference coordinate, reference base, read base, on the reference's forward strand) |
-| `*_grch38` | the same against GRCh38 (with `--grch38`), for the GRCh38 graph-VCF lookup |
 
 For read pairs the counts of both mates are summed under the pair id. The SAM files are in `<sample>/mapped/` as
-`<sample>.{t2t,hap1,hap2,grch38}.donor.sam`. GRCh38's minimap2 index is built once into `<store_dir>/minimap2/`; each
-haplotype is indexed on the fly (a few minutes and ~10-15 GB per haplotype for nanopore).
+`<sample>.{t2t,hap1,hap2}.donor.sam`. Each haplotype is indexed on the fly (a few minutes and ~10-15 GB per haplotype for nanopore).
 
 ### Reads kept for a closer look
 
@@ -353,8 +353,12 @@ are told apart, and `analysis/resources.py` summarises them per method.
 HPRC release 1 index (`--nohuman_db_version HPRC.r1`, not nohuman's own default `HPRC.r2`): release 2 contains every one
 of the 30 HPRC evaluation donors, release 1 only a few (see the paper notes), and deacon's `panhuman-1` index is also
 built from HPRC release 1 (Year 1). `--nohuman_r2` runs nohuman again with `--nohuman_r2_db_version` (default `HPRC.r2`)
-as a separate method, `nohuman_r2`, for the donor-in-index test. Each index version is stored in
-`<store_dir>/nohuman/<version>/`. `--deacon_sensitive` runs deacon again as a
+as a separate method, `nohuman_r2`, for the donor-in-index test. Each index version is downloaded by nohuman itself
+(`nohuman --download --db-version <version>`, which checks the manifest's md5) the first time it is needed, into
+`<store_dir>/nohuman/<version>/nohuman_<version>.idx/<version>/`, and later runs with the same `--store_dir` reuse it.
+Runs select the version with `--db-version`. `--nohuman_index` / `--nohuman_r2_index` give an existing database
+instead (the Kraken2 directory itself, or a `--db` root nohuman downloaded into, whose newest installed version nohuman
+then uses), and that method downloads nothing. `--deacon_sensitive` runs deacon again as a
 separate comparator (named `deacon_sensitive` in all outputs) with its high sensitivity settings, an absolute threshold of 1 and
 no relative threshold (`-a 1 -r 0`). nohuman has no equivalent mode.
 

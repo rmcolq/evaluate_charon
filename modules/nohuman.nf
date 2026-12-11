@@ -1,8 +1,11 @@
 #!/usr/bin/env nextflow
-include { is_paired; tool_version } from '../modules/utils'
+include { is_paired; tool_version; resolve_path } from '../modules/utils'
 
-// nohuman's index of one database version (nohuman --list-db-versions: HPRC.r1, HPRC.r2), downloaded once into
-// <store_dir>/nohuman/<version>/
+// nohuman's index of one database version (nohuman --list-db-versions: HPRC.r1, HPRC.r2), fetched the first time it is
+// needed by nohuman's own download (the URL and md5 of each version are in nohuman's manifest; the md5 is checked) and
+// stored in <store_dir>/nohuman/<version>/nohuman_<version>.idx, so later runs reuse it (storeDir: the task is skipped
+// when that exists). nohuman installs a version under <--db>/<version>/, with a nohuman-db.toml naming it; runs then
+// select it with --db-version.
 process download_nohuman_index {
     label "process_single"
     storeDir { "${params.store_dir}/nohuman/${version}" }
@@ -17,12 +20,15 @@ process download_nohuman_index {
 
     script:
     """
+    # in case the container has no system certificates (as deacon's has not)
+    [ -f /opt/conda/ssl/cacert.pem ] && export SSL_CERT_FILE=/opt/conda/ssl/cacert.pem
     nohuman --download --db-version ${version} --db nohuman_${version}.idx
     """
 
     stub:
     """
-    touch nohuman_${version}.idx
+    mkdir -p nohuman_${version}.idx/${version}
+    printf 'version = "${version}"\n' > nohuman_${version}.idx/${version}/nohuman-db.toml
     """
 }
 
@@ -34,23 +40,28 @@ process run_nohuman {
     container 'community.wave.seqera.io/library/nohuman:0.5.1--69df84d3602dde50'
 
     input:
-    tuple val(unique_id), path(fastq), val(name), path(nohuman_index)
+    // db_version: the version to select inside a downloaded index ("" for an index given by path, used as it is)
+    tuple val(unique_id), path(fastq), val(name), path(nohuman_index), val(db_version)
 
     output:
     tuple val(unique_id), val(name), path("${nohuman_out(name, unique_id, 'microbial', fastq)}"), path("${nohuman_out(name, unique_id, 'human', fastq)}"), emit: classified
     tuple val("${task.process}"), val('nohuman'), eval(tool_version('nohuman --version | cut -d" " -f2')), topic: versions
 
     script:
+    def db = "--db ${nohuman_index}${db_version ? " --db-version ${db_version}" : ""}"
     """
-    nohuman --db ${nohuman_index} -t ${task.cpus} ${nohuman_output_args(name, unique_id, 'microbial', fastq)} ${fastq}
-    nohuman --human --db ${nohuman_index} -t ${task.cpus} ${nohuman_output_args(name, unique_id, 'human', fastq)} ${fastq}
+    nohuman ${db} -t ${task.cpus} ${nohuman_output_args(name, unique_id, 'microbial', fastq)} ${fastq}
+    nohuman --human ${db} -t ${task.cpus} ${nohuman_output_args(name, unique_id, 'human', fastq)} ${fastq}
     """
 
     stub:
     def suffixes = is_paired(fastq) ? ["_1", "_2"] : [""]
     def outs = ["microbial", "human"].collectMany{ category -> suffixes.collect{ s -> "${name}_${unique_id}_${category}${s}.fq.gz" } }
+    // the database options a real run would use, for checking in stub runs
+    def db = "--db ${nohuman_index}${db_version ? " --db-version ${db_version}" : ""}"
     """
     ${outs.collect{ out -> "printf '' | gzip > ${out}" }.join("\n    ")}
+    echo "${db}" > nohuman_db_args.txt
     """
 }
 
@@ -65,8 +76,10 @@ def nohuman_out(name, unique_id, category, reads) {
 }
 
 // nohuman with each index asked for: --nohuman_db_version (default HPRC.r1, the main comparison) as "nohuman", and
-// --nohuman_r2_db_version (HPRC.r2, which holds every evaluation donor) as "nohuman_r2" with --nohuman_r2. Emits
-// [id, method, kept reads, host reads].
+// --nohuman_r2_db_version (HPRC.r2, which holds every evaluation donor) as "nohuman_r2" with --nohuman_r2. Each index is
+// --nohuman_index / --nohuman_r2_index if given (an existing nohuman database: a Kraken2 directory, or a --db root that
+// nohuman downloaded into, whose newest installed version is used), else downloaded once into the store directory.
+// Emits [id, method, kept reads, host reads].
 workflow nohuman {
     take:
         fastq_ch
@@ -74,15 +87,18 @@ workflow nohuman {
     main:
         def wanted = []
         if (params.nohuman)
-            wanted << ["nohuman", params.nohuman_db_version]
+            wanted << [name: "nohuman", version: params.nohuman_db_version, path: params.nohuman_index]
         if (params.nohuman_r2)
-            wanted << ["nohuman_r2", params.nohuman_r2_db_version]
-        download_nohuman_index(channel.fromList(wanted.collect{ w -> w[1] }.unique()))
-        indexes = channel.fromList(wanted)
+            wanted << [name: "nohuman_r2", version: params.nohuman_r2_db_version, path: params.nohuman_r2_index]
+        given = channel.fromList(wanted.findAll{ w -> w.path }.collect{ w ->
+            [w.name, file(resolve_path(w.path.toString()), checkIfExists: true), ""] })
+        def to_fetch = wanted.findAll{ w -> !w.path }
+        download_nohuman_index(channel.fromList(to_fetch.collect{ w -> w.version }.unique()))
+        fetched = channel.fromList(to_fetch.collect{ w -> [w.name, w.version] })
             .combine(download_nohuman_index.out)
             .filter{ _name, version, index_version, _index -> version == index_version }
-            .map{ name, _version, _index_version, index -> [name, index] }
-        run_nohuman(fastq_ch.combine(indexes))
+            .map{ name, version, _index_version, index -> [name, index, version] }
+        run_nohuman(fastq_ch.combine(given.mix(fetched)))
 
     emit:
         run_nohuman.out.classified

@@ -3,7 +3,7 @@
 assembly and differs from the reference.
 
 Each read is aligned (minimap2 --cs, primary alignments) to the reference (T2T-CHM13), to each of the donor's two
-haplotype assemblies and, optionally, to GRCh38. The donor alignment of a read is its primary alignment to the
+haplotype assemblies. The donor alignment of a read is its primary alignment to the
 haplotype with the higher alignment score (AS; hap1 on a tie). The read's own bases are the common
 frame: a read base is a donor-distinguishing site against a reference if, in the read's primary alignment to that
 reference, it is a substitution (read base != reference base) and, in its primary alignment to the donor, it is a match
@@ -13,12 +13,12 @@ only. Bases aligned in both alignments (as matches or substitutions) are the bas
 
 Output: <out>.parquet (or .csv.gz), one row per read (pair: per mate, summed under the pair id; the sites of both mates
 are listed), with read_id, sample_id, kept_by (from --kept_by: read<TAB>method lines), read_length, read_mean_q,
-passes_filter, t2t_aln (contig name:pos), t2t_aln_identity, donor_hap (hap1/hap2), donor_aln_identity, and for each
-reference (t2t, and grch38 with --grch38_sam): n_compared_<ref>, n_ref_diff_<ref> (substitutions among the compared
-bases), n_donor_sites_<ref>, donor_sites_<ref> ("chr:pos:ref>alt;..." with the reference's 1-based coordinate and its
-base, alt the read's base, both on the reference's forward strand).
+passes_filter, t2t_aln (contig name:pos), t2t_aln_identity, donor_hap (hap1/hap2), donor_aln_identity, and
+n_compared_t2t, n_ref_diff_t2t (substitutions among the compared bases), n_donor_sites_t2t, donor_sites_t2t
+("chr:pos:ref>alt;..." with the reference's 1-based coordinate and its base, alt the read's base, both on the
+reference's forward strand).
 
-  donor_sites.py --sample S --t2t_sam S.t2t.sam --hap1_sam S.hap1.sam --hap2_sam S.hap2.sam --grch38_sam S.grch38.sam \
+  donor_sites.py --sample S --t2t_sam S.t2t.sam --hap1_sam S.hap1.sam --hap2_sam S.hap2.sam \
       --kept_by S.kept_by.tsv --read_quals S.read_quals.tsv.gz --ref_bed T2T_ref.bed --out S_donor_sites
 """
 import argparse
@@ -184,7 +184,6 @@ def main():
     parser.add_argument("--t2t_sam", required=True)
     parser.add_argument("--hap1_sam", required=True)
     parser.add_argument("--hap2_sam", required=True)
-    parser.add_argument("--grch38_sam", default=None)
     parser.add_argument("--kept_by", default=None, help="read id<TAB>method, one line per read and method")
     parser.add_argument("--read_quals", default=None)
     parser.add_argument("--ref_bed", required=True)
@@ -194,8 +193,6 @@ def main():
     args = parser.parse_args()
     names = evaluate.load_ref_bed(args.ref_bed)
     ref_sams = {"t2t": args.t2t_sam}
-    if args.grch38_sam and os.path.basename(args.grch38_sam) != "NO_FILE":
-        ref_sams["grch38"] = args.grch38_sam
     df = site_table(args.sample, ref_sams, {"hap1": args.hap1_sam, "hap2": args.hap2_sam}, names)
     if args.kept_by and os.path.getsize(args.kept_by):
         kept = pd.read_csv(args.kept_by, sep="\t", header=None, names=["read_id", "method"], dtype=str)

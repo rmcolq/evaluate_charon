@@ -129,7 +129,7 @@ process donor_reads {
     """
 }
 
-// The reads aligned (primary only, --cs) to one target: T2T (the mapping index), a donor haplotype or GRCh38
+// The reads aligned (primary only, --cs) to one target: T2T (the mapping index) or a donor haplotype
 process donor_align {
 
     label "process_medium"
@@ -153,7 +153,7 @@ process donor_align {
     """
 }
 
-// <sample>_donor_sites: donor-distinguishing sites of each read against T2T (and GRCh38)
+// <sample>_donor_sites: donor-distinguishing sites of each read against T2T
 process donor_sites_table {
 
     label "process_low"
@@ -161,7 +161,7 @@ process donor_sites_table {
     container 'community.wave.seqera.io/library/simplesam_numpy_pandas_pip_taxoniq:3af1649bdaf86fca'
 
     input:
-    tuple val(unique_id), path(kept_by), path(t2t_sam), path(hap1_sam), path(hap2_sam), path(grch38_sam), path(read_quals)
+    tuple val(unique_id), path(kept_by), path(t2t_sam), path(hap1_sam), path(hap2_sam), path(read_quals)
     path(ref_bed)
 
     output:
@@ -169,8 +169,7 @@ process donor_sites_table {
 
     script:
     """
-    donor_sites.py --sample ${unique_id} --t2t_sam ${t2t_sam} --hap1_sam ${hap1_sam} --hap2_sam ${hap2_sam} \
-      ${grch38_sam.name == "NO_FILE" ? "" : "--grch38_sam ${grch38_sam}"} --kept_by ${kept_by} \
+    donor_sites.py --sample ${unique_id} --t2t_sam ${t2t_sam} --hap1_sam ${hap1_sam} --hap2_sam ${hap2_sam} --kept_by ${kept_by} \
       --read_quals ${read_quals} --ref_bed ${ref_bed} \
       --min_eval_qual ${params.min_eval_qual} --min_eval_length ${params.min_eval_length} --out ${unique_id}_donor_sites
     """

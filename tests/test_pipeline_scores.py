@@ -308,12 +308,12 @@ class DonorSites(unittest.TestCase):
             out = os.path.join(tmp, "S_donor_sites")
             subprocess.run([sys.executable, os.path.join(BIN, "donor_sites.py"), "--sample", "S",
                             "--t2t_sam", f["t2t.sam"], "--hap1_sam", f["hap1.sam"], "--hap2_sam", f["hap2.sam"],
-                            "--grch38_sam", f["t2t.sam"], "--kept_by", kept, "--read_quals", quals,
+                            "--kept_by", kept, "--read_quals", quals,
                             "--ref_bed", REF_BED, "--out", out], check=True, capture_output=True)
             df = read_table(out).set_index("read_id")
         self.assertEqual(df.loc["r", "kept_by"], "deacon,nohuman")
         self.assertEqual(df.loc["r", "n_donor_sites_t2t"], 1)
-        self.assertEqual(df.loc["r", "n_donor_sites_grch38"], 1)
+        self.assertNotIn("n_donor_sites_grch38", df.columns)
         self.assertEqual(df.loc["q", "n_donor_sites_t2t"], 0)  # not aligned
         self.assertFalse(df.loc["r", "passes_filter"])  # 20 bp
 

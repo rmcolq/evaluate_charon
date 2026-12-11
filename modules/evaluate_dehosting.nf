@@ -8,7 +8,6 @@ include { minimap2_microbial as minimap2_truth_check } from '../modules/utils'
 include { extract_microbial_host_hits as extract_truth_check_queries } from '../modules/utils'
 include { minimap2_microbial as minimap2_uncalled } from '../modules/utils'
 include { extract_microbial_host_hits as extract_uncalled_queries } from '../modules/utils'
-include { minimap2_index as grch38_index } from '../modules/utils'
 include { blast } from '../modules/blast'
 include { uncalled_strata; uncalled_table; annotation_classes; donor_reads; donor_align; donor_sites_table } from '../modules/investigate'
 
@@ -116,24 +115,18 @@ workflow evaluate_dehosting {
                          .combine(read_qualities.out, by: 0), ref_bed, annotation)
 
         // Donor-distinguishing sites (--donor_assemblies): the kept reads investigated (every method's BLAST
-        // candidates) aligned to T2T, to each of the donor's haplotypes and (--grch38) to GRCh38
+        // candidates) aligned to T2T, and to each of the donor's haplotypes
         donor_reads(extract_microbial_host_hits.out.map{ id, _method, f -> [id, f] }.groupTuple().join(donor_ch.map{ row -> [row[0]] }))
         def targets = donor_ch.map{ id, hap1, hap2 -> [[id, "hap1", hap1], [id, "hap2", hap2]] }.flatMap{ rows -> rows }
             .mix(donor_ch.combine(refs).map{ row -> [row[0], "t2t", row[3]] })
-        if (params.grch38) {
-            def grch38 = file(resolve_path(params.grch38), type: "file", checkIfExists: true)
-            grch38_index(grch38, "${grch38.simpleName}.${grch38.size()}.${minimap2_preset()}.mmi")
-            targets = targets.mix(donor_ch.combine(grch38_index.out).map{ row -> [row[0], "grch38", row[3]] })
-        }
         donor_align(donor_reads.out.map{ id, reads, _kept_by -> [id, reads] }.combine(targets, by: 0))
-        def no_sam = file("${projectDir}/assets/NO_FILE", checkIfExists: true)
         donor_align.out
             .map{ id, target, sam -> [id, [(target): sam]] }
-            .groupTuple(size: params.grch38 ? 4 : 3)
+            .groupTuple(size: 3)
             .map{ id, maps -> [id, maps.inject([:]){ acc, m -> acc + m }] }
             .join(donor_reads.out.map{ id, _reads, kept_by -> [id, kept_by] })
             .join(read_qualities.out)
-            .map{ id, sams, kept_by, quals -> [id, kept_by, sams.t2t, sams.hap1, sams.hap2, sams.grch38 ?: no_sam, quals] }
+            .map{ id, sams, kept_by, quals -> [id, kept_by, sams.t2t, sams.hap1, sams.hap2, quals] }
             .set{ donor_in }
         donor_sites_table(donor_in, ref_bed)
     } else {
