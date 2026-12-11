@@ -4,7 +4,6 @@ added to five_categories.py, on made-up tables. Run from the repository root wit
 
     python -m unittest discover -s tests
 """
-import gzip
 import os
 import subprocess
 import sys
@@ -59,12 +58,6 @@ def charon_row(read_id, call, confidence, p_micro=0.9, compression=0.5, mu=0.5, 
 def write(df, path):
     os.makedirs(os.path.dirname(path), exist_ok=True)
     df.to_csv(path, index=False)
-
-
-def write_text(path, text):
-    with open(path, "w") as f:
-        f.write(text)
-    return path
 
 
 class TestBandsGroups(unittest.TestCase):
@@ -481,6 +474,12 @@ class TestAnnotationEnrichment(unittest.TestCase):
 
 
 class TestIdentifyingContent(unittest.TestCase):
+    @staticmethod
+    def write_text(path, text):
+        with open(path, "w") as f:
+            f.write(text)
+        return path
+
     def sites(self):
         return pd.DataFrame({"read_id": ["a", "b"], "kept_by": ["m", "m"], "donor_hap": ["hap1", "hap2"],
                              "n_compared_t2t": [480, 290], "n_ref_diff_t2t": [5, 2], "n_donor_sites_t2t": [2, 1],
@@ -516,6 +515,7 @@ class TestIdentifyingContent(unittest.TestCase):
         self.assertTrue(np.isnan(v["chr1:12:C>T"]))                             # no af column
 
     def test_af_table(self):
+        import gzip
         with tempfile.TemporaryDirectory() as d:
             path = os.path.join(d, "af.tsv.gz")
             with gzip.open(path, "wt") as f:
@@ -535,7 +535,7 @@ class TestIdentifyingContent(unittest.TestCase):
                 f.write("chr1\t9\tG\tC\t0|1\nchrX\t7\tA\tG\t1\n")
             r = ic.regions(d, ["NC_060925.1", "NC_060926.1"])       # the frequency VCF's names; no chrX there
             self.assertEqual(r.values.tolist(), [["NC_060925.1", 9], ["NC_060926.1", 3]])
-            contigs = write_text(os.path.join(d, "contigs.txt"), "chr1\t1\nchrX\t2\n")
+            contigs = self.write_text(os.path.join(d, "contigs.txt"), "chr1\t1\nchrX\t2\n")
             out = os.path.join(d, "regions.tsv")
             ic.main(["regions", "--donor_variants_dir", d, "--contigs", contigs, "--samples", "B", "--out", out])
             with open(out) as f:
@@ -616,7 +616,9 @@ class TestCommandLine(unittest.TestCase):
             with open(os.path.join(d, "variants", f"{s}.tsv"), "w") as f:
                 f.write("CHM13#0#chr1\t5\tA\tG\t0|1\n")
         self.variants = os.path.join(d, "variants")
-        self.af = write_text(os.path.join(d, "af.tsv"), "chr1\t5\tA\tG\t0.001\n")
+        self.af = os.path.join(d, "af.tsv")
+        with open(self.af, "w") as f:
+            f.write("chr1\t5\tA\tG\t0.001\n")
         hall = [charon_row("m1", "microbial", 20), charon_row("m2", "uncalled", 4), charon_row("h1", "human", 20,
                                                                                                p_micro=0.1)]
         hall = pd.DataFrame(hall)
