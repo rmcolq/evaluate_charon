@@ -13,6 +13,7 @@ params {
     deacon: Boolean
     deacon_sensitive: Boolean
     nohuman: Boolean
+    nohuman_r2: Boolean
     evaluate_host: Boolean
     evaluate_microbial: Boolean
     publish_reads: Boolean
@@ -35,6 +36,10 @@ params {
     blast_chunk_reads: Integer?
     blast_max_reads: Integer?
     blast_filtered_per_stratum: Integer
+    blast_uncalled_per_stratum: Integer
+    uncalled_confidence_edges: String
+    charon_guard_compression: Float?
+    charon_guard_unique_prop: Float?
     blast_skip_methods: String?
     blast_min_cov: Float?
     blast_min_pident: Float?
@@ -133,7 +138,19 @@ workflow evaluate_samples {
     // the truth table of each sample that has one (truth check, modules/evaluate_dehosting.nf)
     truth_ch = channel.fromList(rows.findAll{ row -> row.truth })
         .map{ row -> [row.id, file(resolve_path(row.truth.toString()), type: "file", checkIfExists: true)] }
-    evaluate_dehosting(shuffle_selected.out, truth_ch)
+    // the donor's two haplotype assemblies of each sample listed in --donor_assemblies (sample_id,hap1,hap2), for the
+    // donor-distinguishing sites (modules/investigate.nf); samples not listed are skipped
+    if (params.donor_assemblies) {
+        def ids = rows.collect{ row -> row.id }
+        donor_ch = channel.fromPath(resolve_path(params.donor_assemblies.toString()), checkIfExists: true)
+            .splitCsv(header: true)
+            .filter{ row -> row.sample_id in ids }
+            .map{ row -> [row.sample_id, file(resolve_path(row.hap1), type: "file", checkIfExists: true),
+                          file(resolve_path(row.hap2), type: "file", checkIfExists: true)] }
+    } else {
+        donor_ch = channel.empty()
+    }
+    evaluate_dehosting(shuffle_selected.out, truth_ch, donor_ch)
     release_finished_samples(evaluate_dehosting.out.done, enabled_methods().size())
 }
 

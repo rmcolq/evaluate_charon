@@ -23,6 +23,7 @@ import sys
 
 import pandas as pd
 
+import annotation_class
 import evaluate
 
 
@@ -68,6 +69,7 @@ def cmd_table(args):
     df = df.merge(evaluate.load_alignment_details([args.sam]), how="left", on="read_id")
     mapped = pd.Series(True, index=df.index)
     df = evaluate.add_map_state(df, args.min_aligned_prop, args.min_mapq, mapped)
+    df = annotation_class.annotate(df, annotation_class.load_classes(args.annotation_classes))
     blast = evaluate.collapse_mates(evaluate.load_blast_info(args.blast_result), args.min_blast_cov,
                                     args.min_blast_pident, args.bitscore_ratio)
     df = df.merge(blast, how="left", on="read_id")
@@ -114,6 +116,7 @@ def main():
     t.add_argument("--min_mapq", type=int, default=10)
     t.add_argument("--min_eval_qual", type=float, default=7)
     t.add_argument("--min_eval_length", type=int, default=140)
+    t.add_argument("--annotation_classes", default=None)
     t.add_argument("--prefix", required=True)
     args = parser.parse_args()
     cmd_ids(args) if args.cmd == "ids" else cmd_table(args)

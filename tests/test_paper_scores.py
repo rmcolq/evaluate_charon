@@ -1,4 +1,4 @@
-"""Tests of the paper-scores-analysis scripts (charon_scores.py, hall_fate.py, leak_references.py,
+"""Tests of the scripts (charon_scores.py, hall_fate.py, leak_references.py,
 annotation_enrichment.py, identifying_content.py, bands_groups.py, paper_common.py) and of the band and group outputs
 added to five_categories.py, on made-up tables. Run from the repository root with
 

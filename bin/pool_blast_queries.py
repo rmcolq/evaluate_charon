@@ -23,6 +23,11 @@ of each stratum of the filtered reads, a seeded sample (--seed). With --max_read
 fixed random sample of that many. A sample with no --read_quals table has no filter: all its reads are searched. A
 method in --skip_methods searches nothing new: it keeps only the reads of that selection whose result is already in
 the cache.
+
+A sample and label with a preset strata table (--preset_strata: <sample>.<label>.strata.tsv, read_id<TAB>stratum, e.g.
+Charon's uncalled reads from uncalled.py strata) is sampled differently: only the reads in its table can be searched,
+--preset_per_stratum of each of its strata (the same seeded hash sample), and none of its reads is searched for
+passing the filter alone. Its strata are written to strata.tsv under their own names.
 """
 import argparse
 import gzip
@@ -93,9 +98,38 @@ def pair_id(read_id):
     return re.sub(r"/[12]$", "", read_id)
 
 
-def select(sample, method, ids, quals, args):
-    """(selected ids, {pair id: reason}, {stratum: (population, sampled)}) of one sample and method."""
+def load_preset_strata(directory):
+    """(sample, label) -> {pair id: stratum} from <sample>.<label>.strata.tsv files."""
+    out = {}
+    if not directory or not os.path.isdir(directory):
+        return out
+    for name in os.listdir(directory):
+        if not name.endswith(".strata.tsv"):
+            continue
+        sample, _, label = name[: -len(".strata.tsv")].rpartition(".")
+        table = {}
+        with open(os.path.join(directory, name)) as handle:
+            for line in handle:
+                fields = line.rstrip("\n").split("\t")
+                if len(fields) >= 2 and fields[1]:
+                    table[pair_id(fields[0])] = fields[1]
+        out[(sample, label)] = table
+    return out
+
+
+def select(sample, method, ids, quals, args, preset=None):
+    """(selected ids, {pair id: reason}, {stratum: (population, sampled)}) of one sample and method. With preset
+    ({pair id: stratum}), only a sample of --preset_per_stratum per preset stratum."""
     pairs = list(dict.fromkeys(pair_id(read_id) for read_id in ids))
+    if preset is not None:
+        by_stratum = {}
+        for p in pairs:
+            if p in preset:
+                by_stratum.setdefault(preset[p], set()).add(p)
+        sampled = blast_scope.stratified_sample(by_stratum, args.preset_per_stratum, args.seed, sample)
+        reason = {p: f"sampled:{name}" for name, chosen in sampled.items() for p in chosen}
+        sizes = {name: (len(by_stratum[name]), len(sampled[name])) for name in by_stratum}
+        return [read_id for read_id in ids if pair_id(read_id) in reason], reason, sizes
     if quals is None:
         # no table: no filter, every read searched
         passing, by_stratum = pairs, {}
@@ -139,6 +173,9 @@ def main():
     parser.add_argument("--per_stratum", type=int, default=0, help="filtered reads to search per stratum, sample and "
                         "method (0: none)")
     parser.add_argument("--seed", default="11", help="seed of the stratified sample")
+    parser.add_argument("--preset_strata", default="", help="directory of <sample>.<label>.strata.tsv (read id, "
+                        "stratum): those samples and labels are only sampled, --preset_per_stratum per stratum")
+    parser.add_argument("--preset_per_stratum", type=int, default=0, help="reads to search per preset stratum (0: none)")
     parser.add_argument("--skip_methods", default="", help="comma-separated methods to search nothing new for "
                         "(their cached results are still used)")
     args = parser.parse_args()
@@ -160,6 +197,7 @@ def main():
     for (sample, method), group in reads.items():
         wanted.setdefault(sample, set()).update(pair_id(read_id) for read_id in group)
     quals_by_sample = load_read_quals(args.read_quals, wanted)
+    presets = load_preset_strata(args.preset_strata)
 
     os.makedirs("published", exist_ok=True)
     selected = {}  # (sample, method) -> [read id]
@@ -171,7 +209,8 @@ def main():
             for read_id, seq in group.items():
                 out.write(f">{read_id}\n{seq}\n")
         ids, reasons[(sample, method)], sizes[(sample, method)] = select(sample, method, list(group),
-                                                                         quals_by_sample.get(sample), args)
+                                                                         quals_by_sample.get(sample), args,
+                                                                         presets.get((sample, method)))
         if method in skip:
             ids = [read_id for read_id in ids if cached(args.cache, sample, read_id)]
         selected[(sample, method)] = ids
@@ -186,7 +225,9 @@ def main():
     with open("strata.tsv", "w") as out:
         out.write("sample\tmethod\tstratum\tn_reads\tn_sampled\n")
         for (sample, method), by_stratum in sizes.items():
-            for name in blast_scope.strata(args.min_qual, args.min_length):
+            names = sorted(by_stratum) if (sample, method) in presets else \
+                blast_scope.strata(args.min_qual, args.min_length)
+            for name in names:
                 n, k = by_stratum.get(name, (0, 0))
                 out.write(f"{sample}\t{method}\t{name}\t{n}\t{k}\n")
 

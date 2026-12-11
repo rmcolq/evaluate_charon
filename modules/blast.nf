@@ -76,6 +76,9 @@ process pool_blast_queries {
     path(queries, stageAs: "queries/query*")
     // <sample>.read_quals.tsv.gz of each sample (read_qualities), for the evaluation filter (blast_scope.py)
     path(read_quals, stageAs: "read_quals/*")
+    // <sample>.<label>.strata.tsv of the labels that are only sampled by preset strata (Charon's uncalled reads,
+    // uncalled.py strata), --blast_uncalled_per_stratum per stratum
+    path(preset_strata, stageAs: "preset_strata/*")
 
     output:
     path("chunk_*.fasta"), emit: chunks, optional: true
@@ -91,7 +94,8 @@ ${manifest.join('\n')}
 END_OF_MANIFEST
     pool_blast_queries.py --manifest manifest.tsv --queries queries --cache "${cache}" --max_reads ${params.blast_max_reads ?: 0} --chunk_reads ${blast_chunk_reads()} \
       --read_quals read_quals --min_qual ${params.min_eval_qual} --min_length ${params.min_eval_length} \
-      --per_stratum ${params.blast_filtered_per_stratum} --seed ${params.shuffle_seed} --skip_methods "${params.blast_skip_methods ?: ''}"
+      --per_stratum ${params.blast_filtered_per_stratum} --seed ${params.shuffle_seed} --skip_methods "${params.blast_skip_methods ?: ''}" \
+      --preset_strata preset_strata --preset_per_stratum ${params.blast_uncalled_per_stratum}
     mv strata.tsv published/blast_strata.tsv
     """
 
@@ -221,6 +225,7 @@ workflow blast {
     take:
         query_ch    // [sample, label, fasta]
         read_quals_ch   // [sample, read_quals.tsv.gz]; may be empty
+        preset_strata_ch    // <sample>.<label>.strata.tsv files of labels sampled by preset strata; may be empty
 
     main:
         if (params.blast_cache)
@@ -257,7 +262,8 @@ workflow blast {
             }
             .set{ pool_in }
         quals = read_quals_ch.map{ sample, f -> f }.collect().ifEmpty([])
-        pool_blast_queries(pool_in.manifest, pool_in.files, quals)
+        presets = preset_strata_ch.collect().ifEmpty([])
+        pool_blast_queries(pool_in.manifest, pool_in.files, quals, presets)
         blastn_chunk(pool_blast_queries.out.chunks.flatten(), db[0], db[1], human[0], human[1])
         split_blast_results(pool_blast_queries.out.tables, blastn_chunk.out.collect().ifEmpty([]))
         split_blast_results.out
