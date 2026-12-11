@@ -328,3 +328,217 @@ class SampledIds(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def read_table(prefix):
+    """A per-read table written by evaluate.write_table (parquet, or gzipped CSV without pyarrow)."""
+    if os.path.exists(prefix + ".parquet"):
+        return pd.read_parquet(prefix + ".parquet")
+    return pd.read_csv(prefix + ".csv.gz")
+
+
+# a SAM with secondary records (minimap2 --secondary=yes -N 5): SEQ is * for them, and MAPQ 0
+SEQ, QUAL = "A" * 200, "I" * 200
+MAP_STATE_SAM = (
+    f"@SQ\tSN:{CHR1}\tLN:248387328\n@SQ\tSN:{FUNGUS}\tLN:230218\n"
+    # good human primary, a non-human secondary
+    f"both_good\t0\t{CHR1}\t100\t60\t200M\t*\t0\t0\t{SEQ}\t{QUAL}\tNM:i:2\tAS:i:380\tde:f:0.01\n"
+    f"both_good\t256\t{FUNGUS}\t500\t0\t150M50S\t*\t0\t0\t*\t*\tNM:i:15\tAS:i:200\tde:f:0.1\n"
+    # human with low MAPQ, and human with a short alignment: weak
+    f"weak_mapq\t0\t{CHR1}\t100\t3\t200M\t*\t0\t0\t{SEQ}\t{QUAL}\tNM:i:2\tAS:i:380\tde:f:0.01\n"
+    f"weak_short\t16\t{CHR1}\t100\t60\t50M150S\t*\t0\t0\t{SEQ}\t{QUAL}\tNM:i:0\tAS:i:100\tde:f:0.0\n"
+    f"good\t0\t{CHR1}\t100\t60\t200M\t*\t0\t0\t{SEQ}\t{QUAL}\tNM:i:0\tAS:i:400\tde:f:0.0\n"
+    # non-human only, and a non-human primary with a human secondary (MAPQ 0, so the human alignment is weak)
+    f"fungal\t0\t{FUNGUS}\t100\t60\t200M\t*\t0\t0\t{SEQ}\t{QUAL}\tNM:i:2\tAS:i:380\tde:f:0.01\n"
+    f"both_weak\t0\t{FUNGUS}\t100\t60\t200M\t*\t0\t0\t{SEQ}\t{QUAL}\tNM:i:2\tAS:i:380\tde:f:0.01\n"
+    f"both_weak\t256\t{CHR1}\t900\t0\t180M20S\t*\t0\t0\t*\t*\tNM:i:9\tAS:i:300\tde:f:0.05\n")
+
+
+class MapState(unittest.TestCase):
+    def setUp(self):
+        evaluate.human_contigs.clear()
+        evaluate.human_contigs.update(evaluate.load_ref_bed(REF_BED))
+
+    def details(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            sam = write(os.path.join(tmp, "m.sam"), MAP_STATE_SAM)
+            details = evaluate.load_alignment_details([sam])
+            primaries = evaluate.load_map_info_from_sam(sam)
+        ids = ["both_good", "weak_mapq", "weak_short", "good", "fungal", "both_weak", "nowhere"]
+        df = pd.DataFrame({"read_id": ids}).merge(details, how="left", on="read_id")
+        df = evaluate.add_map_state(df, 0.5, 10, pd.Series(True, index=df.index))
+        return df.set_index("read_id"), primaries.set_index("read_id")
+
+    def test_states(self):
+        df, _ = self.details()
+        self.assertEqual(df["map_state"].to_dict(), {
+            "both_good": "both", "weak_mapq": "human_weak", "weak_short": "human_weak", "good": "human_good",
+            "fungal": "non_human", "both_weak": "both", "nowhere": "unmapped"})
+        self.assertEqual(df.loc["both_good", "human_aln_good"], True)
+        self.assertEqual(df.loc["both_weak", "human_aln_good"], False)
+        self.assertTrue(pd.isna(df.loc["fungal", "human_aln_good"]))
+
+    def test_best_alignments(self):
+        df, _ = self.details()
+        row = df.loc["both_good"]
+        self.assertEqual((row["human_aln_type"], row["nonhuman_aln_type"]), ("primary", "secondary"))
+        self.assertEqual(row["human_aln_ref_name"], "chr1")
+        self.assertEqual(row["nonhuman_aln_ref_name"], "non-human")
+        self.assertEqual((row["nonhuman_aln_pos"], row["nonhuman_aln_mapq"], row["nonhuman_aln_length"]), (500, 0, 150))
+        self.assertAlmostEqual(row["nonhuman_aln_prop"], 0.75)  # read length from the CIGAR, as SEQ is *
+        self.assertAlmostEqual(row["nonhuman_aln_identity"], 0.9)
+        self.assertAlmostEqual(row["human_aln_identity"], 0.99)
+        self.assertEqual(df.loc["both_weak", "human_aln_type"], "secondary")
+        self.assertAlmostEqual(df.loc["weak_short", "human_aln_prop"], 0.25)
+
+    def test_secondary_records_do_not_change_the_primary_mapping(self):
+        # flag 256 is ignored for ref, MAPQ, mates and the tiers; a secondary-only read cannot exist
+        _, primaries = self.details()
+        self.assertEqual(primaries.loc["both_good", "ref"], CHR1)
+        self.assertEqual(primaries.loc["both_good", "mates_mapped"], 1)
+        self.assertEqual(primaries.loc["both_good", "n_supplementary"], 0)
+        self.assertEqual(primaries.loc["both_weak", "ref"], FUNGUS)
+        self.assertEqual(primaries.loc["both_weak", "mapq"], 60)
+
+    def test_human_good_is_tier2_for_single_end_reads(self):
+        df, primaries = self.details()
+        df = df.join(primaries[["ref", "total_aligned_prop", "mapq", "mapped_length"]])
+        df["classification"] = "microbial"
+        df["unmapped"] = df["mapped_length"].isna()
+        df = evaluate.add_leak_tiers(df.reset_index(), 50, 70, 1.1, 0.5, 10).set_index("read_id")
+        # a single-end read's human primary passes tier 2 exactly when human_aln_good says so
+        good_primary = (df["human_aln_type"] == "primary") & (df["human_aln_good"] == True)  # noqa: E712
+        self.assertEqual(good_primary.tolist(), (df["leak_tier"] >= 2).tolist())
+        self.assertEqual(sorted(df.index[df["leak_tier"] >= 2]), ["both_good", "good"])
+
+    def test_blast_population(self):
+        # non-human contig reads are not searched; weak human alignments and "both" are; unmapped with --blast_unmapped
+        df, _ = self.details()
+        df["classification"] = "microbial"
+        with_unmapped = evaluate.blast_population(df, True)
+        self.assertEqual(sorted(df.index[with_unmapped]),
+                         ["both_good", "both_weak", "good", "nowhere", "weak_mapq", "weak_short"])
+        self.assertFalse(evaluate.blast_population(df, False)["nowhere"])
+
+
+class BlastSampled(unittest.TestCase):
+    def test_sampled_lines_and_hit_locations(self):
+        hit = BlastSearched.HIT.format("r")
+        nonhuman = "\t".join(["r", "CP000001.1", "Escherichia coli", "562", "1", "100", "1e-40", "97.0", "100", "150.0",
+                              "90"])
+        with tempfile.TemporaryDirectory() as tmp:
+            path = write(os.path.join(tmp, "blast.txt"),
+                         f"sampled\tr\tq4-7_len140+\nsearched\tr\nall\t{hit}\nnonhuman\t{nonhuman}\n"
+                         "sampled\tp/1\tq0-4_len0-70\nsampled\tp/2\tq0-4_len0-70\nsearched\tp/1\nsearched\tp/2\n"
+                         "searched\tplain\n")
+            df = evaluate.collapse_mates(evaluate.load_blast_info(path), 50, 70, 1.1).set_index("read_id")
+        self.assertTrue(df.loc["r", "blast_sampled"])
+        self.assertEqual(df.loc["r", "blast_stratum"], "q4-7_len140+")
+        self.assertEqual(df.loc["r", "human_hit"], "acc1:1-100")
+        self.assertEqual(df.loc["r", "nonhuman_acc"], "CP000001.1")
+        self.assertEqual(df.loc["r", "nonhuman_name"], "Escherichia coli")
+        self.assertTrue(df.loc["p", "blast_sampled"])
+        self.assertEqual(df.loc["p", "blast_stratum"], "q0-4_len0-70")
+        self.assertFalse(df.loc["plain", "blast_sampled"])
+
+    def test_filter_is_the_same_for_every_method(self):
+        # passes_filter and filter_stratum come from the read's own quality and length, not from the method's call
+        base = pd.DataFrame({"read_id": ["a", "b", "c"], "read_mean_q": [7.0, 6.9, 30.0],
+                             "read_length": [140, 5000, 139], "human_bitscore": np.nan, "nonhuman_bitscore": np.nan,
+                             "taxids": "", "blast_searched": False})
+        tables = [evaluate.add_blast_scope(base.assign(classification=c, status=s), 7, 140)
+                  for c, s in [("microbial", "C"), ("human", "C"), ("", "F")]]
+        for t in tables:
+            self.assertEqual(t["passes_filter"].tolist(), [True, False, False])
+            self.assertEqual(t["filter_stratum"].tolist(), [None, "q4-7_len140+", "q7+_len70-140"])
+
+
+class EndToEndScope(unittest.TestCase):
+    """evaluate.py's per-read columns and strata table: a good leak, a weak human alignment, a non-human read and a
+    filtered read in the BLAST sample."""
+
+    def test_columns_and_strata(self):
+        report = "".join(f"C\t{r}\tmicrobial\t200\t10\t20\t30\t0.4\thuman:1:0.1:0.1:0.01 microbial:9:0.9:0.9:1 \n"
+                         for r in ["good", "weak_mapq", "fungal", "both_good", "lowq"])
+        sam = MAP_STATE_SAM + f"lowq\t0\t{CHR1}\t100\t60\t200M\t*\t0\t0\t{SEQ}\t{QUAL}\tNM:i:2\tAS:i:380\tde:f:0.01\n"
+        hit = BlastSearched.HIT
+        blast = (f"searched\tgood\nall\t{hit.format('good')}\nsearched\tweak_mapq\nsearched\tboth_good\n"
+                 f"sampled\tlowq\tq4-7_len140+\nsearched\tlowq\nall\t{hit.format('lowq')}\n")
+        quals = ("read_id\tlength\tmean_q\ngood\t200\t20\nweak_mapq\t200\t20\nfungal\t200\t20\nboth_good\t200\t20\n"
+                 "lowq\t200\t5\n")
+        with tempfile.TemporaryDirectory() as tmp:
+            files = {name: write(os.path.join(tmp, name), text) for name, text in [
+                ("report.out", report), ("microbial.sam", sam), ("host.sam", ""), ("blast.txt", blast),
+                ("quals.tsv", quals)]}
+            subprocess.run([sys.executable, os.path.join(BIN, "evaluate.py"), "-i", files["report.out"],
+                            "--microbial_sam", files["microbial.sam"], "--host_sam", files["host.sam"],
+                            "--no_host_mapping", "--blast_nonhuman", "--blast_result", files["blast.txt"],
+                            "--classifier", "charon", "--sample_id", "s", "--ref_bed", REF_BED,
+                            "--min_blast_cov", "50", "--min_blast_pident", "70", "--read_quals", files["quals.tsv"],
+                            "-p", "s_charon"], cwd=tmp, check=True, capture_output=True)
+            leaks = read_table(os.path.join(tmp, "s_charon_leaks")).set_index("read_id")
+            calls = read_table(os.path.join(tmp, "s_charon_calls")).set_index("read_id")
+            strata = pd.read_csv(os.path.join(tmp, "s_charon_strata.csv")).set_index("stratum")
+        for column in ["map_state", "human_aln_good", "passes_filter", "filter_stratum", "blast_searched",
+                       "blast_sampled", "blast_stratum", "blast_any_hit", "human_bitscore", "human_qcov",
+                       "human_pident", "nonhuman_bitscore", "human_hit", "nonhuman_acc", "nonhuman_name",
+                       "blast_human_pass", "blast_human_specific", "human_aln_ref", "human_aln_mapq",
+                       "nonhuman_aln_ref", "nonhuman_aln_type"]:
+            self.assertIn(column, leaks.columns)
+        self.assertEqual(leaks["map_state"].to_dict(), {"good": "human_good", "weak_mapq": "human_weak",
+                                                        "fungal": "non_human", "both_good": "both",
+                                                        "lowq": "human_good"})
+        self.assertEqual(leaks.loc["lowq", "passes_filter"], False)
+        self.assertEqual(leaks.loc["lowq", "filter_stratum"], "q4-7_len140+")
+        self.assertTrue(leaks.loc["lowq", "blast_sampled"])
+        self.assertTrue(leaks.loc["good", "blast_any_hit"])
+        self.assertFalse(leaks.loc["weak_mapq", "blast_any_hit"])
+        self.assertTrue(leaks.loc["good", "blast_human_specific"])
+        self.assertEqual(calls.loc["fungal", "map_state"], "non_human")
+        # the BLAST population: passing reads that are not non-human (3), and the filtered stratum's one read
+        self.assertEqual(strata.loc["pass", "n_reads"], 3)
+        self.assertEqual(strata.loc["pass", "n_searched"], 3)
+        self.assertEqual(strata.loc["q4-7_len140+", "n_reads"], 1)
+        self.assertEqual(strata.loc["q4-7_len140+", "n_sampled"], 1)
+        self.assertEqual(strata.loc["q0-4_len0-70", "n_reads"], 0)
+
+
+class TruthCheck(unittest.TestCase):
+    def test_ids_and_table(self):
+        truth = "good\tE_coli\nweak_mapq\thuman\nfungal\tS_cerevisiae\nnowhere\tB_subtilis\nkept\tE_coli\n"
+        report = ("C\tgood\thuman\t200\t10\t20\t30\t0.4\t\n"           # microbial truth, removed as human
+                  "C\tweak_mapq\thuman\t200\t10\t20\t30\t0.4\t\n"      # human truth, removed: agrees
+                  "U\tfungal\t\t200\t10\t20\t30\t0.4\t\n"              # microbial truth, left unclassified
+                  "F\tnowhere\t\t100\t0\t5\t0\tNA\tfilter:too_short\n"  # microbial truth, filtered out
+                  "C\tkept\tmicrobial\t200\t10\t20\t30\t0.4\t\n")       # kept: investigated by evaluate.py
+        deacon = "read_id\tclassification\ngood\thuman\nfungal\tmicrobial\nnowhere\tmicrobial\nkept\tmicrobial\n"
+        blast = "searched\tgood\nall\t" + BlastSearched.HIT.format("good") + "\n"
+        quals = "read_id\tlength\tmean_q\ngood\t200\t20\nfungal\t200\t20\nnowhere\t100\t5\nkept\t200\t20\n"
+        script = os.path.join(BIN, "truth_check.py")
+        with tempfile.TemporaryDirectory() as tmp:
+            f = {name: write(os.path.join(tmp, name), text) for name, text in [
+                ("truth.tsv", truth), ("charon.out", report), ("deacon.out", deacon), ("t.sam", MAP_STATE_SAM),
+                ("blast.txt", blast), ("quals.tsv", quals)]}
+            for method in ["charon", "deacon"]:
+                subprocess.run([sys.executable, script, "ids", "--report", f[f"{method}.out"], "--classifier", method,
+                                "--truth", f["truth.tsv"], "--out", os.path.join(tmp, f"{method}.ids")],
+                               check=True, capture_output=True)
+            with open(os.path.join(tmp, "charon.ids")) as h:
+                self.assertEqual(sorted(h.read().split()), ["charon", "charon", "charon", "fungal", "good", "nowhere"])
+            subprocess.run([sys.executable, script, "table", "--sample", "s", "--ids", os.path.join(tmp, "charon.ids"),
+                            os.path.join(tmp, "deacon.ids"), "--truth", f["truth.tsv"], "--sam", f["t.sam"],
+                            "--blast_result", f["blast.txt"], "--read_quals", f["quals.tsv"], "--ref_bed", REF_BED,
+                            "--blast_nonhuman", "--blast_unmapped", "--min_blast_cov", "50", "--min_blast_pident", "70",
+                            "--prefix", "s_truth_check"], cwd=tmp, check=True, capture_output=True)
+            table = read_table(os.path.join(tmp, "s_truth_check")).set_index("read_id")
+            strata = pd.read_csv(os.path.join(tmp, "s_truth_check_strata.csv")).set_index("stratum")
+        self.assertEqual(sorted(table.index), ["fungal", "good", "nowhere"])
+        self.assertEqual(table.loc["good", "not_kept_by"], "charon,deacon")
+        self.assertEqual(table.loc["fungal", "not_kept_by"], "charon")
+        self.assertEqual(table.loc["good", "truth"], "E_coli")
+        self.assertEqual(table["map_state"].to_dict(), {"good": "human_good", "fungal": "non_human",
+                                                        "nowhere": "unmapped"})
+        self.assertTrue(table.loc["good", "blast_human_pass"])
+        self.assertFalse(table.loc["nowhere", "passes_filter"])
+        self.assertEqual(strata.loc["pass", "n_reads"], 1)
+        self.assertEqual(strata.loc["q4-7_len70-140", "n_reads"], 1)

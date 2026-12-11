@@ -26,13 +26,14 @@ def cell(value) {
 }
 
 // The --input samplesheet (checked against assets/schema_input.json), one map per sample:
-// [id, fastq_1, fastq_2, bam, paired, shuffle]. A sample is read pairs if it has fastq_2, or is a BAM/CRAM with paired
+// [id, fastq_1, fastq_2, bam, paired, shuffle, truth]. A sample is read pairs if it has fastq_2, or is a BAM/CRAM with paired
 // true. All samples must be single-end or all paired: a run maps with one minimap2 preset.
 def input_rows() {
     def rows = samplesheetToList(params.input, "${projectDir}/assets/schema_input.json").collect{ row ->
-        def (id, fastq_1, fastq_2, bam, paired, shuffle) = row
+        def (id, fastq_1, fastq_2, bam, paired, shuffle, truth) = row
         [id: id.toString(), fastq_1: cell(fastq_1), fastq_2: cell(fastq_2), bam: cell(bam),
-         paired: cell(fastq_2) != null || (cell(bam) != null && paired == true), shuffle: shuffle == true]
+         paired: cell(fastq_2) != null || (cell(bam) != null && paired == true), shuffle: shuffle == true,
+         truth: cell(truth)]
     }
     if (rows.collect{ row -> row.paired }.unique().size() > 1)
         error "--input mixes single-end and paired samples: run them separately"
@@ -52,6 +53,11 @@ def minimap2_preset() {
 // (Hall et al. artificial ONT), so the BLAST search and leak tier 3 use looser defaults for them.
 def noisy_reads() {
     return minimap2_preset() == "map-ont"
+}
+
+// secondary alignments for the reads that are investigated (kept reads, truth-check reads): see minimap2_microbial
+def minimap2_secondary() {
+    return "--secondary=yes -N 5"
 }
 
 def blast_min_pident() {
@@ -243,6 +249,9 @@ workflow mapping_index {
 
 // Map the reads a method keeps (calls microbial) to the reference. A method that keeps no reads gets a SAM with only a
 // header, which every later step reads as no alignments. Without --evaluate_microbial, an empty placeholder.
+// Up to 5 secondary alignments are written (flag 256), so a read's best non-human alignment is seen beside a human
+// primary (map_state both) and the other way round; the primary, its MAPQ and the leak tiers do not change, as
+// evaluate.py reads only primary and supplementary records for them.
 process minimap2_microbial {
 
     label "process_medium"
@@ -258,7 +267,7 @@ process minimap2_microbial {
     script:
         if ( params.evaluate_microbial ) {
             """
-            minimap2 -ax ${minimap2_preset()} ${refs} ${fastq} --secondary=no -N 1 -t ${task.cpus} --sam-hit-only > "${unique_id}.${method}.microbial.sam"
+            minimap2 -ax ${minimap2_preset()} ${refs} ${fastq} ${minimap2_secondary()} -t ${task.cpus} --sam-hit-only > "${unique_id}.${method}.microbial.sam"
             """
         } else {
             """
@@ -293,25 +302,6 @@ process kept_read_complexity {
     stub:
     """
     printf 'read_id\\tcompression\\n' | gzip > ${unique_id}.${method}.complexity.tsv.gz
-    """
-}
-
-// Sequence complexity (gzip compression ratio, as Charon's) of every read a method kept (--kept_complexity)
-process kept_read_complexity {
-
-    label "process_single"
-    tag "${unique_id} ${method}"
-    container 'community.wave.seqera.io/library/simplesam_numpy_pandas_pip_taxoniq:3af1649bdaf86fca'
-
-    input:
-    tuple val(unique_id), val(method), path(kept_reads)
-
-    output:
-    tuple val(unique_id), val(method), path("${unique_id}.${method}.complexity.tsv.gz")
-
-    script:
-    """
-    read_complexity.py -o ${unique_id}.${method}.complexity.tsv.gz ${is_paired(kept_reads) ? "${kept_reads[0]} ${kept_reads[1]}" : kept_reads}
     """
 }
 
@@ -598,6 +588,7 @@ process evaluate_summary {
     path "${unique_id}*_calls.*", emit: calls
     path "${unique_id}*_leaks.*", emit: leaks
     path "${unique_id}*_data.csv", emit: data
+    path "${unique_id}*_strata.csv", emit: strata
     path "${unique_id}*_accs.csv", emit: accs, optional:true
 
     script:
@@ -635,5 +626,103 @@ process evaluate_summary {
     printf 'read_id\\n' | gzip > ${prefix}_calls.csv.gz
     printf 'read_id\\n' | gzip > ${prefix}_leaks.csv.gz
     printf 'read_id\\n' > ${prefix}_microbial_data.csv
+    printf 'sample_id,classifier,stratum,n_reads,n_sampled,n_searched,n_failed\\n' > ${prefix}_strata.csv
+    """
+}
+// ---- Truth check: the reads with non-human truth that a method did not keep (samples with a truth table) ----
+
+// The reads of one method's report with non-human truth that the method did not keep
+process truth_not_kept {
+
+    label "process_single"
+    tag "${unique_id} ${method}"
+    container 'community.wave.seqera.io/library/simplesam_numpy_pandas_pip_taxoniq:3af1649bdaf86fca'
+
+    input:
+    tuple val(unique_id), val(method), path(report), path(truth)
+
+    output:
+    tuple val(unique_id), path("${unique_id}.${method}.truth_ids.txt")
+
+    script:
+    """
+    truth_check.py ids --report ${report} --classifier ${method} --truth ${truth} --human_labels ${truth_human_labels()} \
+      --out ${unique_id}.${method}.truth_ids.txt
+    """
+
+    stub:
+    """
+    touch ${unique_id}.${method}.truth_ids.txt
+    """
+}
+
+def truth_human_labels() {
+    return params.truth_human_labels.toString().tokenize(',').collect{ label -> "'${label.trim()}'" }.join(' ')
+}
+
+// The reads of a sample listed in any of its methods' truth_ids files, as FASTQ (both files of a pair)
+process extract_truth_check_reads {
+
+    label "process_single"
+    tag "${unique_id}"
+    container "community.wave.seqera.io/library/samtools:1.21--1929a413d00e1d7a"
+
+    input:
+    tuple val(unique_id), path(ids, stageAs: "ids/*"), path(reads)
+
+    output:
+    tuple val(unique_id), val("truth_check"), path("${unique_id}.truth_check*.fastq")
+
+    script:
+    def files = is_paired(reads) ? reads : [reads]
+    def outs = is_paired(reads) ? ["${unique_id}.truth_check_1.fastq", "${unique_id}.truth_check_2.fastq"] : ["${unique_id}.truth_check.fastq"]
+    def cmds = [files, outs].transpose().collect{ f, out ->
+        "zcat -f ${f} | awk 'NR==FNR {ids[\$1]; next} FNR%4==1 {id=substr(\$1, 2); sub(/\\/[12]\$/, \"\", id); keep=(id in ids)} keep' names.txt - > ${out}"
+    }.join("\n    ")
+    // with no names, awk's NR==FNR would read the whole FASTQ into memory as names: there is nothing to extract
+    """
+    cat ids/* | cut -f1 | sort -u > names.txt
+    touch ${outs.join(' ')}
+    if [ -s names.txt ]; then
+    ${cmds}
+    fi
+    """
+
+    stub:
+    def outs = is_paired(reads) ? ["${unique_id}.truth_check_1.fastq", "${unique_id}.truth_check_2.fastq"] : ["${unique_id}.truth_check.fastq"]
+    """
+    touch ${outs.join(' ')}
+    """
+}
+
+// The per-read table of the truth-check reads of a sample: truth, the methods that did not keep them, mapping and BLAST
+process truth_check_table {
+
+    label "process_low"
+    tag "${unique_id}"
+    container 'community.wave.seqera.io/library/simplesam_numpy_pandas_pip_taxoniq:3af1649bdaf86fca'
+
+    input:
+    tuple val(unique_id), path(ids, stageAs: "ids/*"), path(truth), path(sam), path(blast_result), path(read_quals)
+    path(ref_bed)
+
+    output:
+    path "${unique_id}_truth_check.*"
+    path "${unique_id}_truth_check_strata.csv"
+
+    script:
+    """
+    truth_check.py table --sample ${unique_id} --ids ids/* --truth ${truth} --human_labels ${truth_human_labels()} \
+      --sam ${sam} --blast_result ${blast_result} --read_quals ${read_quals} --ref_bed ${ref_bed} \
+      ${params.blast_nonhuman ? "--blast_nonhuman" : ""} ${params.blast_unmapped ? "--blast_unmapped" : ""} \
+      --min_blast_cov ${blast_min_cov()} --min_blast_pident ${blast_min_pident()} --bitscore_ratio ${params.blast_bitscore_ratio} \
+      --min_aligned_prop ${params.leak_min_aligned_prop} --min_mapq ${params.leak_min_mapq} \
+      --min_eval_qual ${params.min_eval_qual} --min_eval_length ${params.min_eval_length} --prefix ${unique_id}_truth_check
+    """
+
+    stub:
+    """
+    printf 'read_id\\n' | gzip > ${unique_id}_truth_check.csv.gz
+    printf 'sample_id,classifier,stratum,n_reads,n_sampled,n_searched,n_failed\\n' > ${unique_id}_truth_check_strata.csv
     """
 }

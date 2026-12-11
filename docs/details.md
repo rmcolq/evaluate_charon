@@ -57,8 +57,9 @@ Each tier is a subset of the one above:
 
 The tiers are nested by construction: tier 3 counts only tier 2 reads, so it can never exceed tier 2. BLAST is asked about
 more reads than tier 2 holds: every kept read with an alignment touching a human contig, at any MAPQ and including
-supplementary alignments, with both mates of a pair. The extra reads keep their BLAST results in the per-read tables but
-do not count in tiers 3 and 4.
+supplementary and secondary alignments, with both mates of a pair (within the BLAST scope: see "BLAST scope" below).
+The extra reads (`map_state` `human_weak` or `both`) keep their BLAST results in the per-read tables but do not count in
+tiers 3 and 4.
 
 **Tier 1a** (`--blast_unmapped`, off by default) sits beside the chain. The reads a method kept which map nowhere in the
 reference (neither to a human contig nor to EBV, fungi or Mycoplasma) are added to the same pooled, cached BLAST search.
@@ -66,7 +67,8 @@ A read is tier 1a if it then has a human hit passing the tier 3 thresholds, and 
 tier 4 test. The summary gives `num_kept_unmapped`, `num_kept_unmapped_blast_searched`, `blast_unmapped_complete`,
 `num_leak_tier1a[_specific]`, `leaks_per_million_tier1a[_specific]` and `prop_searched_leak_tier1a[_specific]`, in both
 views. They are empty without `--blast_unmapped`. On low-quality samples the unmapped reads can be many, so it adds BLAST
-time. Reads mapped only to a confounder are in neither the tier 2 search nor the tier 1a one.
+time. Reads mapped only to a confounder (`map_state` `non_human`) are in neither the tier 2 search nor the tier 1a one:
+their mapping result stands and they are never BLASTed.
 
 **Complexity.** With `--kept_complexity` (the default; `analysis/run_hall.sh` turns it off), every read a method kept gets
 `read_compression`: the gzip-compressed size of its sequence over its length, Charon's own measure, so the methods can be
@@ -116,7 +118,7 @@ Q15.7 for the microbial reads kept). A low-quality sample therefore makes the ot
 whether or not Charon classifies the reads it keeps any better.
 
 So the summary gives every count twice, in two views with the same columns: on all reads, and on the reads with a mean
-quality of at least `--min_eval_qual` (default 10) and a length of at least `--min_eval_length` (default 0), the same
+quality of at least `--min_eval_qual` (default 7) and a length of at least `--min_eval_length` (default 140), the same
 reads for every method (the thresholds are in `eval_min_qual` and `eval_min_length`). Columns of the second view have
 `_pass` before the method name. In each view every proportion and rate has one denominator, `num_reads[_pass]_<method>`:
 every input read in the view (counted from the input by `read_qualities`, the same for every method), whatever the
@@ -143,9 +145,9 @@ tables. The qualities come from the input reads (`read_qualities` in
 read with both mates' bases. Every read's `read_length` and `read_mean_q` are also in the per-read tables (`*_calls`,
 `*_leaks`), including reads which do not map.
 
-BLAST searches the reads which were called microbial and map to the human reference (`modules/blast.nf`, which takes any
-number of FASTA files). Reads which do not map to the reference at all are not searched, so a human read that
-does not map stays at tier 1. With `--fasta_csv sample,label,fasta`, `main.nf` runs only the same BLAST step, on FASTA
+BLAST searches the reads which were called microbial and have an alignment to the human reference, and with
+`--blast_unmapped` those which map nowhere, within the BLAST scope below (`modules/blast.nf`, which takes any number of
+FASTA files). With `--fasta_csv sample,label,fasta`, `main.nf` runs only the same BLAST step, on FASTA
 files you choose (`workflows/blast_fasta.nf`), and `analysis/unmapped_human_reads.py` uses it to check those reads where there is a truth table. With `--blast_db` the search is local: give the database path without extensions, e.g.
 `--blast_db /db/blast/core_nt`, or a directory holding a database named after it (`/db/blast/core_nt/core_nt.*`), `core_nt` or `nt`. The taxonomy files (`taxdb.btd`, `taxdb.bti`,
 `taxonomy4blast.sqlite3`) must be in the same directory: the run stops at the start if `taxonomy4blast.sqlite3`, which the
@@ -166,18 +168,78 @@ reads of all samples and methods are therefore searched together, once every sam
 - a local search has one attempt of up to 9 hours, so a chunk's two searches end within its 30-hour limit. A
   remote search is tried up to five times with a growing wait, and abandoned after `--blast_remote_timeout` (default `20m`)
   times the attempt number (20m, 40m, 60m, 80m, 100m). A search which finished is not repeated;
-- `--blast_max_reads` (default: all) searches a fixed random sample of that many reads per sample and method, plus
-  every read with a mean quality of at least `--min_eval_qual` (default 10), uncapped, so the leak rates on reads passing
-  the quality filter have every tier 2 candidate searched. `--blast_skip_methods charon_host_only` (comma-separated)
+- which reads are searched is set by the BLAST scope (below): every read passing the evaluation filter, plus a stratified
+  sample of the filtered reads. `--blast_max_reads` (default: all) caps the passing reads at a fixed random sample of that
+  many per sample and method, for test runs. `--blast_skip_methods charon_host_only` (comma-separated)
   searches nothing new for those methods: only reads already in the BLAST cache count for their tiers 3 and 4;
 - a read whose search still fails, or whose chunk task fails (killed, out of memory, out of time), is written as `failed` and gets
   `blast_failed = true` in the leak tables. It is counted in `num_microbial_map_host_blast_failed_<classifier>` and is neither
   shown to be human nor shown to be non-human. The run does not stop and the summaries are still written;
 - the summaries are written once the search is done, so with several samples they all come near the end of the run. A sample's
   slot (`--max_concurrent_samples`) is freed once every method has classified and mapped it, not when its summary is written;
-- the reads that BLAST is asked about (unique, before any `--blast_max_reads` cap) are published as
+- the reads that BLAST is asked about (unique, before the scope's selection) are published as
   `<outdir>/<sample>/<sample>_<method>_blast_queries.fasta.gz`, so the BLAST step can be run again later, for example against a
   local database or after remote searches failed. Read ids match the classifier's, so the hits can be joined back to the leak tables.
+
+### BLAST scope
+
+The reads BLAST searches are chosen the same way for every method, from each read's own length and mean quality
+(`read_qualities`: the Phred score of the mean error probability, as Charon's since v1.1.9), never from a method's calls
+or Charon's `F` status (`bin/blast_scope.py`, used by `pool_blast_queries.py` and `evaluate.py` alike):
+
+- **Candidates.** A kept read is a candidate if it has any alignment (primary, supplementary or secondary) to a human
+  contig, whatever its MAPQ or length, or (with `--blast_unmapped`) no alignment at all. A read whose alignments are all
+  to non-human contigs (EBV, fungi, Mycoplasma) is not searched: its mapping result stands. A read with both human and
+  non-human alignments (`map_state` `both`) is searched.
+- **Passing reads** (`passes_filter`: mean quality at least `--min_eval_qual`, default 7, and length at least
+  `--min_eval_length`, default 140) are all searched.
+- **Filtered reads** are searched only as a stratified random sample: `--blast_filtered_per_stratum` reads (default 0,
+  none) per sample, method and stratum. The strata are a cross of quality bands (`q0-4`, `q4-7`, `q7+`) and length bands
+  (`len0-70`, `len70-140`, `len140+`), less the passing cell (`q7+_len140+`): 8 strata. The band edges follow the
+  cutoffs (with `--min_eval_qual 10` the quality bands are `q0-4`, `q4-10`, `q10+`). A stratum's sample is the reads
+  with the lowest SHA-1 of `<--shuffle_seed><TAB><sample><TAB><read id>`: a uniform random sample, the same every run,
+  and a read sampled for one method is sampled for every method whose stratum holds it, so the cache serves them all.
+  The paper runs need a number per stratum, chosen from the BLAST budget.
+
+The stratum sizes, for extrapolating from the sample to every filtered read, are in `<sample>_<method>_strata.csv`
+(`stratum`, `n_reads` the candidates in it, `n_sampled`, `n_searched`, `n_failed`; the stratum `pass` is the passing
+candidates) and, as the BLAST step saw them, in `<outdir>/blast_strata.tsv`.
+
+### Per-read columns for the five categories
+
+The per-read tables (`*_leaks`, and the truth check's table) carry, besides the tier columns:
+
+| Column | Meaning |
+| --- | --- |
+| `map_state` | `unmapped` (no alignment), `human_good` (only human alignments, the best passing tier 2's aligned proportion and MAPQ tests), `human_weak` (only human alignments, the best failing them), `non_human` (only alignments to other contigs), `both` (human and non-human alignments); empty for a read that was not mapped (a host read outside the mapped sample). Also in `*_calls` |
+| `human_aln_good` | the best human alignment passes tier 2's tests (empty without one); says whether a `both` read is binned as a good or a weak human alignment |
+| `human_aln_*`, `nonhuman_aln_*` | the best human and the best non-human alignment: `ref`, `ref_name`, `pos` (1-based), `mapq`, `length` (read bases aligned), `prop` (of the read; for a primary, with its mate's supplementary pieces, as `total_aligned_prop`), `identity` (1 - NM / alignment columns), `type` (`primary`, `supplementary` or `secondary`). The best is the primary if it is on that side, else the highest alignment score. A secondary has MAPQ 0, so a human secondary never passes tier 2's tests |
+| `passes_filter` | the read passes `--min_eval_qual` and `--min_eval_length` (True for every read when there is no read quality table). Also in `*_calls` |
+| `filter_stratum` | the stratum of a read failing the filter, else empty |
+| `blast_searched`, `blast_failed` | the search of the read finished; it failed |
+| `blast_sampled`, `blast_stratum` | the read was searched as part of the stratified sample of filtered reads, and its stratum |
+| `blast_any_hit` | the read was searched and has a hit, human or not |
+| `human_bitscore`, `human_qcov`, `human_pident`, `human_hit` | the best human hit (by bitscore): bitscore, query coverage (%), identity (%), and where (`accession:start-end`) |
+| `nonhuman_bitscore`, `nonhuman_qcov`, `nonhuman_pident`, `nonhuman_acc`, `nonhuman_taxid`, `nonhuman_name` | the best non-human hit: bitscore, coverage, identity, subject accession, taxid and organism name (needs `taxdb` beside `--blast_db`) |
+| `blast_human_pass` | a human hit passing `--blast_min_cov` and `--blast_min_pident` (tier 3's BLAST test, whatever the mapping) |
+| `blast_human_specific` | that, and the human bitscore at least `--blast_bitscore_ratio` times the best non-human one (tier 4's test) |
+
+The kept reads are mapped with minimap2 `--secondary=yes -N 5`, so a non-human alignment beside a human primary (and the
+other way round) is seen. The primary alignment, its MAPQ, and every count from the mapping (tiers 1, 2 and 1a, the
+mapping columns, `unmapped`) are as before: they read only primary and supplementary records. Secondary records carry
+no sequence (`*`), so the SAM grows by a few hundred bytes to a few KB (long CIGAR) per secondary, only for reads that
+have them.
+
+### Truth check
+
+For a sample with a truth table (samplesheet column `truth`: `read_id<TAB>label`, no header, e.g. `read2truth.ont.tsv`
+or its curated version; a label in `--truth_human_labels`, default `human`, is human), the reads with non-human truth
+that any method did not keep (removed as human, left unclassified, or filtered out by Charon) are investigated as the
+kept reads are: all of them mapped (`<sample>/mapped/<sample>.truth_check.microbial.sam`), and BLASTed under the same
+scope, as the label `truth_check`. The result is `<sample>/<sample>_truth_check.parquet` (or `.csv.gz`), one row per
+read: `truth`, `not_kept_by` (the methods that did not keep it, comma-separated) and the per-read columns above, with
+`<sample>_truth_check_strata.csv`. Without a `truth` column nothing changes. With the kept reads' `*_leaks` tables this
+covers every read whose call disagrees with the truth, for the disagreement table.
 
 ### Reads kept for a closer look
 

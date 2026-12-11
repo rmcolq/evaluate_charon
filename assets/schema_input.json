@@ -2,7 +2,7 @@
     "$schema": "https://json-schema.org/draft/2020-12/schema",
     "$id": "https://raw.githubusercontent.com/rmcolq/evaluate_charon/main/assets/schema_input.json",
     "title": "evaluate_charon samplesheet (--input)",
-    "description": "One row per sample: FASTQ (fastq_1, and fastq_2 for read pairs) or a BAM/CRAM (bam, with paired true if it holds read pairs). The pipeline reads the first six columns by position (sample_id to shuffle), so new columns go after them. The metadata columns of the HPRC manifests are declared, without a type, so they are not reported as unidentified; any other column is allowed but reported.",
+    "description": "One row per sample: FASTQ (fastq_1, and fastq_2 for read pairs) or a BAM/CRAM (bam, with paired true if it holds read pairs). The pipeline reads the first seven columns by position (sample_id to truth), so new columns go after them. The metadata columns of the HPRC manifests are declared, without a type, so they are not reported as unidentified; any other column is allowed but reported.",
     "type": "array",
     "items": {
         "type": "object",
@@ -36,6 +36,13 @@
                 "type": "boolean",
                 "default": false,
                 "description": "Shuffle the reads before classifying (for FASTQ grouped by source, as Charon fits its model on the first reads)"
+            },
+            "truth": {
+                "type": "string",
+                "format": "file-path",
+                "exists": true,
+                "pattern": "^\\S+$",
+                "description": "Per-read truth table (read_id<TAB>label, no header; e.g. read2truth.ont.tsv or its curated version). The reads with non-human truth that a method did not keep are mapped and BLASTed (the truth check). Optional."
             },
             "population": {"description": "Metadata of the HPRC manifests, ignored by the pipeline"},
             "population_description": {"description": "Metadata, ignored"},

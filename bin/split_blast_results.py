@@ -4,7 +4,9 @@
 Each result line is "<search>\t<BLAST line>", <search> being "all", "nonhuman" or "human"; the query id (q<N>) is replaced by
 the read id. Every read whose search finished (now or in the cache) also gets a "searched\t<read id>" line, so a read
 searched without hits can be told from one that was never searched (e.g. left out by --blast_max_reads or
---blast_skip_methods). A read whose search failed, or whose chunk has no result file (its task failed), is written as
+--blast_skip_methods). A read in the stratified sample of filtered reads (selected.tsv's fourth column,
+"sampled:<stratum>"; see pool_blast_queries.py) also gets a "sampled\t<read id>\t<stratum>" line first, searched or not.
+A read whose search failed, or whose chunk has no result file (its task failed), is written as
 "failed\t<read id>". New results are added to the cache, if there is one; reads which were not searched this time
 take their results from it.
 
@@ -105,7 +107,7 @@ def main():
     wanted = set()  # (sample, read id) of selected.tsv
     with open(args.selected) as handle:
         for line in handle:
-            sample, _, read_id = line.rstrip("\n").split("\t")
+            sample, _, read_id = line.rstrip("\n").split("\t")[:3]
             wanted.add((sample, read_id))
 
     # Results of this run go to the cache, or to a spool directory with the same layout (<dir>/<sample>/<read>.txt/.done).
@@ -159,10 +161,13 @@ def main():
             outputs[(sample, method)] = stack.enter_context(open(f"out/{sample}/blast/{sample}.{method}.results_blastn.txt", "w"))
         with open(args.selected) as handle:
             for line in handle:
-                sample, method, read_id = line.rstrip("\n").split("\t")
+                fields = line.rstrip("\n").split("\t")
+                sample, method, read_id = fields[:3]
                 out = outputs.get((sample, method))
                 if out is None:
                     continue
+                if len(fields) > 3 and fields[3].startswith("sampled:"):
+                    out.write(f"sampled\t{read_id}\t{fields[3][len('sampled:'):]}\n")
                 base = os.path.join(store, sample, safe(read_id))
                 if (sample, read_id) not in failed and os.path.exists(base + ".done"):
                     out.write(f"searched\t{read_id}\n")
