@@ -9,7 +9,13 @@ include { extract_microbial_host_hits as extract_truth_check_queries } from '../
 include { minimap2_microbial as minimap2_uncalled } from '../modules/utils'
 include { extract_microbial_host_hits as extract_uncalled_queries } from '../modules/utils'
 include { blast } from '../modules/blast'
-include { uncalled_strata; uncalled_table; annotation_classes; donor_reads; donor_align; donor_sites_table } from '../modules/investigate'
+include { annotation_inputs } from '../modules/downloads'
+include { uncalled_strata; uncalled_table; annotation_classes } from '../modules/investigate'
+
+// The T2T annotation is used with --annotation, or when either annotation file is given as a local path
+def annotation_enabled() {
+    return params.annotation || [params.annotation_repeatmasker, params.annotation_censat].any{ v -> v && !v.toString().contains('://') }
+}
 
 // The methods enabled, by the name that labels them in all outputs
 def enabled_methods() {
@@ -23,7 +29,6 @@ workflow evaluate_dehosting {
     take:
     fastq_ch
     truth_ch    // [id, truth table] of the samples with one; may be empty
-    donor_ch    // [id, hap1, hap2] of the samples with donor assemblies (--donor_assemblies); may be empty
 
     main:
     mapping_index()
@@ -31,12 +36,12 @@ workflow evaluate_dehosting {
     ref_bed = file(resolve_path(params.ref_bed), type: "file", checkIfExists: true)
     // every read's length and quality, shared by all methods, for the leak rates on reads passing a quality filter
     read_qualities(fastq_ch)
-    // the annotation classes of T2T (--annotation_repeatmasker, --annotation_censat), or a placeholder
+    // the annotation classes of T2T (--annotation: --annotation_repeatmasker, --annotation_censat, downloaded once
+    // when URLs, modules/downloads.nf), or a placeholder
     def no_annotation = file("${projectDir}/assets/NO_FILE", checkIfExists: true)
-    if (params.annotation_repeatmasker || params.annotation_censat) {
-        def rm = params.annotation_repeatmasker ? file(resolve_path(params.annotation_repeatmasker), type: "file", checkIfExists: true) : no_annotation
-        def censat = params.annotation_censat ? file(resolve_path(params.annotation_censat), type: "file", checkIfExists: true) : no_annotation
-        annotation_classes(rm, censat, ref_bed)
+    if (annotation_enabled()) {
+        annotation_inputs()
+        annotation_classes(annotation_inputs.out.files.map{ files -> files[0] }, annotation_inputs.out.files.map{ files -> files[1] }, ref_bed)
         annotation = annotation_classes.out.classes
     } else {
         annotation = channel.value(no_annotation)
@@ -75,9 +80,11 @@ workflow evaluate_dehosting {
     mapped = reports.join(map_host.out, by: [0, 1]).join(minimap2_microbial.out.sam, by: [0, 1])
 
     // BLAST runs once for all samples and methods; every [id, method] gets a result file, empty if it had no queries
+    candidates = channel.empty()
     if (params.evaluate_microbial) {
         kept_reads = classified.map{ id, method, kept, host, report -> [id, method, kept] }
         extract_microbial_host_hits(minimap2_microbial.out.sam.join(kept_reads, by: [0, 1]), ref_bed)
+        candidates = extract_microbial_host_hits.out
 
         // Truth check (samples with a truth table): the reads with non-human truth that any method did not keep are
         // mapped (all of them) and BLASTed under the same scope as the kept reads, as the label truth_check
@@ -113,22 +120,6 @@ workflow evaluate_dehosting {
                          .join(minimap2_uncalled.out.sam.map{ id, label, sam -> [id, label.replaceFirst(/_uncalled$/, ''), sam] }, by: [0, 1])
                          .join(blast_branched.uncalled.map{ id, label, f -> [id, label.replaceFirst(/_uncalled$/, ''), f] }, by: [0, 1])
                          .combine(read_qualities.out, by: 0), ref_bed, annotation)
-
-        // Donor-distinguishing sites (--donor_assemblies): the kept reads investigated (every method's BLAST
-        // candidates) aligned to T2T, and to each of the donor's haplotypes
-        donor_reads(extract_microbial_host_hits.out.map{ id, _method, f -> [id, f] }.groupTuple().join(donor_ch.map{ row -> [row[0]] }))
-        def targets = donor_ch.map{ id, hap1, hap2 -> [[id, "hap1", hap1], [id, "hap2", hap2]] }.flatMap{ rows -> rows }
-            .mix(donor_ch.combine(refs).map{ row -> [row[0], "t2t", row[3]] })
-        donor_align(donor_reads.out.map{ id, reads, _kept_by -> [id, reads] }.combine(targets, by: 0))
-        donor_align.out
-            .map{ id, target, sam -> [id, [(target): sam]] }
-            .groupTuple(size: 3)
-            .map{ id, maps -> [id, maps.inject([:]){ acc, m -> acc + m }] }
-            .join(donor_reads.out.map{ id, _reads, kept_by -> [id, kept_by] })
-            .join(read_qualities.out)
-            .map{ id, sams, kept_by, quals -> [id, kept_by, sams.t2t, sams.hap1, sams.hap2, quals] }
-            .set{ donor_in }
-        donor_sites_table(donor_in, ref_bed)
     } else {
         def no_blast = file("${projectDir}/resources/NO_BLAST", checkIfExists: true)
         blast_results = reports.map{ id, method, report -> [id, method, no_blast] }
@@ -151,4 +142,9 @@ workflow evaluate_dehosting {
     // [id, method] once a method has classified and mapped a sample. Slots are freed on this, not on the summary,
     // which waits for the pooled BLAST of all samples and so for every sample to pass the gate.
     done = mapped.map{ row -> [row[0], row[1]] }
+    // for a dataset's own analysis after this one (workflows/hprc_donors.nf): [id, method, reads] of each method's
+    // investigated kept reads (BLAST candidates; empty without --evaluate_microbial), the mapping index, read qualities
+    candidates = candidates
+    refs = refs
+    read_quals = read_qualities.out
 }

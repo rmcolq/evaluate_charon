@@ -96,8 +96,14 @@ Main options:
 | `--blast_uncalled_per_stratum` | `100` | Charon's uncalled reads BLAST searched per stratum (confidence band x uncalled reason), sample and method, a seeded random sample: at most 800 per sample and method (0: none) |
 | `--uncalled_confidence_edges` | `2,4,7` | Charon confidence band edges (`confidence_band`, the uncalled strata) |
 | `--charon_guard_compression`, `--charon_guard_unique_prop` | from `--charon_args`, else Charon's | Charon's low-complexity guard thresholds, for `uncalled_reason` |
-| `--annotation_repeatmasker`, `--annotation_censat` | unset | T2T RepeatMasker (`.out`) and Cen/Sat (BED) annotation, for `annot_class` |
-| `--donor_assemblies` | unset | CSV `sample_id,hap1,hap2` of donor assemblies, for the donor-distinguishing sites (T2T coordinates) |
+| `--annotation` | `false` | annotation class of each read's human alignment (`annot_class`), from the two files below |
+| `--annotation_repeatmasker`, `--annotation_censat` | the T2T-CHM13 v2.0 RepeatMasker `.out` and Cen/Sat v2.1 BED URLs | each downloaded once into `<store_dir>/t2t_annotation/`; a local path is used instead (and turns `--annotation` on) |
+| `--hprc_donors` | `false` | HPRC donor analysis (`workflows/hprc_donors.nf`; only for samples from HPRC donors): donor-distinguishing sites (T2T coordinates); each sample's two HPRC release 2 assemblies downloaded once (md5-checked) into `<store_dir>/hprc_assemblies/<sample>/` and listed in `<outdir>/donor_assemblies.csv` |
+| `--donor_assembly_index` | `resources/hprc_release2_assemblies.csv` | where the assemblies come from: CSV `sample_id,haplotype,assembly,assembly_md5` (the 30 donors of `manifests/human_nanopore.csv`; HPRC's own release 2 index has the same columns) |
+| `--donor_assemblies` | unset | your own CSV `sample_id,hap1,hap2` instead of the download (implies `--hprc_donors`) |
+| `--hprc_vcf` | the HPRC release 2 MC v2.1 CHM13 wave VCF (URL) | with `--hprc_donors`: each donor's SNVs, read over https for that one sample (not downloaded) into `<store_dir>/donor_variants/`; a local copy (with `.tbi`) instead, or `''` for none |
+| `--af_source`, `--af_vcfs`, `--af_tag` | `1000g`, unset, `AF` | allele frequencies of the donors' SNVs: `1000g` (1000 Genomes on CHM13v2.0, 24 VCFs downloaded once, ~10 GB), `gnomad` (gnomAD v3.1.2 on CHM13, 43 GB, md5-checked) or `none`; `--af_vcfs` a glob of local VCFs instead. Written with the SNVs to `<outdir>/donor_variants/<sample>.tsv.gz` |
+| `--max_downloads` | `4` | input downloads at once |
 | `--max_cpus`, `--max_memory` | `16`, `128.GB` | caps for any one task; `-profile local` suits a laptop |
 
 `nextflow run main.nf --help` lists every parameter (from `nextflow_schema.json`). Parameters are checked against it
@@ -131,7 +137,9 @@ Per sample, in `<outdir>/<sample>/`:
   `<sample>_<charon method>_uncalled.parquet` and `_uncalled_strata.csv`: the uncalled reads, mapped, with their BLAST
   sample (with `--evaluate_microbial`);
 - `annotation/annotation_background.tsv`: bases per annotation class of T2T (with the annotation options);
-- `<sample>_donor_sites.parquet`: donor-distinguishing sites of the reads kept (with `--donor_assemblies`);
+- `<sample>_donor_sites.parquet`: donor-distinguishing sites of the reads kept (with `--hprc_donors` or
+  `--donor_assemblies`); `donor_assemblies.csv` and `donor_variants/<sample>.tsv.gz` (each donor's SNVs and allele
+  frequencies, for `analysis/identifying_content.py --donor_variants_dir`);
 - `<sample>_truth_check.csv.gz` and `<sample>_truth_check_strata.csv`: for a sample with a `truth` table, the reads
   with non-human truth that a method did not keep, mapped and BLASTed;
 - `blast/`, `mapped/`, `reads/`: BLAST results, alignments and the reads each tool kept.

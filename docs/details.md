@@ -279,14 +279,18 @@ method's search also covered them, so the sample's weights hold.
 
 ### Annotation class of the human alignments
 
-With `--annotation_repeatmasker` (T2T-CHM13 RepeatMasker, `.out`, or a BED with the class/family in column 4) and/or
-`--annotation_censat` (Cen/Sat BED), `annotation_classes` (`bin/annotation_class.py prepare`) builds one set of
+With `--annotation`, from `--annotation_repeatmasker` (T2T-CHM13 RepeatMasker, `.out`, or a BED with the class/family
+in column 4) and `--annotation_censat` (Cen/Sat BED), `annotation_classes` (`bin/annotation_class.py prepare`) builds one set of
 non-overlapping intervals per class, with priority where annotations overlap:
 
 - `satellite`: every Cen/Sat interval (satellite arrays, HORs, centromeric transitions), and RepeatMasker `Satellite/*`;
 - `simple_repeat`: RepeatMasker `Simple_repeat` and `Low_complexity`;
 - `other_repeat`: any other RepeatMasker class (LINE, SINE, LTR, DNA, rRNA, Unknown, ...);
 - `unique`: none of these.
+
+By default both are the published T2T-CHM13 v2.0 files (`chm13v2.0_RepeatMasker_4.1.2p1.2022Apr14.out`, 510 MB, and
+`chm13v2.0_censat_v2.1.bed`), downloaded once into `<store_dir>/t2t_annotation/` (see "Paper inputs downloaded by the
+pipeline"); a local path is used as it is, and on its own turns the annotation on.
 
 Chromosome names may be `chr1` or the reference's accessions. The genome background is
 `<outdir>/annotation/annotation_background.tsv` (`class`, `bases`, `fraction` of the human contigs of `--ref_bed`). Every
@@ -298,8 +302,10 @@ is the rest). Empty without a human alignment or without annotation inputs. `hum
 
 ### Donor-distinguishing sites
 
-With `--donor_assemblies` (CSV `sample_id,hap1,hap2`: each donor's two haplotype assemblies, FASTA, may be gzipped;
-samples not listed are skipped) the reads a method may release are compared with their donor's genome
+This part is specific to samples sequenced from HPRC donors, so it is its own workflow (`workflows/hprc_donors.nf`), run
+after the general evaluation with `--hprc_donors` (each sample's two HPRC release 2 haplotype assemblies downloaded from
+`--donor_assembly_index`; see "Paper inputs downloaded by the pipeline"), or with `--donor_assemblies` (your own CSV `sample_id,hap1,hap2`: each
+donor's two haplotype assemblies, FASTA, may be gzipped), samples not listed being skipped, the reads a method may release are compared with their donor's genome
 (`bin/donor_sites.py`). The reads are every method's BLAST candidates in the sample (kept, with a human or `both`
 alignment, or none with `--blast_unmapped`), each once. They are aligned with minimap2 (`--cs`, primary only) to T2T
 (the mapping index) and to each haplotype. The donor alignment is the primary alignment to
@@ -321,6 +327,45 @@ variants and their allele frequencies) is joined afterwards by `analysis/identif
 
 For read pairs the counts of both mates are summed under the pair id. The SAM files are in `<sample>/mapped/` as
 `<sample>.{t2t,hap1,hap2}.donor.sam`. Each haplotype is indexed on the fly (a few minutes and ~10-15 GB per haplotype for nanopore).
+
+### Paper inputs downloaded by the pipeline
+
+The paper's other inputs are fetched by the pipeline the first time they are needed, like the nohuman indexes. General
+reference inputs (the T2T annotation, usable with any dataset) are in `modules/downloads.nf`; the HPRC donor inputs
+(assemblies, SNVs, allele frequencies) only in the HPRC donor workflow (`workflows/hprc_donors.nf`, `--hprc_donors`).
+Each is one task per file, kept in `--store_dir` (`storeDir`, so a later run with the same `--store_dir` skips
+it), md5-checked where an md5 is published. Each takes a local path instead, which is used as it is. The download tasks
+need internet access. `bin/fetch.py` writes `<file>.part` and renames it only when complete and checked, so a failed
+download fails its task and stores nothing; `-resume` retries it. At most `--max_downloads` (4) run at once.
+
+| Input | Option (local alternative) | Stored in | md5 |
+| --- | --- | --- | --- |
+| T2T RepeatMasker `.out` and Cen/Sat BED | `--annotation` (`--annotation_repeatmasker`, `--annotation_censat` paths) | `<store_dir>/t2t_annotation/` | none published |
+| donor assemblies, both haplotypes of the run's samples | `--hprc_donors`, `--donor_assembly_index` (`--donor_assemblies` CSV) | `<store_dir>/hprc_assemblies/<sample>/` | each assembly's `.md5` file |
+| donor SNVs from the HPRC release 2 MC v2.1 CHM13 VCF | `--hprc_vcf` URL (a local copy) | `<store_dir>/donor_variants/<vcf>/<sample>/` | none (read, not stored) |
+| allele frequencies: 1000 Genomes CHM13v2.0 (24 VCFs) or gnomAD | `--af_source` (`--af_vcfs` glob) | `<store_dir>/allele_freq/<source>/` | gnomAD: Ensembl's md5sum.txt; 1000G: none published |
+
+- **Donor assemblies.** `resources/hprc_release2_assemblies.csv` lists both haplotypes of the 30 HPRC release 2 donors
+  of `manifests/human_nanopore.csv` (`sample_id`, `haplotype` 1/2, `assembly` URL, `assembly_md5` URL of its md5 file),
+  from HPRC's `assemblies_release2_v1.0.index.csv` (hprc_intermediate_assembly `data_tables`), which has the same
+  columns and can be given as `--donor_assembly_index` for other samples. Trio-phased haplotype 1 is paternal, 2
+  maternal; Hi-C-phased 1 and 2 are hap1 and hap2. Only the run's samples are downloaded (about 0.9 GB per haplotype).
+  The CSV the run used is written to `<outdir>/donor_assemblies.csv`.
+- **Donor SNVs.** Each donor's SNVs are read from `--hprc_vcf` with bcftools over https, for that one sample: the VCF
+  (2.5 GB) is streamed once per donor, never stored, and only the donor's table is kept:
+  `bcftools view -s <donor> -a | bcftools norm -m -any | bcftools view -v snps`. `-a` trims the alleles the donor
+  lacks and multiallelic records are split, so an SNV at a multiallelic site is kept (`-m2 -M2` would drop it), and a
+  genotype with one missing haplotype (`.|1`, common in this VCF) is kept. Contigs are written as `chr1`..`chrY`. A
+  donor missing from the VCF fails the task. With a local copy (`--hprc_vcf <path>`, with its `.tbi`) it is read from
+  disk instead.
+- **Allele frequencies.** The frequency VCFs are downloaded once per source. Per donor, only the donor's positions are
+  read from them (`bcftools view -R`), multiallelic records split, and the frequency joined to each SNV by
+  chrom:pos:ref>alt with contig names compared in one form (RefSeq/GenBank accessions, PanSN, `1`/`chr1`), as `af`
+  (`.` where the source has none). `1000g`: ΣAC/ΣAN over AFR, AMR, EAS, EUR and SAS (`AC_<pop>_unrel`,
+  `AN_<pop>_unrel`); `gnomad` or `--af_vcfs`: the `--af_tag` INFO field. Cached per donor and source in
+  `<store_dir>/donor_variants/<vcf>/<sample>/<source>/`.
+- `<outdir>/donor_variants/<sample>.tsv.gz` (no header: chrom, pos, ref, alt, gt, af) is copied out of the store on every
+  run, for `analysis/identifying_content.py --donor_variants_dir <outdir>/donor_variants` (no `--af_table` needed).
 
 ### Reads kept for a closer look
 

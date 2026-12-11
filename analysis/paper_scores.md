@@ -79,60 +79,19 @@ list is in C1's note, `charon_docs/notes/paper-scores-pipeline_columns.md`.
   `--af_source` (default `1000G_CHM13v2.0_unrelated_2504`, written to the `af_source` column). Contig names are
   compared as chr1..chr22, chrX, chrY, chrM: RefSeq (`NC_060925.1`) and GenBank (`CP068277.2`) accessions, PanSN
   (`CHM13#0#chr1`), `CHM13.chr1` and bare (`1`, `MT`) names all map to that, so the three sources need not agree.
-  A donor variant missing from the frequency source is `unknown_af`. Making the tables on ohta/kimura (bcftools
-  and htslib's tabix):
+  A donor variant missing from the frequency source is `unknown_af`. The pipeline makes both (`--hprc_donors`, with the
+  defaults `--hprc_vcf` = the wave VCF and `--af_source 1000g`; docs/details.md, "Paper inputs downloaded by the
+  pipeline"): `<outdir>/donor_variants/<sample>.tsv.gz` holds each donor's SNVs with `af` already joined, so no
+  `--af_table` is needed; `--af_source` here only names the source in the output (`gnomAD_v3.1.2_CHM13_liftover` for
+  the pipeline's `--af_source gnomad`):
 
   ```bash
-  # 1. The donors' SNVs, from the HPRC release 2 MC v2.1 CHM13 VCF (the wave VCF: 2.5 GB + 2.3 MB index)
-  HPRC=https://s3-us-west-2.amazonaws.com/human-pangenomics/pangenomes/freeze/release2/minigraph-cactus/v2.1/hprc-v2.1-mc-chm13
-  VCF=hprc-v2.1-mc-chm13.wave.vcf.gz
-  wget -c $HPRC/$VCF $HPRC/$VCF.tbi
-  bcftools view -h $VCF | grep -m3 '^##contig'      # any CHM13 naming is accepted
-  bcftools query -l $VCF | head                      # the donors' ids, as in --donor_assemblies
-  mkdir -p donor_variants
-  for D in $(tail -n +2 donor_assemblies.csv | cut -d, -f1); do
-    bcftools view -s $D -a -Ou $VCF \
-      | bcftools norm -m -any -Ou \
-      | bcftools view -v snps -Ou \
-      | bcftools query -f '%CHROM\t%POS\t%REF\t%ALT\t[%GT]\n' | gzip > donor_variants/$D.tsv.gz
-  done
-
-  # 2. Their frequencies, from 1000 Genomes on CHM13v2.0 (2504 unrelated samples, per-superpopulation counts;
-  #    24 VCFs, about 10 GB)
-  KG=https://s3-us-west-2.amazonaws.com/human-pangenomics/T2T/CHM13/assemblies/variants/1000_Genomes_Project/chm13v2.0/unrelated_samples_2504/allele_freq
-  mkdir -p kg
-  for c in $(seq 1 22) X Y; do
-    F=1KGP.CHM13v2.0.chr$c.recalibrated.snp_indel.pass.withafinfo.vcf.gz
-    wget -c -P kg $KG/$F $KG/$F.tbi
-  done
-  bcftools view -h kg/1KGP.CHM13v2.0.chr21.recalibrated.snp_indel.pass.withafinfo.vcf.gz \
-    | grep -E '^##INFO=<ID=A[CN]_' | head -20        # expect AC_<superpop>_unrel (Number=A) and AN_<superpop>_unrel
-  for f in kg/*.withafinfo.vcf.gz; do tabix -l $f; done | sort -u > kg_contigs.txt
-  analysis/identifying_content.py regions --donor_variants_dir donor_variants --contigs kg_contigs.txt --out kg_regions.tsv
-  # global AF = summed AC / summed AN over the five superpopulations (adjust the labels to the header above)
-  FMT='%CHROM\t%POS\t%REF\t%ALT'
-  for p in AFR AMR EAS EUR SAS; do FMT="$FMT\t%INFO/AC_${p}_unrel\t%INFO/AN_${p}_unrel"; done
-  for f in kg/*.withafinfo.vcf.gz; do
-    bcftools view -R kg_regions.tsv -v snps -Ou $f | bcftools norm -m -any -Ou | bcftools query -f "$FMT\n"
-  done | awk -F'\t' -v OFS='\t' '{ac = 0; an = 0; for (i = 5; i < NF; i += 2) { if ($i != ".") ac += $i;
-           if ($(i + 1) != ".") an += $(i + 1) } print $1, $2, $3, $4, (an > 0 ? ac / an : ".") }' \
-    | gzip > af_1000g.tsv.gz
-
-  # 2'. Or gnomAD v3.1.2 lifted to CHM13 (Ensembl rapid release; one 43 GB VCF + 2.7 MB index; download it first:
-  #     bcftools -R over https with millions of positions would be very slow)
-  wget -c https://ftp.ensembl.org/pub/rapid-release/species/Homo_sapiens/GCA_009914755.4/ensembl/variation/2022_10/vcf/Homo_sapiens-GCA_009914755.4-2022_10-gnomad.vcf.gz https://ftp.ensembl.org/pub/rapid-release/species/Homo_sapiens/GCA_009914755.4/ensembl/variation/2022_10/vcf/Homo_sapiens-GCA_009914755.4-2022_10-gnomad.vcf.gz.tbi
-  GN=Homo_sapiens-GCA_009914755.4-2022_10-gnomad.vcf.gz
-  bcftools view -h $GN | grep '^##INFO' | head      # the allele-frequency tag: AF is assumed below
-  tabix -l $GN > gnomad_contigs.txt
-  analysis/identifying_content.py regions --donor_variants_dir donor_variants --contigs gnomad_contigs.txt --out gnomad_regions.tsv
-  bcftools view -R gnomad_regions.tsv -v snps -Ou $GN | bcftools norm -m -any -Ou \
-    | bcftools query -f '%CHROM\t%POS\t%REF\t%ALT\t%INFO/AF\n' | gzip > af_gnomad.tsv.gz
-
-  # 3. The analysis
-  analysis/identifying_content.py --outdir out_hprc --donor_variants_dir donor_variants --af_table af_1000g.tsv.gz \
+  analysis/identifying_content.py --outdir out_hprc --donor_variants_dir out_hprc/donor_variants \
     --first_group_size 10 --results results/identifying_content
-  #   gnomAD instead: --af_table af_gnomad.tsv.gz --af_source gnomAD_v3.1.2_CHM13_liftover
   ```
+
+  Donor tables made another way (five columns, no af) take `--af_table` (chrom, pos, ref, alt, af); the `regions`
+  subcommand writes the donors' positions under a frequency VCF's own contig names, for `bcftools view -R`.
 
   Only reads that differ from T2T are seen, so "reads overlapping a donor variant but carrying the reference allele"
   cannot be counted from substitution lists; reported instead: donor sites in the VCF (`n_vcf_variants_carried`) and

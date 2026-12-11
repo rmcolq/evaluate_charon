@@ -2,8 +2,8 @@
 /*
  * Further investigation of the reads for the paper (modules/evaluate_dehosting.nf runs these):
  * - Charon's uncalled reads: the strata of their BLAST sample, and their per-read table (bin/uncalled.py);
- * - the annotation class of T2T (RepeatMasker, Cen/Sat) for each read's human alignment (bin/annotation_class.py);
- * - donor-distinguishing sites of the kept reads, from their alignment to the donor's assemblies (bin/donor_sites.py).
+ * - the annotation class of T2T (RepeatMasker, Cen/Sat) for each read's human alignment (bin/annotation_class.py).
+ * The HPRC donor-distinguishing sites are in modules/hprc_donors.nf (workflows/hprc_donors.nf, --hprc_donors).
  */
 include { minimap2_preset; tool_version; charon_guard_args; paired_input; blast_min_cov; blast_min_pident } from './utils'
 
@@ -94,88 +94,5 @@ process annotation_classes {
     """
     printf 'chrom\\tstart\\tend\\tclass\\n' | gzip > annotation_classes.tsv.gz
     printf 'class\\tbases\\tfraction\\n' > annotation_background.tsv
-    """
-}
-
-// The kept reads of a sample investigated for donor-distinguishing sites (the BLAST candidates of every method: a human
-// alignment, or none with --blast_unmapped), each once, and which methods kept each (read<TAB>method)
-process donor_reads {
-
-    label "process_single"
-    tag "${unique_id}"
-    container "community.wave.seqera.io/library/samtools:1.21--1929a413d00e1d7a"
-
-    input:
-    tuple val(unique_id), path(queries, stageAs: "queries/*")
-
-    output:
-    tuple val(unique_id), path("${unique_id}.donor_reads.fasta"), path("${unique_id}.kept_by.tsv")
-
-    script:
-    // the query files are named <sample>.<method>.query.fasta (extract_microbial_host_hits)
-    """
-    : > ${unique_id}.kept_by.tsv
-    for f in queries/*; do
-      method=\$(basename "\$f" .query.fasta)
-      method=\${method#${unique_id}.}
-      grep '^>' "\$f" | sed 's/^>//; s/[ \\t].*//' | awk -v m="\$method" '{print \$0 "\\t" m}' >> ${unique_id}.kept_by.tsv || true
-    done
-    cat queries/* | awk '/^>/ {name=\$1; keep=!(name in seen); seen[name]} keep' > ${unique_id}.donor_reads.fasta
-    """
-
-    stub:
-    """
-    touch ${unique_id}.donor_reads.fasta ${unique_id}.kept_by.tsv
-    """
-}
-
-// The reads aligned (primary only, --cs) to one target: T2T (the mapping index) or a donor haplotype
-process donor_align {
-
-    label "process_medium"
-    tag "${unique_id} ${target_name}"
-    container "community.wave.seqera.io/library/minimap2:2.28--78db3d0b6e5cb797"
-
-    input:
-    tuple val(unique_id), path(reads), val(target_name), path(target)
-
-    output:
-    tuple val(unique_id), val(target_name), path("${unique_id}.${target_name}.donor.sam")
-
-    script:
-    """
-    minimap2 -ax ${minimap2_preset()} --cs --secondary=no -t ${task.cpus} ${target} ${reads} --sam-hit-only > ${unique_id}.${target_name}.donor.sam
-    """
-
-    stub:
-    """
-    printf '@HD\\tVN:1.6\\n' > ${unique_id}.${target_name}.donor.sam
-    """
-}
-
-// <sample>_donor_sites: donor-distinguishing sites of each read against T2T
-process donor_sites_table {
-
-    label "process_low"
-    tag "${unique_id}"
-    container 'community.wave.seqera.io/library/simplesam_numpy_pandas_pip_taxoniq:3af1649bdaf86fca'
-
-    input:
-    tuple val(unique_id), path(kept_by), path(t2t_sam), path(hap1_sam), path(hap2_sam), path(read_quals)
-    path(ref_bed)
-
-    output:
-    path "${unique_id}_donor_sites.*"
-
-    script:
-    """
-    donor_sites.py --sample ${unique_id} --t2t_sam ${t2t_sam} --hap1_sam ${hap1_sam} --hap2_sam ${hap2_sam} --kept_by ${kept_by} \
-      --read_quals ${read_quals} --ref_bed ${ref_bed} \
-      --min_eval_qual ${params.min_eval_qual} --min_eval_length ${params.min_eval_length} --out ${unique_id}_donor_sites
-    """
-
-    stub:
-    """
-    printf 'read_id\\n' | gzip > ${unique_id}_donor_sites.csv.gz
     """
 }
