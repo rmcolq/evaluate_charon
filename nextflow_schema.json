@@ -68,7 +68,9 @@
                 "charon_args": {"type": "string", "default": "", "description": "Extra options for charon dehost, e.g. \"--confidence 10\"."},
                 "deacon_index": {"type": "string", "default": "panhuman-1", "description": "deacon index to fetch."},
                 "nohuman_db_version": {"type": "string", "default": "HPRC.r1", "description": "nohuman index version (nohuman --list-db-versions) of the nohuman method; HPRC.r1 for the main comparison."},
-                "nohuman_r2_db_version": {"type": "string", "default": "HPRC.r2", "description": "nohuman index version of the nohuman_r2 method."}
+                "nohuman_r2_db_version": {"type": "string", "default": "HPRC.r2", "description": "nohuman index version of the nohuman_r2 method."},
+                "nohuman_index": {"type": "string", "format": "path", "description": "An existing nohuman database for the nohuman method (Kraken2 directory, or a --db root nohuman downloaded into), used instead of downloading --nohuman_db_version."},
+                "nohuman_r2_index": {"type": "string", "format": "path", "description": "An existing nohuman database for the nohuman_r2 method, used instead of downloading --nohuman_r2_db_version."}
             }
         },
         "evaluation": {
@@ -116,8 +118,8 @@
                 "blast_chunk_reads": {"type": "integer", "description": "Reads per search. Unset: 5000 local, 20 remote."},
                 "blast_max_reads": {"type": "integer", "description": "Search a fixed random sample of this many of the reads passing the evaluation filter per sample and method. Unset: all of them."},
                 "truth_human_labels": {"type": "string", "default": "human", "description": "Comma-separated labels of the human reads in the samplesheet's truth tables; any other label is not human."},
-                "blast_filtered_per_stratum": {"type": "integer", "default": 0, "minimum": 0, "description": "Filtered reads (failing --min_eval_qual or --min_eval_length) searched per stratum (quality band x length band), sample and method, a seeded random sample. 0: none."},
-                "blast_uncalled_per_stratum": {"type": "integer", "default": 0, "minimum": 0, "description": "Charon's uncalled reads passing the evaluation filter BLASTed per stratum (confidence band x uncalled reason), sample and Charon method, a seeded random sample. 0: none."},
+                "blast_filtered_per_stratum": {"type": "integer", "default": 100, "minimum": 0, "description": "Filtered reads (failing --min_eval_qual or --min_eval_length) searched per stratum (quality band x length band), sample and method, a seeded random sample (at most 800 per sample and method with the 8 strata). 0: none."},
+                "blast_uncalled_per_stratum": {"type": "integer", "default": 100, "minimum": 0, "description": "Charon's uncalled reads passing the evaluation filter BLASTed per stratum (confidence band x uncalled reason), sample and Charon method, a seeded random sample (at most 800 per sample and method with the 8 strata). 0: none."},
                 "uncalled_confidence_edges": {"type": "string", "default": "2,4,7", "pattern": "^[0-9.]+(,[0-9.]+)*$", "description": "Edges of Charon's confidence bands (confidence_band, the uncalled strata), comma-separated."},
                 "charon_guard_compression": {"type": "number", "minimum": 0, "description": "Charon's low-complexity guard compression threshold, for uncalled_reason. Unset: from --charon_args, else Charon's default (0.25; pairs 0.3). 0: no guard."},
                 "charon_guard_unique_prop": {"type": "number", "minimum": 0, "description": "Charon's low-complexity guard microbial-unique share threshold, for uncalled_reason. Unset: from --charon_args, else Charon's default (0.3)."},
