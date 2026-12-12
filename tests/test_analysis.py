@@ -86,6 +86,20 @@ class Analysis(unittest.TestCase):
         self.assertGreater(totals["leaks_per_million_tier2_hi"], totals["leaks_per_million_tier2"])
         self.assertAlmostEqual(totals["leaks_per_kept_tier2"], 6 / 200)
         self.assertTrue(totals["blast_complete_all_samples"])
+        self.assertFalse(os.path.exists(os.path.join(results, "missing.tsv")))
+
+    def test_combine_summaries_reports_missing_sample(self):
+        # a second method with a summary for S1 only, as when its task failed on S2 and was ignored
+        src = os.path.join(self.out, "S1", "S1_charon_summary.csv")
+        with open(src) as f:
+            text = f.read().replace("_charon", "_deacon")
+        with open(os.path.join(self.out, "S1", "S1_deacon_summary.csv"), "w") as f:
+            f.write(text)
+        results = os.path.join(self.tmp.name, "cs_missing")
+        proc = run("combine_summaries.py", "--outdir", self.out, "--results", results, cwd=self.tmp.name)
+        gaps = pd.read_csv(os.path.join(results, "missing.tsv"), sep="\t")
+        self.assertEqual(gaps.values.tolist(), [["deacon", "S2"]])
+        self.assertIn("deacon: S2", proc.stderr)
 
     def test_score_truth(self):
         truth = os.path.join(self.tmp.name, "truth.tsv")

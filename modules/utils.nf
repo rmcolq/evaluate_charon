@@ -165,6 +165,13 @@ process bam_to_fastq {
         """
     } else {
         """
+        # a file holding pairs needs paired true: as single-end, both mates would become reads with the same id.
+        # Only the first records are looked at (reading on stops at head, so samtools' exit status is ignored).
+        n_paired=\$( (samtools view ${ref} ${bam} || true) | head -1000 | awk '\$2 % 2 == 1' | wc -l)
+        if [ "\$n_paired" -gt 0 ]; then
+          echo "${bam} holds read pairs: set paired true in its samplesheet row" >&2
+          exit 1
+        fi
         # host evaluation and charon's model use the first reads, which in a sorted file all come from chr1
         sorted=\$(samtools view -H ${ref} ${bam} | grep -c "SO:coordinate" || true)
         if [ "\$sorted" -gt 0 ]; then

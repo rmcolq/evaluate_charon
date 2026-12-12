@@ -142,7 +142,7 @@
             "properties": {
                 "max_concurrent_samples": {"type": "integer", "default": 1, "minimum": 1, "description": "Samples in flight at once; the per-step task limits follow it. Give it on the command line, not in a -c config."},
                 "slot_dir": {"type": "string", "description": "Directory of the sample slots; use one per concurrent pipeline run. Unset: .charon_slots in the launch directory."},
-                "slot_timeout": {"type": "integer", "default": 1440, "description": "Minutes after which a leftover slot (from a killed run) is reclaimed."},
+                "slot_timeout": {"type": "integer", "default": 1440, "description": "With --reset_slots false: minutes after which a leftover slot (from a killed run) is reclaimed. Not used with --reset_slots true, which empties the slot directory at the start instead."},
                 "reset_slots": {"type": "boolean", "default": true, "description": "Clear the slot directory at the start and end of the run."},
                 "eager_cleanup": {"type": "boolean", "default": true, "description": "Delete task files once used (nf-boost); cleaned tasks re-run on -resume."}
             }

@@ -175,4 +175,9 @@ workflow {
 
     onComplete:
     if (params.reset_slots) file(params.slot_dir).deleteDir()
+    // a failed per-sample task is ignored so that the other samples carry on (conf/base.config); say so, as its sample
+    // and method then have no summary and the pooled totals are over fewer samples for that method
+    if (workflow.stats.ignoredCount > 0) {
+        log.warn "${workflow.stats.ignoredCount} task(s) failed and were ignored, so some samples or methods have no summary. Check execution_trace.txt (status FAILED) before using the totals; analysis/combine_summaries.py lists what is missing."
+    }
 }

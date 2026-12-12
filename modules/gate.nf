@@ -3,7 +3,9 @@
 /*
  * Limits how many samples are in flight at once, so that large inputs do not fill the disk. A slot is a directory
  * <slot_dir>/<unique_id>, removed by release_slot, or by the errorStrategy in conf/base.config when a sample fails.
- * Slots older than --slot_timeout minutes are reclaimed (e.g. after a killed run).
+ * With --reset_slots false, slots older than --slot_timeout minutes are reclaimed (e.g. after a killed run). With
+ * --reset_slots true (the default) the slot directory is emptied at the start instead, and no slot is reclaimed by age:
+ * a slot's time is never refreshed, so a sample still running after the timeout would lose its slot.
  */
 
 process acquire_slot {
@@ -20,11 +22,13 @@ process acquire_slot {
     tuple val(unique_id), val(source)
 
     script:
+    def reclaim = params.reset_slots ? "" :
+        "find \"\$slots\" -mindepth 1 -maxdepth 1 -type d -mmin +${params.slot_timeout} -exec rm -rf {} +"
     """
     slots="${params.slot_dir}"
     mkdir -p "\$slots"
     while true; do
-      find "\$slots" -mindepth 1 -maxdepth 1 -type d -mmin +${params.slot_timeout} -exec rm -rf {} +
+      ${reclaim}
       n=\$(find "\$slots" -mindepth 1 -maxdepth 1 -type d | wc -l)
       if [ "\$n" -lt ${params.max_concurrent_samples} ]; then
         mkdir -p "\$slots/${unique_id}"

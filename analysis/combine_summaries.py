@@ -5,6 +5,9 @@ Reads every `<outdir>/<sample>/<sample>_<method>_summary.csv` (one row each; col
 
   * per_sample.tsv     one row per sample and method, the method suffix dropped from the column names, so methods
                        line up column by column
+  * missing.tsv        only when some method has no summary for a sample that another method has (a task that
+                       failed and was ignored): one row per method and missing sample. The totals of such methods are
+                       over different samples, so the run should be completed or the comparison restricted first.
   * method_totals.tsv  one row per method and view (all reads, and _pass: the reads passing --min_eval_qual and
                        --min_eval_length): counts summed over samples, then pooled leak rates per million reads and per
                        kept read, each with a 95% Wilson interval, and the spread of the per-sample rates (median,
@@ -19,6 +22,7 @@ import argparse
 import math
 import os
 import re
+import sys
 
 import pandas as pd
 
@@ -56,6 +60,15 @@ def load(outdir):
             out[key[: -len(f"_{method}")] if key.endswith(f"_{method}") else key] = value
         rows.append(out)
     return pd.DataFrame(rows)
+
+
+def missing(per_sample):
+    """[method, sample] for every sample that has a summary for some method but not for this one."""
+    samples = set(per_sample["sample"])
+    rows = [{"method": method, "sample": sample}
+            for method, group in per_sample.groupby("method")
+            for sample in sorted(samples - set(group["sample"]))]
+    return pd.DataFrame(rows, columns=["method", "sample"])
 
 
 def totals(per_sample):
@@ -106,6 +119,16 @@ def main():
         raise SystemExit(f"no *_summary.csv under {args.outdir}/*/")
     os.makedirs(args.results, exist_ok=True)
     per_sample.to_csv(os.path.join(args.results, "per_sample.tsv"), sep="\t", index=False)
+    gaps = missing(per_sample)
+    gaps_path = os.path.join(args.results, "missing.tsv")
+    if len(gaps):
+        gaps.to_csv(gaps_path, sep="\t", index=False)
+        print(f"WARNING: {len(gaps)} sample/method summaries are missing, so these methods are pooled over different "
+              f"samples (see {gaps_path}):", file=sys.stderr)
+        for method, group in gaps.groupby("method"):
+            print(f"  {method}: {', '.join(group['sample'])}", file=sys.stderr)
+    elif os.path.exists(gaps_path):
+        os.remove(gaps_path)
     method_totals = totals(per_sample)
     method_totals.to_csv(os.path.join(args.results, "method_totals.tsv"), sep="\t", index=False)
     show = ["method", "view", "n_samples", "num_reads", "num_microbial", "num_leak_tier2", "leaks_per_million_tier2",
