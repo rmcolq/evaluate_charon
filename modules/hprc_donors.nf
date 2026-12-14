@@ -205,8 +205,10 @@ process donor_af {
         contigs.txt - | sort -k1,1 -k2,2n -u > regions.tsv
     : > af.tsv
     if [ -s regions.tsv ]; then
+        # -G: only INFO is read, and the 1000g files list 2504 samples in the header but carry no genotype
+        # columns, which bcftools refuses to write back out as BCF
         while read -r f; do
-            bcftools view -R regions.tsv -v snps -Ou "\$f" | bcftools norm -m -any -Ou | bcftools query -f '${fmt}'
+            bcftools view -G -R regions.tsv -v snps -Ou "\$f" | bcftools norm -m -any -Ou | bcftools query -f '${fmt}'
         done < vcfs.txt \\
           | awk -F '\\t' -v OFS='\\t' '${norm_awk()} BEGIN { init_norm() } { ${af_expr}; print norm(\$1), \$2, \$3, \$4, af }' > af.tsv
     fi
