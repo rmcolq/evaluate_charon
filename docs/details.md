@@ -94,8 +94,12 @@ non-human hits scored higher.
 The `--blast_db` searches use `-task megablast`. The `--blast_human_db` search uses `dc-megablast` for nanopore reads,
 which finds hits in error-rich reads that megablast misses, and megablast for Illumina. `dc-megablast` is not used against
 `core_nt`, where it is far too slow (one chunk of ~5,000 nanopore reads did not finish in 20 hours), so for nanopore reads
-`--blast_human_db` is the sensitive human search. `--blast_task` sets the task for all searches. Every search keeps hits
-down to the tier 3 identity (at most 85%). Cached BLAST results are kept per database
+`--blast_human_db` is the sensitive human search. For nanopore reads the best human bitscore (dc-megablast against
+human_genome) is therefore compared with a best non-human bitscore from megablast against core_nt, in the tier 4 /
+strong-human ratio test and when the higher bitscore decides between weak human and weak non-human. The two tasks score
+differently (dc-megablast extends further through sequencing errors), which can favour the human side; this is a
+deliberate trade for sensitivity and should be stated in the Methods. Illumina reads use megablast for both.
+`--blast_task` sets the task for all searches. Every search keeps hits down to the tier 3 identity (at most 85%). Cached BLAST results are kept per database
 and its release date, task, identity, `--blast_max_targets` and human database (with its release date and task):
 `<store_dir>/blast_cache/<db>-<date>_<task>_pid<identity>_max<n>[_human-<db>-<date>-<task>]/`, so changing any of them,
 or updating a database, searches again. The release date is `last-updated` in the database's

@@ -62,7 +62,8 @@ def cigar_summary(cigar):
 
 def load_map_info_from_sam(sam):
     # One entry per read name. For paired reads both mates share a name, and the pair is described by the
-    # mate with the longer alignment; mates_mapped says how many of the pair mapped.
+    # mate with the higher alignment score (AS), then the longer alignment, the same mate load_alignment_details picks
+    # when both primaries are on one side; mates_mapped says how many of the pair mapped.
     best = {}
     sys.stderr.write("LOAD MAP INFO FROM: " + sam + "\n")
     if (os.path.getsize(sam) > 0):
@@ -98,9 +99,10 @@ def load_map_info_from_sam(sam):
             entry["query_start"] = clip_right if status & 0x10 else clip_left
             entry["query_end"] = entry["query_start"] + aligned
             entry["_mate"] = mate
+            entry["_score"] = float(x.tags.get("AS", -1))
             if read_id in best:
                 other = best[read_id]
-                if entry["mapped_length"] > other["mapped_length"]:
+                if (entry["_score"], entry["mapped_length"]) > (other["_score"], other["mapped_length"]):
                     entry["mates_mapped"] = other["mates_mapped"] + 1
                     best[read_id] = entry
                 else:
@@ -111,6 +113,7 @@ def load_map_info_from_sam(sam):
                 sys.stderr.write("Processed " + str(len(best)) + "\n")
         in_file.close()
         for read_id, entry in best.items():
+            entry.pop("_score")
             n_supp, supp_aligned = supplementary.get((read_id, entry.pop("_mate")), (0, 0))
             entry["n_supplementary"] = n_supp
             entry["supp_aligned_length"] = supp_aligned
@@ -318,10 +321,13 @@ def load_blast_info(blast_results):
                 entry.setdefault("_nonhuman_lines", []).append((staxids, sscinames, pident))
                 continue
             entry["_all_run"] = True
-            if add_taxon(entry, seen, qseqid, staxids, sscinames, pident) and human:
+            add_taxon(entry, seen, qseqid, staxids, sscinames, pident)
+            # every human hit counts, whether or not the taxon summary lists it (it skips hits below 90% identity
+            # after the first taxon, which would miss nanopore human hits at 70-90%)
+            if human:
                 entry["blast_human"] = True
                 entry["human_accs"].append(f"{sacc}:{sstart}-{send}")
-                entry["pident"] = pident
+                entry["pident"] = max(entry["pident"], pident)
     for read_id in (failed_ids | searched_ids | set(sampled)) - set(details):
         details[read_id] = new_blast_entry(read_id)
     for entry in details.values():
