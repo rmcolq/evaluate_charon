@@ -78,6 +78,19 @@ class BlastSearched(unittest.TestCase):
         self.assertFalse(df.loc["failed_read", "blast_searched"])
         self.assertTrue(df.loc["failed_read", "blast_failed"])
 
+    def test_a_human_hit_below_90_after_another_taxon_counts(self):
+        # no human database: the unfiltered search's first hit is a bacterium, then a human hit at 80% identity. The
+        # taxon summary leaves the human hit out (below 90% after the first taxon), but it is still a human hit
+        bacterium = "\t".join(["r", "acc2", "E. coli", "562", "1", "100", "1e-50", "95.0", "100", "190.0", "95"])
+        human = "\t".join(["r", "acc1", "Homo sapiens", "9606", "1", "100", "1e-40", "80.0", "100", "150.0", "90"])
+        with tempfile.TemporaryDirectory() as tmp:
+            path = write(os.path.join(tmp, "blast.txt"), f"searched\tr\nall\t{bacterium}\nall\t{human}\n")
+            df = evaluate.load_blast_info(path).set_index("read_id")
+        self.assertTrue(df.loc["r", "blast_human"])
+        self.assertEqual(df.loc["r", "pident"], 80.0)
+        self.assertEqual(df.loc["r", "taxids"], "562")
+        self.assertTrue(evaluate.good_human_hit(df, 50, 70).loc["r"])
+
     def test_a_pair_is_searched_if_either_mate_was(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = write(os.path.join(tmp, "blast.txt"), "searched\tpair/1\nfailed\tpair/2\n")
@@ -175,6 +188,23 @@ class PairedMapping(unittest.TestCase):
         self.assertEqual(df["mates_mapped"].iloc[0], 2)
         self.assertEqual(df["n_supplementary"].iloc[0], 0)
         self.assertAlmostEqual(df["total_aligned_prop"].iloc[0], 0.5)
+
+    def test_a_pair_is_described_by_its_higher_scoring_mate(self):
+        # mate 1 aligns longer but to a fungus with a low score; mate 2 aligns to chr1 with the higher score. Tier 2
+        # and map_state both describe the pair by mate 2
+        evaluate.human_contigs.clear()
+        evaluate.human_contigs.update(evaluate.load_ref_bed(REF_BED))
+        seq, qual = "A" * 150, "I" * 150
+        sam = (f"@SQ\tSN:{CHR1}\tLN:248387328\n@SQ\tSN:{FUNGUS}\tLN:230218\n"
+               f"p\t65\t{FUNGUS}\t100\t60\t150M\t=\t5000\t0\t{seq}\t{qual}\tNM:i:20\tAS:i:100\tde:f:0.1\n"
+               f"p\t129\t{CHR1}\t5000\t60\t140M10S\t=\t100\t0\t{seq}\t{qual}\tNM:i:0\tAS:i:280\tde:f:0\n")
+        with tempfile.TemporaryDirectory() as tmp:
+            path = write(os.path.join(tmp, "p.sam"), sam)
+            df = evaluate.load_map_info_from_sam(path)
+            details = evaluate.load_alignment_details([path])
+        self.assertEqual(df["ref"].iloc[0], CHR1)
+        self.assertEqual(df["mates_mapped"].iloc[0], 2)
+        self.assertEqual(details["human_aln_ref"].iloc[0], CHR1)
 
 
 class AlignmentTable(unittest.TestCase):

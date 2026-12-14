@@ -3,7 +3,7 @@
 // Specific to samples whose donors have HPRC assemblies and genotypes; the rest of the pipeline is general.
 
 include { minimap2_preset } from './utils'
-include { url_name } from './fetch'
+include { url_name; recorded_md5 } from './fetch'
 
 // The kept reads of a sample investigated for donor-distinguishing sites (the BLAST candidates of every method: a human
 // alignment, or none with --blast_unmapped), each once, and which methods kept each (read<TAB>method)
@@ -88,7 +88,8 @@ process donor_sites_table {
     """
 }
 
-// 1000 Genomes on CHM13v2.0, 2504 unrelated samples, per-superpopulation counts (no md5 published)
+// 1000 Genomes on CHM13v2.0, 2504 unrelated samples, per-superpopulation counts (no md5 published: checked against the
+// md5s recorded in resources/download_md5s.tsv)
 def kg_url() {
     return 'https://s3-us-west-2.amazonaws.com/human-pangenomics/T2T/CHM13/assemblies/variants/1000_Genomes_Project/chm13v2.0/unrelated_samples_2504/allele_freq'
 }
@@ -104,12 +105,25 @@ def gnomad_files() {
             ["${url_name(url)}.tbi".toString(), "${url}.tbi".toString(), '50330a1cac06dd2c6073b8d95487483e']]
 }
 
+// The folder donor_af stores a donor's frequencies under: --af_source, plus --af_tag where it is read (not 1000g) and
+// a short hash of the --af_vcfs glob when given, so that another tag or other files are not served old tables. The
+// default (1000g, downloaded) keeps the plain name "1000g".
+def af_store_label() {
+    def label = params.af_source.toString()
+    if (label != "1000g")
+        label += "_${params.af_tag}"
+    if (params.af_vcfs)
+        label += "_${params.af_vcfs.toString().md5().take(8)}"
+    return label
+}
+
 // [name, url, md5] of the frequency VCFs (and indexes) of --af_source
 def af_source_files(String source) {
     if (source == "1000g") {
         return ((1..22).collect{ c -> "chr${c}" } + ["chrX", "chrY"]).collectMany{ c ->
             def name = "1KGP.CHM13v2.0.${c}.recalibrated.snp_indel.pass.withafinfo.vcf.gz"
-            [[name, "${kg_url()}/${name}".toString(), ""], ["${name}.tbi".toString(), "${kg_url()}/${name}.tbi".toString(), ""]]
+            def tbi = "${name}.tbi".toString()
+            [[name, "${kg_url()}/${name}".toString(), recorded_md5(name)], [tbi, "${kg_url()}/${tbi}".toString(), recorded_md5(tbi)]]
         }
     }
     if (source == "gnomad") {
@@ -172,17 +186,19 @@ process donor_snvs {
 }
 
 // The donor's SNVs with a population allele frequency (6th column; "." where the source has none), read from the
-// frequency VCFs at the donor's positions only: <donor>.tsv.gz for analysis/identifying_content.py
+// frequency VCFs at the donor's positions only: <donor>.tsv.gz for analysis/identifying_content.py. Stored under
+// store_label (af_store_label: the source, and the tag and the --af_vcfs glob where they decide the frequencies)
 process donor_af {
     label "process_low"
     tag "${donor} ${af_source}"
-    storeDir { "${params.store_dir}/donor_variants/${vcf_tag}/${donor}/${af_source}" }
+    storeDir { "${params.store_dir}/donor_variants/${vcf_tag}/${donor}/${store_label}" }
     container 'quay.io/biocontainers/bcftools:1.22--h3a4d415_1'
 
     input:
     tuple val(donor), val(vcf_tag), path(snvs, stageAs: 'snvs.tsv.gz')
     path(af_vcfs, stageAs: 'af/*')
     val(af_source)
+    val(store_label)
 
     output:
     tuple val(donor), path("${donor}.tsv.gz")

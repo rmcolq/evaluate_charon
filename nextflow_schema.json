@@ -44,7 +44,7 @@
                     "type": "string",
                     "default": "ont",
                     "enum": ["ont", "illumina"],
-                    "description": "Read technology: chooses the mapping preset, the prebuilt Charon index and the BLAST defaults (pairs are always mapped as short reads)."
+                    "description": "Read technology: chooses the mapping preset, the prebuilt Charon index and the BLAST defaults. Read pairs must be illumina."
                 }
             },
             "required": []
@@ -63,14 +63,14 @@
                 "db": {"type": "string", "description": "Charon index (uncompressed), a path or URL. Unset: the prebuilt index of size --charon_index for --read_type, fetched from Zenodo."},
                 "db_host_only": {"type": "string", "description": "Charon host-only index for --charon_host_only. Unset: the prebuilt big host-only index."},
                 "charon_index": {"type": "string", "default": "big", "enum": ["big", "small"], "description": "Prebuilt Charon index fetched when --db is unset."},
-                "charon_index_record": {"type": "string", "description": "Zenodo record to fetch the prebuilt indexes from (pins a version); unset: the latest version."},
+                "charon_index_record": {"type": "string", "description": "Zenodo record to fetch the prebuilt indexes from (pins a version); unset: the latest version at the first fetch, kept in <store_dir>/charon_indexes/latest and reused from then on."},
                 "charon_container": {"type": "string", "default": "docker.io/rmcolq/charon:v1.2.0", "description": "Charon container image (v1.1.9 or later)."},
                 "charon_args": {"type": "string", "default": "", "description": "Extra options for charon dehost, e.g. \"--confidence 10\"."},
                 "deacon_index": {"type": "string", "default": "panhuman-1", "description": "deacon index to fetch."},
                 "nohuman_db_version": {"type": "string", "default": "HPRC.r1", "description": "nohuman index version (nohuman --list-db-versions) of the nohuman method; HPRC.r1 for the main comparison."},
                 "nohuman_r2_db_version": {"type": "string", "default": "HPRC.r2", "description": "nohuman index version of the nohuman_r2 method."},
-                "nohuman_index": {"type": "string", "format": "path", "description": "An existing nohuman database for the nohuman method (Kraken2 directory, or a --db root nohuman downloaded into), used instead of downloading --nohuman_db_version."},
-                "nohuman_r2_index": {"type": "string", "format": "path", "description": "An existing nohuman database for the nohuman_r2 method, used instead of downloading --nohuman_r2_db_version."}
+                "nohuman_index": {"type": "string", "format": "path", "description": "An existing nohuman database for the nohuman method (Kraken2 directory, or a --db root nohuman downloaded into, where --nohuman_db_version is run if installed), used instead of downloading --nohuman_db_version."},
+                "nohuman_r2_index": {"type": "string", "format": "path", "description": "An existing nohuman database for the nohuman_r2 method (as --nohuman_index, with --nohuman_r2_db_version), used instead of downloading --nohuman_r2_db_version."}
             }
         },
         "evaluation": {
@@ -123,7 +123,7 @@
                 "blast_max_targets": {"type": "integer", "default": 25, "description": "Hits kept per read for each search."},
                 "blast_threads": {"type": "integer", "default": 16, "description": "Threads for each local BLAST task."},
                 "blast_chunk_reads": {"type": "integer", "description": "Reads per search. Unset: 5000 local, 20 remote."},
-                "blast_max_reads": {"type": "integer", "description": "Search a fixed random sample of this many of the reads passing the evaluation filter per sample and method. Unset: all of them."},
+                "blast_max_reads": {"type": "integer", "description": "Search a seeded sample (--shuffle_seed, by read, so methods share it) of this many of the reads passing the evaluation filter per sample and method. Unset: all of them."},
                 "truth_human_labels": {"type": "string", "default": "human", "description": "Comma-separated labels of the human reads in the samplesheet's truth tables; any other label is not human."},
                 "blast_filtered_per_stratum": {"type": "integer", "default": 100, "minimum": 0, "description": "Filtered reads (failing --min_eval_qual or --min_eval_length) searched per stratum (quality band x length band), sample and method, a seeded random sample (at most 800 per sample and method with the 8 strata). 0: none."},
                 "blast_uncalled_per_stratum": {"type": "integer", "default": 100, "minimum": 0, "description": "Charon's uncalled reads passing the evaluation filter BLASTed per stratum (confidence band x uncalled reason), sample and Charon method, a seeded random sample (at most 800 per sample and method with the 8 strata). 0: none."},
@@ -142,7 +142,7 @@
             "properties": {
                 "max_concurrent_samples": {"type": "integer", "default": 1, "minimum": 1, "description": "Samples in flight at once; the per-step task limits follow it. Give it on the command line, not in a -c config."},
                 "slot_dir": {"type": "string", "description": "Directory of the sample slots; use one per concurrent pipeline run. Unset: .charon_slots in the launch directory."},
-                "slot_timeout": {"type": "integer", "default": 1440, "description": "Minutes after which a leftover slot (from a killed run) is reclaimed."},
+                "slot_timeout": {"type": "integer", "default": 1440, "description": "With --reset_slots false: minutes after which a leftover slot (from a killed run) is reclaimed. Not used with --reset_slots true, which empties the slot directory at the start instead."},
                 "reset_slots": {"type": "boolean", "default": true, "description": "Clear the slot directory at the start and end of the run."},
                 "eager_cleanup": {"type": "boolean", "default": true, "description": "Delete task files once used (nf-boost); cleaned tasks re-run on -resume."}
             }

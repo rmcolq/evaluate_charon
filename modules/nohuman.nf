@@ -78,7 +78,8 @@ def nohuman_out(name, unique_id, category, reads) {
 // nohuman with each index asked for: --nohuman_db_version (default HPRC.r1, the main comparison) as "nohuman", and
 // --nohuman_r2_db_version (HPRC.r2, which holds every evaluation donor) as "nohuman_r2" with --nohuman_r2. Each index is
 // --nohuman_index / --nohuman_r2_index if given (an existing nohuman database: a Kraken2 directory, or a --db root that
-// nohuman downloaded into, whose newest installed version is used), else downloaded once into the store directory.
+// nohuman downloaded into, where the wanted version is used if installed, else nohuman's newest), else downloaded once
+// into the store directory.
 // Emits [id, method, kept reads, host reads].
 workflow nohuman {
     take:
@@ -90,8 +91,11 @@ workflow nohuman {
             wanted << [name: "nohuman", version: params.nohuman_db_version, path: params.nohuman_index]
         if (params.nohuman_r2)
             wanted << [name: "nohuman_r2", version: params.nohuman_r2_db_version, path: params.nohuman_r2_index]
+        // a given --db root that holds the wanted version (a <version>/ directory) runs that version; any other path
+        // (a Kraken2 directory) is used as it is
         given = channel.fromList(wanted.findAll{ w -> w.path }.collect{ w ->
-            [w.name, file(resolve_path(w.path.toString()), checkIfExists: true), ""] })
+            def index = file(resolve_path(w.path.toString()), checkIfExists: true)
+            [w.name, index, index.resolve(w.version.toString()).isDirectory() ? w.version : ""] })
         def to_fetch = wanted.findAll{ w -> !w.path }
         download_nohuman_index(channel.fromList(to_fetch.collect{ w -> w.version }.unique()))
         fetched = channel.fromList(to_fetch.collect{ w -> [w.name, w.version] })

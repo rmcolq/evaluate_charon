@@ -37,6 +37,22 @@ def url_name(String url) {
     return url.replaceAll(/\?.*$/, '').tokenize('/').last()
 }
 
+// The md5 recorded in resources/download_md5s.tsv (name<TAB>md5) for a file whose source publishes none, or "" (then
+// the download is not checked; warn_unrecorded says so)
+def recorded_md5(String name) {
+    def table = file("${projectDir}/resources/download_md5s.tsv")
+    def md5 = table.exists() ? table.readLines().findAll{ line -> line && !line.startsWith('#') }
+        .collect{ line -> line.tokenize('\t') }.find{ fields -> fields.size() >= 2 && fields[0] == name }?.getAt(1) : null
+    return md5 ?: ""
+}
+
+// One warning for the files of a download ([name, url, md5] rows) that have no md5, if they are not stored yet
+def warn_unrecorded(String what, List rows, String subdir) {
+    def missing = rows.findAll{ row -> !row[2] && !file("${params.store_dir}/${subdir}/${row[0]}").exists() }
+    if (missing)
+        log.warn "${what}: no md5 recorded for ${missing.size()} file(s) to download (resources/download_md5s.tsv), so they are not checked"
+}
+
 def is_url(value) {
     return value.toString().contains('://')
 }

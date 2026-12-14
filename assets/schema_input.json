@@ -39,10 +39,9 @@
             },
             "truth": {
                 "type": "string",
-                "format": "file-path",
-                "exists": true,
                 "pattern": "^\\S+$",
-                "description": "Per-read truth table (read_id<TAB>label, no header; e.g. read2truth.ont.tsv or its curated version). The reads with non-human truth that a method did not keep are mapped and BLASTed (the truth check). Optional."
+                "errorMessage": "truth is a path or URL without spaces",
+                "description": "Per-read truth table (read_id<TAB>label, no header; e.g. read2truth.ont.tsv or its curated version), a path or URL (downloaded once into <store_dir>/downloads; main.nf checks that it exists). The reads with non-human truth that a method did not keep are mapped and BLASTed (the truth check). Optional."
             },
             "population": {"description": "Metadata of the HPRC manifests, ignored by the pipeline"},
             "population_description": {"description": "Metadata, ignored"},

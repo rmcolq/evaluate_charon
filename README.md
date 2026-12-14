@@ -24,7 +24,9 @@ reference to find mistakes, and confirms human reads left among the microbial ca
 3. **Charon index.** Without `--db`, the pipeline gets a prebuilt index from Zenodo with `charon fetch`: the
    `--charon_index` size (`big`, the default, or `small`) for `--read_type`, and for `--charon_host_only` the big
    host-only index. `charon fetch` decompresses and md5-checks it, and it is kept in `<store_dir>/charon_indexes` for
-   later runs. It follows each record to its latest version; `--charon_index_record <record>` pins one. The prebuilt
+   later runs. Without `--charon_index_record`, the latest version is fetched the first time and kept (under
+   `charon_indexes/latest/`), so later runs reuse it even after a newer version appears; `--charon_index_record
+   <record>` pins one, as the run scripts in `analysis/` do. The prebuilt
    indexes were built with Charon v1.1.7 (from charon-index-build v1.0.0) and are read by later versions; the default
    `--charon_container` is Charon v1.2.0 (`rmcolq/charon:v1.2.0`), and the pipeline needs v1.1.9 or later:
 
@@ -85,7 +87,7 @@ Main options:
 | `--nohuman_r2` | `false` | nohuman again with its HPRC release 2 index, as the method `nohuman_r2` (donor-in-index test) |
 | `--nohuman_db_version`, `--nohuman_r2_db_version` | `HPRC.r1`, `HPRC.r2` | nohuman index versions of `nohuman` and `nohuman_r2`, each downloaded the first time it is needed into `<store_dir>/nohuman/<version>/` and reused |
 | `--nohuman_index`, `--nohuman_r2_index` | unset | an existing nohuman database to use instead (a path), which skips the download |
-| `--read_type` | `ont` | `ont` or `illumina` (pairs are always mapped as short reads) |
+| `--read_type` | `ont` | `ont` or `illumina` (read pairs must be `illumina`) |
 | `--charon_args` | | extra options for `charon dehost`, e.g. `"--confidence 10"` |
 | `--evaluate_host`, `--evaluate_microbial` | `false` | map the host and microbial calls to find mistakes |
 | `--blast_db` | remote | BLAST database path without extensions |
@@ -171,6 +173,13 @@ computed for these runs (`--kept_complexity false`). The script keeps the work d
 runs with `-resume`, so running it again reuses every task whose inputs have not changed. `READ_TYPES=ont` (or `illumina`) runs only one of
 the two.
 
+The manifests' `truth` column gives the artificial samples Hall's `read2truth` tables from Zenodo, so the truth check
+runs for them (the reads with non-human truth that a method did not keep are mapped and BLASTed). The simulated
+samples have no truth table on Zenodo (their truth is in the read names): give one as `TRUTH_SIMULATED_ONT` /
+`TRUTH_SIMULATED_ILLUMINA` (`read_id<TAB>label`, a path or URL), and a curated table for an artificial sample as
+`TRUTH_ARTIFICIAL_ONT` / `TRUTH_ARTIFICIAL_ILLUMINA`. The samplesheet each run used, with these filled in, is written
+to `<outdir>/<ont|illumina>/samplesheet.csv`; a sample left without a table is named on the terminal.
+
 The reads come from these Zenodo records:
 
 | Dataset | Zenodo record | Files |
@@ -189,15 +198,18 @@ their assemblies is in the Charon index: the indexes are built from the
 which leave these samples out. Reads from a sample whose assembly is in the index would test recall of sequence the
 index already holds, not of unseen human genomes.
 
-`analysis/run_hprc.sh` runs both, with every method, host and microbial evaluation, and BLAST against `core_nt` and
-NCBI's `human_genome` beside it (or `BLAST_HUMAN_DB`):
+`analysis/run_hprc.sh` runs both, with every method (nohuman with HPRC release 2 too, as `nohuman_r2`), host and
+microbial evaluation, BLAST against `core_nt` and NCBI's `human_genome` beside it (or `BLAST_HUMAN_DB`), the T2T
+annotation class (`--annotation`) and the HPRC donor analysis (`--hprc_donors`, about 64 GB downloaded once into the
+store directory); add e.g. `--hprc_donors false` after the output directory to turn one off:
 
 ```bash
 BLAST_DB=/db/blast/core_nt CRAM_REF=/ref/GRCh38_full_analysis_set_plus_decoy_hla.fa analysis/run_hprc.sh results/hprc
 ```
 
 `ONT_MANIFEST=human_nanopore_mini.csv` runs the 10-sample set, `READ_TYPES=ont` (or `illumina`) only one of the two, and
-`BLAST_UNMAPPED=true` also BLASTs the kept reads which map nowhere (leak tier 1a). The inputs are large, so eager cleanup
+the kept reads which map nowhere are BLASTed too (leak tier 1a; `BLAST_UNMAPPED=false` turns it off). `run_hall.sh`
+leaves it off, as most kept reads in the Hall mixtures are truly microbial. The inputs are large, so eager cleanup
 stays on and `MAX_SAMPLES` (default 1) samples are in flight at once. The other variables are as for `run_hall.sh`.
 
 The Illumina CRAMs are CRAM 3.0 without an embedded reference, so they need the 1000 Genomes GRCh38 reference they

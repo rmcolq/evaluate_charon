@@ -20,7 +20,7 @@ Output:
 Which reads are searched, per sample and method (see blast_scope.py): every read that passes the evaluation filter
 (mean quality >= --min_qual and length >= --min_length, from the sample's --read_quals table), plus --per_stratum reads
 of each stratum of the filtered reads, a seeded sample (--seed). With --max_reads, the passing reads are capped at a
-fixed random sample of that many. A sample with no --read_quals table has no filter: all its reads are searched. A
+seeded sample of that many (by read, as the strata, so methods share it). A sample with no --read_quals table has no filter: all its reads are searched. A
 method in --skip_methods searches nothing new: it keeps only the reads of that selection whose result is already in
 the cache.
 
@@ -32,7 +32,6 @@ passing the filter alone. Its strata are written to strata.tsv under their own n
 import argparse
 import gzip
 import os
-import random
 import re
 
 import blast_scope
@@ -143,8 +142,10 @@ def select(sample, method, ids, quals, args, preset=None):
             else:
                 by_stratum.setdefault(name, set()).add(p)
     if args.max_reads and len(passing) > args.max_reads:
-        # a fixed random sample: the same reads every run, so cached results are reused
-        passing = random.Random(f"{sample}\t{method}").sample(passing, args.max_reads)
+        # a seeded sample by read (the same hash as the strata): the same reads every run, so cached results are reused,
+        # and a read capped in for one method is in for every method that kept it
+        capped = blast_scope.stratified_sample({"pass": set(passing)}, args.max_reads, args.seed, sample)["pass"]
+        passing = [p for p in passing if p in capped]
     reason = {p: "pass" for p in passing}
     sampled = blast_scope.stratified_sample(by_stratum, args.per_stratum, args.seed, sample)
     for name, chosen in sampled.items():
@@ -164,7 +165,7 @@ def main():
     parser.add_argument("--queries", required=True, help="directory of the staged query files")
     parser.add_argument("--cache", default="", help="cache directory (<cache>/<sample>/<read>.done); empty for none")
     parser.add_argument("--max_reads", type=int, default=0, help="search at most this many of the reads passing the "
-                        "filter per sample and method, a fixed random sample (0: all)")
+                        "filter per sample and method, a seeded sample by read (0: all)")
     parser.add_argument("--chunk_reads", type=int, required=True, help="reads per chunk")
     parser.add_argument("--read_quals", default="", help="directory of <sample>.read_quals.tsv.gz (read_qualities.py), "
                         "for the evaluation filter; a sample without one has no filter")
