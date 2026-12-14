@@ -166,8 +166,9 @@ Each search reads the whole database, so the time is set by the number of search
 reads of all samples and methods are therefore searched together, once every sample has been classified and mapped:
 
 - a read is searched once per sample, however many methods let it through, and not at all if its result is already in the
-  cache. Results are kept per read in `<store_dir>/blast_cache/<sample>` (`--blast_cache false` keeps them in the task
-  instead). `--store_dir` should be an absolute path;
+  cache. Results are kept per read, both databases' hits together, in `<cache>/<sample>/<read>.txt` with a `.done`
+  marker, where `<cache>` is the folder named by the databases, their releases and the search settings (above, and
+  printed at the start of a run as `BLAST cache: …`); `--blast_cache false` keeps them in the task instead. `--store_dir` should be an absolute path;
 - the reads are searched in chunks of `--blast_chunk_reads`: by default 5000 for a local search (up to four chunks at once,
   memory allowing: each asks for 64 GB), and 20 for a remote one, sent one chunk at a time. A local search uses
   `--blast_threads` threads (default 16). Against `core_nt` BLAST splits the database between them, which keeps few
