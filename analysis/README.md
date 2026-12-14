@@ -14,7 +14,7 @@ per run (nanopore or illumina). They read the per-sample tables as Parquet or gz
 | | `plot_leak_by_chromosome.py` | Leaked reads per chromosome for each classifier, raw and per 100 Mb, with a chi-square test against length-proportional spread. Input: `leak_reads.tsv`. |
 | How long does each method take, and how much memory? | `resources.py` | From `execution_trace.txt`: per method, the median and maximum wall time, CPU use and peak memory per sample (`method_resources.tsv`). |
 | | `run_hall.sh` | Runs the pipeline on the Hall et al. datasets (`manifests/hall_ont.csv`, `manifests/hall_illumina.csv`), as in our analysis (without read complexity), with the truth check for the samples with a truth table (`TRUTH_*`). |
-| | `run_hprc.sh` | Runs the pipeline on the HPRC human samples (`manifests/human_nanopore*.csv`, `manifests/human_illumina_paired.csv`), with BLAST against `core_nt` and `human_genome`, `nohuman_r2`, `--annotation` and `--hprc_donors`; `BLAST_UNMAPPED=true` adds tier 1a. |
+| | `run_hprc.sh` | Runs the pipeline on the HPRC human samples (`manifests/human_nanopore*.csv`, `manifests/human_illumina_paired.csv`), with BLAST against `core_nt` and `human_genome`, `nohuman_r2`, `--annotation` and `--hprc_donors`; and tier 1a (kept reads which map nowhere BLASTed; `BLAST_UNMAPPED=false` turns it off; `run_hall.sh` leaves it off, as most Hall kept reads are truly microbial). |
 
 ```
 analysis/combine_summaries.py --outdir out --results results/summary

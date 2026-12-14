@@ -133,6 +133,29 @@ class PoolSelection(unittest.TestCase):
             selected, _ = self.run_pool(tmp, extra=("--max_reads", "1"))
         self.assertEqual(sum(m == "a" for _, m, _r, _w in selected), 1)
 
+    def test_max_reads_cap_is_shared_by_methods(self):
+        # two methods that kept the same reads get the same capped sample (one search per read)
+        with tempfile.TemporaryDirectory() as tmp:
+            q = os.path.join(tmp, "quals")
+            os.makedirs(q)
+            ids = [f"r{i}" for i in range(20)]
+            with gzip.open(os.path.join(q, "S.read_quals.tsv.gz"), "wt") as f:
+                f.write("read_id\tlength\tmean_q\n" + "".join(f"{r}\t300\t20\n" for r in ids))
+            os.makedirs(os.path.join(tmp, "queries"))
+            fasta = "".join(f">{r}\nACGT\n" for r in ids)
+            write(os.path.join(tmp, "queries", "query1"), fasta)
+            write(os.path.join(tmp, "queries", "query2"), "".join(f">{r}\nACGT\n" for r in reversed(ids)))
+            write(os.path.join(tmp, "manifest.tsv"), "S\ta\nS\tb\n")
+            subprocess.run([sys.executable, os.path.join(BIN, "pool_blast_queries.py"), "--manifest", "manifest.tsv",
+                            "--queries", "queries", "--chunk_reads", "100", "--read_quals", "quals", "--max_reads", "5"],
+                           cwd=tmp, check=True, capture_output=True)
+            with open(os.path.join(tmp, "selected.tsv")) as f:
+                rows = [line.rstrip("\n").split("\t") for line in f]
+        a = sorted(r for _s, m, r, _w in rows if m == "a")
+        b = sorted(r for _s, m, r, _w in rows if m == "b")
+        self.assertEqual(len(a), 5)
+        self.assertEqual(a, b)
+
     def test_pairs_are_sampled_together(self):
         with tempfile.TemporaryDirectory() as tmp:
             q = os.path.join(tmp, "quals")

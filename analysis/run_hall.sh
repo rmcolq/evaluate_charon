@@ -10,6 +10,8 @@
 # have none there (their truth is in the read names): give a table as TRUTH_SIMULATED_ONT / TRUTH_SIMULATED_ILLUMINA
 # (read_id<TAB>label, a path or URL), or a curated table for an artificial sample as TRUTH_ARTIFICIAL_ONT /
 # TRUTH_ARTIFICIAL_ILLUMINA. The samplesheet the run used is written to <outdir>/<ont|illumina>/samplesheet.csv.
+# The kept reads which map nowhere are not BLASTed (no tier 1a, --blast_unmapped false): in the Hall mixtures most of
+# them are truly microbial, far too many to search, and the truth tables say which reads are human.
 # Eager cleanup is off and -resume is on, so a rerun reuses every unchanged task (the Hall data is small enough to
 # keep the work directory).
 # Each run has its own --slot_dir, so it does not clash with another pipeline run started from the same directory.

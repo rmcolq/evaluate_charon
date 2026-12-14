@@ -13,7 +13,8 @@
 # with a local copy of the reference. The Illumina CRAMs need the reference they were aligned to (CRAM_REF).
 # The inputs are large, so eager cleanup stays on and MAX_SAMPLES samples are in flight at once (disk use; the per-step
 # task limits follow it, and memory decides what starts); -resume reuses the tasks which were not cleaned up.
-# BLAST_UNMAPPED=true also BLASTs the kept reads which map nowhere (tier 1a).
+# The kept reads which map nowhere are BLASTed too (tier 1a, --blast_unmapped): in human samples few kept reads are truly
+# microbial, so this is affordable. BLAST_UNMAPPED=false turns it off.
 # Each run has its own --slot_dir, so it does not clash with another pipeline run started from the same directory.
 set -euo pipefail
 
@@ -27,7 +28,7 @@ ONT_MANIFEST=${ONT_MANIFEST:-human_nanopore.csv}   # or human_nanopore_mini.csv 
 ILLUMINA_MANIFEST=${ILLUMINA_MANIFEST:-human_illumina_paired.csv}
 CRAM_REF=${CRAM_REF:-}   # GRCh38_full_analysis_set_plus_decoy_hla.fa, needed for the Illumina CRAMs
 BLAST_HUMAN_DB=${BLAST_HUMAN_DB:-}   # human BLAST database for the best human hit; unset: human_genome beside BLAST_DB
-BLAST_UNMAPPED=${BLAST_UNMAPPED:-false}
+BLAST_UNMAPPED=${BLAST_UNMAPPED:-true}
 MAX_SAMPLES=${MAX_SAMPLES:-1}
 READ_TYPES=${READ_TYPES:-ont illumina}   # which runs, in order: ont, illumina or both
 REFS=${REFS:-}   # a local copy of T2T_ref_plus_EBV_fungi_mycoplasma.fa.gz; unset: downloaded from Zenodo once

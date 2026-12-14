@@ -208,7 +208,8 @@ BLAST_DB=/db/blast/core_nt CRAM_REF=/ref/GRCh38_full_analysis_set_plus_decoy_hla
 ```
 
 `ONT_MANIFEST=human_nanopore_mini.csv` runs the 10-sample set, `READ_TYPES=ont` (or `illumina`) only one of the two, and
-`BLAST_UNMAPPED=true` also BLASTs the kept reads which map nowhere (leak tier 1a). The inputs are large, so eager cleanup
+the kept reads which map nowhere are BLASTed too (leak tier 1a; `BLAST_UNMAPPED=false` turns it off). `run_hall.sh`
+leaves it off, as most kept reads in the Hall mixtures are truly microbial. The inputs are large, so eager cleanup
 stays on and `MAX_SAMPLES` (default 1) samples are in flight at once. The other variables are as for `run_hall.sh`.
 
 The Illumina CRAMs are CRAM 3.0 without an embedded reference, so they need the 1000 Genomes GRCh38 reference they

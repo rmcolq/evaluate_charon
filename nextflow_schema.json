@@ -123,7 +123,7 @@
                 "blast_max_targets": {"type": "integer", "default": 25, "description": "Hits kept per read for each search."},
                 "blast_threads": {"type": "integer", "default": 16, "description": "Threads for each local BLAST task."},
                 "blast_chunk_reads": {"type": "integer", "description": "Reads per search. Unset: 5000 local, 20 remote."},
-                "blast_max_reads": {"type": "integer", "description": "Search a fixed random sample of this many of the reads passing the evaluation filter per sample and method. Unset: all of them."},
+                "blast_max_reads": {"type": "integer", "description": "Search a seeded sample (--shuffle_seed, by read, so methods share it) of this many of the reads passing the evaluation filter per sample and method. Unset: all of them."},
                 "truth_human_labels": {"type": "string", "default": "human", "description": "Comma-separated labels of the human reads in the samplesheet's truth tables; any other label is not human."},
                 "blast_filtered_per_stratum": {"type": "integer", "default": 100, "minimum": 0, "description": "Filtered reads (failing --min_eval_qual or --min_eval_length) searched per stratum (quality band x length band), sample and method, a seeded random sample (at most 800 per sample and method with the 8 strata). 0: none."},
                 "blast_uncalled_per_stratum": {"type": "integer", "default": 100, "minimum": 0, "description": "Charon's uncalled reads passing the evaluation filter BLASTed per stratum (confidence band x uncalled reason), sample and Charon method, a seeded random sample (at most 800 per sample and method with the 8 strata). 0: none."},
