@@ -1,0 +1,6 @@
+# md5s of downloads whose source publishes none (the 1000 Genomes CHM13 allele-frequency VCFs, the HPRC CHM13 VCF),
+# recorded from the copies the paper used, so that a later download is checked against them (modules/fetch.nf
+# recorded_md5). One line per file: name<TAB>md5. A file not listed is downloaded unchecked, with a warning. To record
+# them from a store directory (run where the store is):
+#   (cd <store_dir>/allele_freq/1000g && md5sum *; cd <store_dir>/hprc_vcf && md5sum *) | awk '{print $2 "\t" $1}'
+name	md5

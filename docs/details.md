@@ -350,8 +350,8 @@ download fails its task and stores nothing; `-resume` retries it. At most `--max
 | --- | --- | --- | --- |
 | T2T RepeatMasker `.out` and Cen/Sat BED | `--annotation` (`--annotation_repeatmasker`, `--annotation_censat` paths) | `<store_dir>/t2t_annotation/` | none published |
 | donor assemblies, both haplotypes of the run's samples | `--hprc_donors`, `--donor_assembly_index` (`--donor_assemblies` CSV) | `<store_dir>/hprc_assemblies/<sample>/` | each assembly's `.md5` file |
-| donor SNVs from the HPRC release 2 MC v2.1 CHM13 VCF | `--hprc_vcf` URL (a local copy) | `<store_dir>/hprc_vcf/` (the VCF, 2.5 GB, once), `<store_dir>/donor_variants/<vcf>/<sample>/` | none published |
-| allele frequencies: 1000 Genomes CHM13v2.0 (24 VCFs) or gnomAD | `--af_source` (`--af_vcfs` glob) | `<store_dir>/allele_freq/<source>/` | gnomAD: Ensembl's md5sum.txt; 1000G: none published |
+| donor SNVs from the HPRC release 2 MC v2.1 CHM13 VCF | `--hprc_vcf` URL (a local copy) | `<store_dir>/hprc_vcf/` (the VCF, 2.5 GB, once), `<store_dir>/donor_variants/<vcf>/<sample>/` | none published: the md5s recorded in `resources/download_md5s.tsv` |
+| allele frequencies: 1000 Genomes CHM13v2.0 (24 VCFs) or gnomAD | `--af_source` (`--af_vcfs` glob) | `<store_dir>/allele_freq/<source>/` | gnomAD: Ensembl's md5sum.txt; 1000G: none published, the md5s recorded in `resources/download_md5s.tsv` |
 
 - **Donor assemblies.** `resources/hprc_release2_assemblies.csv` lists both haplotypes of the 30 HPRC release 2 donors
   of `manifests/human_nanopore.csv` (`sample_id`, `haplotype` 1/2, `assembly` URL, `assembly_md5` URL of its md5 file),
@@ -371,7 +371,11 @@ download fails its task and stores nothing; `-resume` retries it. At most `--max
   chrom:pos:ref>alt with contig names compared in one form (RefSeq/GenBank accessions, PanSN, `1`/`chr1`), as `af`
   (`.` where the source has none). `1000g`: ΣAC/ΣAN over AFR, AMR, EAS, EUR and SAS (`AC_<pop>_unrel`,
   `AN_<pop>_unrel`); `gnomad` or `--af_vcfs`: the `--af_tag` INFO field. Cached per donor and source in
-  `<store_dir>/donor_variants/<vcf>/<sample>/<source>/`.
+  `<store_dir>/donor_variants/<vcf>/<sample>/<source>[_<af_tag>][_<hash of the --af_vcfs glob>]/` (the tag only where
+  it is read, i.e. not for `1000g`), so another tag or other files are not served old tables.
+- **md5s.** Neither HPRC nor the 1000 Genomes CHM13 folder publishes md5s, so `resources/download_md5s.tsv` records
+  those of the copies the paper used (`name<TAB>md5`; its header says how to make the lines from a store directory). A
+  later download is checked against them; a file not listed is downloaded unchecked, with a warning.
 - `<outdir>/donor_variants/<sample>.tsv.gz` (no header: chrom, pos, ref, alt, gt, af) is copied out of the store on every
   run, for `analysis/identifying_content.py --donor_variants_dir <outdir>/donor_variants` (no `--af_table` needed).
 

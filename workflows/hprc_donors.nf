@@ -7,12 +7,12 @@
 //   HPRC CHM13 VCF      <store_dir>/hprc_vcf/ (2.5 GB, once)                 --hprc_vcf
 //   donor SNVs          <store_dir>/donor_variants/<vcf>/<sample>/
 //   allele frequencies  <store_dir>/allele_freq/<source>/ and, per donor,
-//                       <store_dir>/donor_variants/<vcf>/<sample>/<source>/ --af_source, --af_vcfs
+//                       <store_dir>/donor_variants/<vcf>/<sample>/<source>[_<tag>][_<hash>]/ --af_source, --af_vcfs
 //   per-donor tables    <outdir>/donor_variants/<sample>.tsv.gz
 
 include { resolve_path } from '../modules/utils'
-include { download as download_assembly; download as download_vcf; download as download_af; url_name; is_url } from '../modules/fetch'
-include { donor_reads; donor_align; donor_sites_table; donor_snvs; donor_af; publish_donor_variants; af_source_files } from '../modules/hprc_donors'
+include { download as download_assembly; download as download_vcf; download as download_af; url_name; is_url; recorded_md5; warn_unrecorded } from '../modules/fetch'
+include { donor_reads; donor_align; donor_sites_table; donor_snvs; donor_af; publish_donor_variants; af_source_files; af_store_label } from '../modules/hprc_donors'
 
 // [sample, hap1, hap2] of the run's samples listed in --donor_assembly_index (sample_id, haplotype 1/2, assembly URL,
 // assembly_md5: a digest or a checksum-file URL), each assembly downloaded once into <store_dir>/hprc_assemblies/
@@ -44,10 +44,14 @@ workflow donor_variant_tables {
     main:
     def vcf = params.hprc_vcf.toString()
     def vcf_tag = url_name(vcf).replaceAll(/\.vcf\.gz$|\.bcf$/, '')
-    // the VCF and its index: downloaded once into <store_dir>/hprc_vcf/ (no md5 is published), or a local copy
+    // the VCF and its index: downloaded once into <store_dir>/hprc_vcf/ (no md5 is published: checked against the md5s
+    // recorded in resources/download_md5s.tsv), or a local copy
     if (is_url(vcf)) {
-        download_vcf(channel.fromList([[url_name(vcf), "hprc_vcf", vcf, "", url_name(vcf)],
-                                       ["${url_name(vcf)}.tbi".toString(), "hprc_vcf", "${vcf}.tbi".toString(), "", "${url_name(vcf)}.tbi".toString()]]))
+        def name = url_name(vcf)
+        def tbi = "${name}.tbi".toString()
+        def files = [[name, vcf, recorded_md5(name)], [tbi, "${vcf}.tbi".toString(), recorded_md5(tbi)]]
+        warn_unrecorded("--hprc_vcf", files, "hprc_vcf")
+        download_vcf(channel.fromList(files.collect{ n, url, md5 -> [n, "hprc_vcf", url, md5, n] }))
         vcf_files = download_vcf.out.map{ _key, f -> f }.toSortedList{ a, b -> a.name <=> b.name }
     } else {
         def local = file(resolve_path(vcf), type: "file", checkIfExists: true)
@@ -63,11 +67,13 @@ workflow donor_variant_tables {
                 .flatMap{ f -> [f] + [file("${f}.tbi"), file("${f}.csi")].findAll{ i -> i.exists() } }
                 .toList()
         } else {
-            download_af(channel.fromList(af_source_files(params.af_source.toString()).collect{ name, url, md5 ->
+            def files = af_source_files(params.af_source.toString())
+            warn_unrecorded("--af_source ${params.af_source}", files, "allele_freq/${params.af_source}")
+            download_af(channel.fromList(files.collect{ name, url, md5 ->
                 [name, "allele_freq/${params.af_source}", url, md5, name] }))
             af_files = download_af.out.map{ _key, f -> f }.toList()
         }
-        donor_af(donor_snvs.out.map{ id, snvs -> [id, vcf_tag, snvs] }, af_files, params.af_source)
+        donor_af(donor_snvs.out.map{ id, snvs -> [id, vcf_tag, snvs] }, af_files, params.af_source, af_store_label())
         annotated = donor_af.out
     }
     publish_donor_variants(annotated)
