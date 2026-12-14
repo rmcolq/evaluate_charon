@@ -24,7 +24,9 @@ reference to find mistakes, and confirms human reads left among the microbial ca
 3. **Charon index.** Without `--db`, the pipeline gets a prebuilt index from Zenodo with `charon fetch`: the
    `--charon_index` size (`big`, the default, or `small`) for `--read_type`, and for `--charon_host_only` the big
    host-only index. `charon fetch` decompresses and md5-checks it, and it is kept in `<store_dir>/charon_indexes` for
-   later runs. It follows each record to its latest version; `--charon_index_record <record>` pins one. The prebuilt
+   later runs. Without `--charon_index_record`, the latest version is fetched the first time and kept (under
+   `charon_indexes/latest/`), so later runs reuse it even after a newer version appears; `--charon_index_record
+   <record>` pins one, as the run scripts in `analysis/` do. The prebuilt
    indexes were built with Charon v1.1.7 (from charon-index-build v1.0.0) and are read by later versions; the default
    `--charon_container` is Charon v1.2.0 (`rmcolq/charon:v1.2.0`), and the pipeline needs v1.1.9 or later:
 

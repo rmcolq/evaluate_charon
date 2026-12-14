@@ -63,14 +63,14 @@
                 "db": {"type": "string", "description": "Charon index (uncompressed), a path or URL. Unset: the prebuilt index of size --charon_index for --read_type, fetched from Zenodo."},
                 "db_host_only": {"type": "string", "description": "Charon host-only index for --charon_host_only. Unset: the prebuilt big host-only index."},
                 "charon_index": {"type": "string", "default": "big", "enum": ["big", "small"], "description": "Prebuilt Charon index fetched when --db is unset."},
-                "charon_index_record": {"type": "string", "description": "Zenodo record to fetch the prebuilt indexes from (pins a version); unset: the latest version."},
+                "charon_index_record": {"type": "string", "description": "Zenodo record to fetch the prebuilt indexes from (pins a version); unset: the latest version at the first fetch, kept in <store_dir>/charon_indexes/latest and reused from then on."},
                 "charon_container": {"type": "string", "default": "docker.io/rmcolq/charon:v1.2.0", "description": "Charon container image (v1.1.9 or later)."},
                 "charon_args": {"type": "string", "default": "", "description": "Extra options for charon dehost, e.g. \"--confidence 10\"."},
                 "deacon_index": {"type": "string", "default": "panhuman-1", "description": "deacon index to fetch."},
                 "nohuman_db_version": {"type": "string", "default": "HPRC.r1", "description": "nohuman index version (nohuman --list-db-versions) of the nohuman method; HPRC.r1 for the main comparison."},
                 "nohuman_r2_db_version": {"type": "string", "default": "HPRC.r2", "description": "nohuman index version of the nohuman_r2 method."},
-                "nohuman_index": {"type": "string", "format": "path", "description": "An existing nohuman database for the nohuman method (Kraken2 directory, or a --db root nohuman downloaded into), used instead of downloading --nohuman_db_version."},
-                "nohuman_r2_index": {"type": "string", "format": "path", "description": "An existing nohuman database for the nohuman_r2 method, used instead of downloading --nohuman_r2_db_version."}
+                "nohuman_index": {"type": "string", "format": "path", "description": "An existing nohuman database for the nohuman method (Kraken2 directory, or a --db root nohuman downloaded into, where --nohuman_db_version is run if installed), used instead of downloading --nohuman_db_version."},
+                "nohuman_r2_index": {"type": "string", "format": "path", "description": "An existing nohuman database for the nohuman_r2 method (as --nohuman_index, with --nohuman_r2_db_version), used instead of downloading --nohuman_r2_db_version."}
             }
         },
         "evaluation": {

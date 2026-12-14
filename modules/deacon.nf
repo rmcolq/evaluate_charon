@@ -1,9 +1,11 @@
 #!/usr/bin/env nextflow
 include { is_paired; tool_version } from '../modules/utils'
 
+// deacon's prebuilt index --deacon_index, fetched once into <store_dir>/deacon/<deacon_index>/ (one directory per index,
+// so that another --deacon_index is fetched rather than an index already there reused)
 process download_deacon_index {
     label "process_single"
-    storeDir "${params.store_dir}/deacon/"
+    storeDir "${params.store_dir}/deacon/${params.deacon_index}/"
     container 'community.wave.seqera.io/library/deacon:0.20.0--903cc7096f1e9938'
     maxForks 1
 
