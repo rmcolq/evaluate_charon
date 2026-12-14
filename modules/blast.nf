@@ -23,14 +23,37 @@ def human_db() {
     return blast_db_exists(dir, "human_genome") ? "${dir}/human_genome".toString() : null
 }
 
+// The release date of a local BLAST database, YYYY-MM-DD: "last-updated" in the metadata update_blastdb.pl writes
+// (<name>-nucl-metadata.json), else the date of its .nal or first .nsq file; "remote" for the remote nt
+def blast_db_date(dir, name) {
+    if (!params.blast_db)
+        return "remote"
+    def meta = file("${dir}/${name}-nucl-metadata.json")
+    if (meta.exists()) {
+        def updated = new groovy.json.JsonSlurper().parse(meta.toFile())?.get("last-updated")?.toString()
+        if (updated && updated.length() >= 10)
+            return updated.take(10)
+    }
+    def f = ["${name}.nal", "${name}.00.nsq", "${name}.nsq"].collect{ n -> file("${dir}/${n}") }.find{ g -> g.exists() }
+    return f ? new java.text.SimpleDateFormat("yyyy-MM-dd").format(new Date(f.lastModified())) : "unknown"
+}
+
 // The cache is outside the task directory, so containers need it mounted (created first, or docker creates it as root)
 def blast_cache_root() {
-    // one cache per search setting, so results from other settings are not reused. Results without the non-human search
-    // (--blast_nonhuman false) are kept apart, as a read's lack of non-human hits means something else there; the
-    // default (with it) keeps the path it always had.
-    def human = human_db() ? "_human-${file(human_db()).name}-${blast_task()}" : ""
+    // one cache per search setting and database release, so results from other settings or releases are not reused:
+    // <db name>-<release date>, the task, the search identity, --blast_max_targets, the human database and its release
+    // and task. Results without the non-human search (--blast_nonhuman false) are kept apart, as a read's lack of
+    // non-human hits means something else there.
+    def (dir, name) = params.blast_db ? blast_db_parts() : [null, "nt"]
+    def db = "${name}-${blast_db_date(dir, name)}"
+    def human = ""
+    if (human_db()) {
+        def (hdir, hname) = blast_db_parts(human_db(), ["human_genome"])
+        human = "_human-${hname}-${blast_db_date(hdir, hname)}-${blast_task()}"
+    }
     def nonhuman = params.blast_nonhuman ? "" : "_no-nonhuman"
-    return file(params.store_dir).toAbsolutePath().normalize().toString() + "/blast_cache/${blast_db_task()}_pid${blast_search_pident()}${human}${nonhuman}"
+    return file(params.store_dir).toAbsolutePath().normalize().toString() +
+        "/blast_cache/${db}_${blast_db_task()}_pid${blast_search_pident()}_max${params.blast_max_targets}${human}${nonhuman}"
 }
 
 def blast_cache_mount() {
@@ -228,8 +251,10 @@ workflow blast {
         preset_strata_ch    // <sample>.<label>.strata.tsv files of labels sampled by preset strata; may be empty
 
     main:
-        if (params.blast_cache)
+        if (params.blast_cache) {
             file(blast_cache_root()).mkdirs()
+            log.info "BLAST cache: ${blast_cache_root()}"
+        }
         // a remote search needs no database, but the input must be a file
         db = params.blast_db ? blast_db_parts() : [file("${projectDir}/assets/NO_FILE", checkIfExists: true), "nt"]
         def explicit_human = params.blast_human_db && params.blast_human_db != "none"

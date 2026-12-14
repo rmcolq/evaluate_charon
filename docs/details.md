@@ -95,8 +95,12 @@ The `--blast_db` searches use `-task megablast`. The `--blast_human_db` search u
 which finds hits in error-rich reads that megablast misses, and megablast for Illumina. `dc-megablast` is not used against
 `core_nt`, where it is far too slow (one chunk of ~5,000 nanopore reads did not finish in 20 hours), so for nanopore reads
 `--blast_human_db` is the sensitive human search. `--blast_task` sets the task for all searches. Every search keeps hits
-down to the tier 3 identity (at most 85%). Cached BLAST results are kept per task, identity and human database
-(`<store_dir>/blast_cache/<task>_pid<identity>[_human-<db>-<task>]/`), so changing any of them searches again.
+down to the tier 3 identity (at most 85%). Cached BLAST results are kept per database
+and its release date, task, identity, `--blast_max_targets` and human database (with its release date and task):
+`<store_dir>/blast_cache/<db>-<date>_<task>_pid<identity>_max<n>[_human-<db>-<date>-<task>]/`, so changing any of them,
+or updating a database, searches again. The release date is `last-updated` in the database's
+`<db>-nucl-metadata.json` (written by `update_blastdb.pl`), else the date of its `.nal` or `.nsq` file. A failed or
+timed-out search is not retried under `-resume` (it would most likely fail again); rerun without `-resume` to retry it.
 
 Tiers 2-4 need the microbial reads mapped, which `--evaluate_microbial` switches on. Without it only tier 1 is
 measured: the summary leaves the `*_microbial_unmapped/map_ebv/map_host` and tier 2-4 columns empty
