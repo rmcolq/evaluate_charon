@@ -207,6 +207,11 @@ process donor_af {
     def fmt = af_source == '1000g'
         ? '%CHROM\\t%POS\\t%REF\\t%ALT' + kg_populations().collect{ p -> "\\t%INFO/AC_${p}_unrel\\t%INFO/AN_${p}_unrel" }.join('') + '\\n'
         : "%CHROM\\t%POS\\t%REF\\t%ALT\\t%INFO/${params.af_tag}\\n"
+    // the INFO tags read (only these are kept, so tags the file uses but does not define in its header, such as
+    // 1000g's AC_Hom_*/AC_Het_*, do not stop bcftools)
+    def keep = af_source == '1000g'
+        ? '^A[CN]_(' + kg_populations().join('|') + ')_unrel\$'
+        : "^${params.af_tag}\$"
     // 1000g: AF = summed AC / summed AN over the superpopulations; otherwise the tag as it is
     def af_expr = af_source == '1000g'
         ? 'ac = 0; an = 0; for (i = 5; i < NF; i += 2) { if ($i != ".") ac += $i; if ($(i + 1) != ".") an += $(i + 1) }; af = an > 0 ? ac / an : "."'
@@ -221,10 +226,17 @@ process donor_af {
         contigs.txt - | sort -k1,1 -k2,2n -u > regions.tsv
     : > af.tsv
     if [ -s regions.tsv ]; then
-        # -G: only INFO is read, and the 1000g files list 2504 samples in the header but carry no genotype
-        # columns, which bcftools refuses to write back out as BCF
+        # Records are read as text (tabix) and cut to the 8 site columns and the INFO tags read: the 1000g files
+        # list 2504 samples in the header but carry no genotype columns, and use INFO tags they do not define, and
+        # bcftools refuses both (including with -G, as subsetting samples then fails on the undefined tags)
         while read -r f; do
-            bcftools view -G -R regions.tsv -v snps -Ou "\$f" | bcftools norm -m -any -Ou | bcftools query -f '${fmt}'
+            tabix -h -R regions.tsv "\$f" \\
+              | awk -F '\\t' -v OFS='\\t' -v keep='${keep}' '/^##/ { print; next }
+                  /^#CHROM/ { print \$1, \$2, \$3, \$4, \$5, \$6, \$7, \$8; next }
+                  { n = split(\$8, kv, ";"); info = ""
+                    for (i = 1; i <= n; i++) { split(kv[i], p, "="); if (p[1] ~ keep) info = info (info == "" ? "" : ";") kv[i] }
+                    print \$1, \$2, \$3, \$4, \$5, \$6, \$7, (info == "" ? "." : info) }' \\
+              | bcftools view -v snps -Ou | bcftools norm -m -any -Ou | bcftools query -f '${fmt}'
         done < vcfs.txt \\
           | awk -F '\\t' -v OFS='\\t' '${norm_awk()} BEGIN { init_norm() } { ${af_expr}; print norm(\$1), \$2, \$3, \$4, af }' > af.tsv
     fi
