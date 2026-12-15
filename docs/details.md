@@ -232,6 +232,18 @@ The per-read tables (`*_leaks`, and the truth check's table) carry, besides the 
 | `nonhuman_bitscore`, `nonhuman_qcov`, `nonhuman_pident`, `nonhuman_acc`, `nonhuman_taxid`, `nonhuman_name` | the best non-human hit: bitscore, coverage, identity, subject accession, taxid and organism name (needs `taxdb` beside `--blast_db`) |
 | `blast_human_pass` | a human hit passing `--blast_min_cov` and `--blast_min_pident` (tier 3's BLAST test, whatever the mapping) |
 | `blast_human_specific` | that, and the human bitscore at least `--blast_bitscore_ratio` times the best non-human one (tier 4's test) |
+| `human_aligned_bases` | read bases covered by the read's primary and supplementary alignments to human contigs (`--ref_bed`), each base counted once where pieces overlap; secondary alignments and pieces on other contigs (EBV, fungi, ...) do not count. For a pair, the mate with more such bases. 0 for a mapped read with no human piece; empty for a read that was not mapped. Also in `*_full.csv` |
+| `human_aligned_frac` | `human_aligned_bases` / the read length (from the SAM record), so at most 1 |
+| `blast_human_aligned_bases` | only for a read with no human alignment (`human_aligned_bases` 0 or empty) and `blast_human_pass`: the best human hit's query coverage × the read length (`read_length`, else the SAM's, else the classifier's). Empty otherwise. From BLAST, not minimap2, so kept apart from `human_aligned_bases` |
+| `guard_escape` | Charon methods, released (kept) reads only: `compression` below the guard's compression threshold but `microbial_unique_prop` at least the guard's unique-share threshold (default 0.25 and 0.3; see "Charon's scores and uncalled reads"). The guard holds a read back only when both are below, so these low-complexity reads pass it. False for the other kept reads; empty for the reads not kept, for other methods and for a host-only index. Report only: the guard is not changed. The summary counts them as `num_guard_escape_<method>` |
+
+How much of a read is human: `mapped_prop` covers the primary alignment only; `total_aligned_prop` (tier 2's test) adds
+the supplementary pieces on any contig, overlaps counted twice, so it can exceed 1 (a 12,286 bp read with a 443 bp
+primary on chr17 and 29 supplementary pieces of 12,822 bp in all has 1.08); `human_aligned_frac` counts each read base
+once, on human contigs only. The human bases a method releases are therefore given two ways in
+`analysis/five_categories.py`: `bases_per_gb`, the whole lengths of the reads in a category per Gb of input, and
+`human_aligned_bases_per_gb`, their human aligned bases per Gb of input, the paper's headline figure. Tables written
+before these columns existed need `evaluate_summary` run again (`-resume` reruns only that step).
 
 The kept reads are mapped with minimap2 `--secondary=yes -N 5`, so a non-human alignment beside a human primary (and the
 other way round) is seen. The primary alignment, its MAPQ, and every count from the mapping (tiers 1, 2 and 1a, the

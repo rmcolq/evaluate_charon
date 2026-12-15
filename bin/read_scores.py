@@ -11,6 +11,8 @@ strata), so both use one rule.
   thresholds of the run. A U read meeting the guard condition is "guard" whether or not it would also have failed the
   confidence test (the report cannot tell). With a host-only index there is no microbial category and no guard: every
   U read is "low_confidence". Empty for reads that are not U.
+- guard_escape of a read Charon released (called microbial): its compression is below the guard's threshold but its
+  microbial-unique share is not, so the guard (which needs both) let it through. Report only: the guard is unchanged.
 - confidence_band: conf<lo>-<hi> or conf<last>+ for edges such as 2,4,7 (conf0-2, conf2-4, conf4-7, conf7+), each band
   [lo, hi). Empty without a confidence (filtered reads).
 - uncalled_stratum: <confidence_band>_<uncalled_reason>, for the U reads passing the evaluation filter.
@@ -91,6 +93,22 @@ def uncalled_reason(df, guard_compression, guard_unique_prop):
     reason = np.where(guard, "guard", "low_confidence")
     return pd.Series(np.where(uncalled, reason, None), index=df.index, dtype=object)
 
+
+def guard_escape(df, guard_compression, guard_unique_prop):
+    """For each read Charon released (called microbial): True if its compression is below the guard's threshold but
+    its microbial-unique share is at least the guard's threshold, so it passed the low-complexity guard (which needs
+    both conditions to hold a read back) although it is low-complexity. False for the other released reads, empty
+    for the reads not released, and for every read without a guard (a host-only index has no microbial category)."""
+    out = pd.Series(None, index=df.index, dtype=object)
+    released = df["classification"].fillna("").astype(str) == "microbial" if "classification" in df.columns \
+        else pd.Series(False, index=df.index)
+    if "microbial_unique_prop" not in df.columns or "compression" not in df.columns or not guard_compression > 0:
+        return out
+    compression = pd.to_numeric(df["compression"], errors="coerce")
+    unique = pd.to_numeric(df["microbial_unique_prop"], errors="coerce")
+    escape = (compression < guard_compression) & (unique >= guard_unique_prop)
+    out[released] = escape[released].astype(bool)
+    return out
 
 def category_columns(df):
     """The per-category score columns of a Charon table, in the order of the categories."""

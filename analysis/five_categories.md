@@ -52,8 +52,12 @@ Ties: equal human and non-human bitscores count for the human side (`HUMAN_WINS_
 
 | File | Contents |
 |---|---|
-| `categories_per_sample.tsv` | sample, method, category: `n_reads`, `per_million_reads` (per input read of the sample, the same denominator for every method), `bases` (sum of read length), `bases_per_gb` (per Gb of input). Reads passing the filter; the filtered kept reads are the row `not_assessed_filtered`. Also `possible_human` (strong + weak + cannot exclude) and `confirmed_human` (strong). The denominators are also given for the passing reads (`n_input_reads_pass`, `input_bases_pass`). |
+| `categories_per_sample.tsv` | sample, method, category: `n_reads`, `per_million_reads` (per input read of the sample, the same denominator for every method), `bases` (sum of read length), `bases_per_gb` (per Gb of input); `human_aligned_bases` and `human_aligned_bases_per_gb` (the reads' bases aligned to human contigs, primary and supplementary, overlaps once: the paper's headline human bases per Gb); `blast_human_aligned_bases` and `_per_gb` (BLAST-only: reads with no human alignment and a passing human hit, coverage × length; kept apart); `n_guard_escape` (Charon). The aligned columns are empty for tables without them. Reads passing the filter; the filtered kept reads are the row `not_assessed_filtered`. Also `possible_human` (strong + weak + cannot exclude) and `confirmed_human` (strong). The denominators are also given for the passing reads (`n_input_reads_pass`, `input_bases_pass`). |
 | `categories_pooled.tsv` | per group (`all`, and each group of `--sample_groups` / `--first_group_size`), method and category over samples: sums, rate per million with a 95% Wilson interval, bases per Gb, per-sample median and range |
+| `aligned_bases_per_sample.tsv` | sample, method, `view` (`pass`: reads passing the filter; `all`: every kept read), `split` and `set` (`category`: each category, `possible_human`, `confirmed_human`; `leak_tier`: `tier1`-`tier4`, leak tier at least N, nested as the summary's counts, and `tier1a`): `n_reads`, `n_mapped` (reads with a `human_aligned_frac`; an unmapped read is 0, a read that was not mapped is left out), median, 5th and 95th percentile of `human_aligned_frac` (`frac_*`) and of `human_aligned_bases` (`bases_*`), `n_frac_gt_0.9` and `n_frac_lt_0.1` (the thresholds are on the fraction), the sum of `human_aligned_bases`, and the BLAST-only bases (`n_blast_human_bases`, sum, median) |
+| `aligned_bases_pooled.tsv` | the same per group (`all` and each sample group) and method, from the reads of every sample together, with `n_samples` |
+| `guard_escape_per_sample.tsv` | sample, method (Charon methods only: those with `guard_escape`, or `compression` and `microbial_unique_prop` to derive it with `--guard_compression` 0.25 and `--guard_unique_prop` 0.3; give 0.3 for pairs), `view`, category: `n_reads` released, `n_guard_escape`, `prop_guard_escape` (row `annot_class` = `all`), then one row per annotation class of the escapes' best human alignment (`satellite`, `simple_repeat`, `other_repeat`, `unique`; `not_annotated` without `--annotation`; `no_human_alignment`) |
+| `guard_escape_pooled.tsv` | the same per group and method |
 | `categories_by_band.tsv` | per sample, method, quality band (`--quality_bands`, default 7 8 9 10) and length band (`--length_bands`, default 70 140 500 1000), two separate stratifications, and category: every kept read, passing or not (filtered reads outside the BLAST sample are not_assessed) |
 | `categories_by_band_pooled.tsv` | the same summed per group, with Wilson intervals |
 | `combinations.tsv` | sample, method, view (`pass`, `filtered_sampled`, `filtered`), `map_state`, `blast_state`, `rule`, category: read counts. The separately reported counts are here: `M1:non_human_higher`, `M1:non_human_only`, and `map_state` = `both`. |
@@ -109,6 +113,10 @@ categories"). For tables written before that branch the script falls back on old
   Stratum populations: the strata table, else every filtered read of the stratum that is not non-human-only (which
   includes unmapped reads even if they were not BLAST queries).
 * `human_hit`: else `human_accs` (all human hits; the first is shown in the notes).
+* `human_aligned_bases`, `human_aligned_frac`, `blast_human_aligned_bases` (paper-aligned-bases branch): no fallback,
+  as `total_aligned_prop` counts overlaps twice and non-human pieces; the aligned columns are left empty.
+* `guard_escape`: else from Charon's `compression` and `microbial_unique_prop` with `--guard_compression` and
+  `--guard_unique_prop`; empty for methods without them.
 * Alignments (`human_aln_*`, `nonhuman_aln_*`): else the primary alignment, put on the human or the non-human side by
   its contig, with type primary.
 * Denominators: `num_reads_<method>` from the summary, else the reads of the calls table. Bases:
