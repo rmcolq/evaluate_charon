@@ -211,6 +211,80 @@ class Outputs(unittest.TestCase):
         self.assertLess(p["per_million_lo"], 2)
         self.assertGreater(p["per_million_hi"], 2)
 
+    def test_aligned_bases_per_gb_beside_whole_read_bases(self):
+        # a: strong human, 2000 bp read with 1500 bases on human contigs; b: cannot exclude, unmapped (0), with no
+        # BLAST bases; e: weak human from BLAST only (no human alignment), 800 BLAST bases
+        reads = categorise(read(read_id="a", map_state="human_good", blast={"h": 900}, read_length=2000,
+                                human_aligned_bases=1500, human_aligned_frac=0.75),
+                           read(read_id="b", read_length=1000, human_aligned_bases=0, human_aligned_frac=0.0),
+                           read(read_id="e", blast={"h": 900, "n": 850, "cov": 80}, read_length=1000,
+                                human_aligned_bases=0, human_aligned_frac=0.0, blast_human_aligned_bases=800))
+        den = {"n_input_reads": 1_000_000, "input_bases": 1e9, "n_input_reads_pass": 1e6, "input_bases_pass": 1e9}
+        rows = pd.DataFrame(fc.count_categories(reads, "S1", "charon", den)).set_index("category")
+        self.assertEqual(rows.loc["strong_human", "bases_per_gb"], 2000)
+        self.assertEqual(rows.loc["strong_human", "human_aligned_bases_per_gb"], 1500)
+        self.assertEqual(rows.loc["cannot_exclude", "human_aligned_bases_per_gb"], 0)
+        self.assertEqual(rows.loc["weak_human", "human_aligned_bases"], 0)
+        self.assertEqual(rows.loc["weak_human", "blast_human_aligned_bases_per_gb"], 800)
+        self.assertEqual(rows.loc["possible_human", "human_aligned_bases"], 1500)
+        pooled = fc.pool(pd.concat([rows.reset_index(), rows.reset_index().assign(sample="S2")])) \
+            .set_index(["method", "category"])
+        self.assertEqual(pooled.loc[("charon", "strong_human"), "human_aligned_bases_per_gb"], 1500)
+
+    def test_aligned_bases_empty_on_older_tables(self):
+        reads = categorise(read(read_id="a", blast={"h": 900}))
+        den = {"n_input_reads": 1e6, "input_bases": 1e9, "n_input_reads_pass": 1e6, "input_bases_pass": 1e9}
+        rows = pd.DataFrame(fc.count_categories(reads, "S1", "charon", den)).set_index("category")
+        self.assertTrue(np.isnan(rows.loc["strong_human", "human_aligned_bases_per_gb"]))
+        self.assertTrue(np.isnan(rows.loc["strong_human", "n_guard_escape"]))
+
+    def test_aligned_distribution_by_category_and_tier(self):
+        # four weak human reads at leak tier 2, fractions 0.05, 0.5, 0.95, 1.0; one not mapped (empty), tier 1
+        rows = [read(read_id=f"r{i}", map_state="human_good", blast={"h": 900, "n": 990}, leak_tier=2,
+                     human_aligned_frac=f, human_aligned_bases=f * 1000) for i, f in enumerate([0.05, 0.5, 0.95, 1.0])]
+        rows.append(read(read_id="nm", map_state="", leak_tier=1))
+        reads = categorise(*rows)
+        frame = fc.aligned_frame(reads, "S1", "charon")
+        per_sample, pooled, _, _ = fc.aligned_tables([frame, frame.assign(sample="S2")])
+        t = per_sample[(per_sample["sample"] == "S1") & (per_sample["view"] == "pass")].set_index(["split", "set"])
+        cx = t.loc[("category", "cannot_exclude")]   # non-human higher: cannot exclude
+        self.assertEqual((cx["n_reads"], cx["n_mapped"], cx["n_frac_gt_0.9"], cx["n_frac_lt_0.1"]), (4, 4, 2, 1))
+        self.assertAlmostEqual(cx["frac_median"], 0.725)
+        self.assertAlmostEqual(cx["human_aligned_bases"], 2500)
+        t2 = t.loc[("leak_tier", "tier2")]
+        self.assertEqual((t2["n_reads"], t2["n_mapped"]), (4, 4))
+        t1 = t.loc[("leak_tier", "tier1")]
+        self.assertEqual((t1["n_reads"], t1["n_mapped"]), (5, 4))   # the read not mapped has no fraction
+        p = pooled[(pooled["group"] == "all") & (pooled["view"] == "pass")].set_index(["split", "set"])
+        self.assertEqual(p.loc[("leak_tier", "tier2"), "n_mapped"], 8)
+        self.assertEqual(p.loc[("leak_tier", "tier2"), "n_samples"], 2)
+
+    def test_guard_escape_by_category_and_annotation(self):
+        # the pipeline's column where there is one; otherwise from Charon's compression and microbial_unique_prop
+        reads = categorise(
+            read(read_id="a", map_state="human_good", blast={"h": 900}, guard_escape=True, annot_class="satellite",
+                 human_aln_ref="NC_060925.1"),
+            read(read_id="b", map_state="human_good", blast={"h": 900}, guard_escape=False),
+            read(read_id="c", map_state="human_good", blast={"h": 900}, guard_escape=True, annot_class=None,
+                 human_aln_ref="NC_060925.1"))
+        frame = fc.aligned_frame(reads, "S1", "charon")
+        _, _, guard, guard_pooled = fc.aligned_tables([frame])
+        g = guard[guard["view"] == "pass"].set_index(["category", "annot_class"])
+        self.assertEqual(g.loc[("strong_human", "all"), "n_guard_escape"], 2)
+        self.assertEqual(g.loc[("strong_human", "all"), "n_reads"], 3)
+        self.assertEqual(g.loc[("strong_human", "satellite"), "n_guard_escape"], 1)
+        self.assertEqual(g.loc[("strong_human", "not_annotated"), "n_guard_escape"], 1)
+        self.assertEqual(guard_pooled.set_index(["view", "category", "annot_class"])
+                         .loc[("all", "strong_human", "all"), "n_guard_escape"], 2)
+
+        older = pd.DataFrame([read(read_id="x", compression=0.2, microbial_unique_prop=0.5),
+                              read(read_id="y", compression=0.2, microbial_unique_prop=0.1),
+                              read(read_id="z", compression=0.4, microbial_unique_prop=0.5)])
+        self.assertEqual(fc.guard_escape(older).tolist(), [True, False, False])
+        deacon = pd.DataFrame([read(read_id="x")])
+        self.assertTrue(fc.guard_escape(deacon).isna().all())
+        self.assertEqual(fc.aligned_tables([fc.aligned_frame(categorise(read()), "S1", "deacon")])[2].shape[0], 0)
+
     def test_combinations_count_every_rule(self):
         reads = categorise(read(read_id="a", map_state="human_good", blast={"n": 900}),
                            read(read_id="b", map_state="human_good", blast={"n": 900}),
@@ -444,7 +518,9 @@ class CommandLine(unittest.TestCase):
             self.assertEqual(charon.loc["strong_human", "n_reads"], 1)
             self.assertEqual(charon.loc["cannot_exclude", "per_million_reads"], 250_000)   # 1 of 4 input reads
             self.assertEqual(charon.loc["strong_human", "bases_per_gb"], 250_000_000)
-            for name in ("categories_pooled.tsv", "combinations.tsv", "filtered_extrapolation.tsv",
+            self.assertIn("human_aligned_bases_per_gb", per_sample.columns)
+            for name in ("categories_pooled.tsv", "combinations.tsv", "aligned_bases_per_sample.tsv",
+                         "aligned_bases_pooled.tsv", "guard_escape_per_sample.tsv", "guard_escape_pooled.tsv", "filtered_extrapolation.tsv",
                          "leak_overlap_upset.tsv", "leak_overlap_profiles.tsv", "leak_overlap_reads.tsv.gz"):
                 self.assertTrue(os.path.exists(os.path.join(results, name)), name)
             dis = pd.read_csv(os.path.join(results, "disagreements", "S1_disagreements.tsv.gz"), sep="\t")

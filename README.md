@@ -138,6 +138,7 @@ Per sample, in `<outdir>/<sample>/`:
 - `<sample>_<charon method>_scores.parquet`: Charon's scores for every read, with `uncalled_reason` and `confidence_band`;
   `<sample>_<charon method>_uncalled.parquet` and `_uncalled_strata.csv`: the uncalled reads, mapped, with their BLAST
   sample (with `--evaluate_microbial`);
+- `<sample>.read_quals.tsv.gz`: every input read's length and mean quality, the same for every tool;
 - `annotation/annotation_background.tsv`: bases per annotation class of T2T (with the annotation options);
 - `<sample>_donor_sites.parquet`: donor-distinguishing sites of the reads kept (with `--hprc_donors` or
   `--donor_assemblies`); `donor_assemblies.csv` and `donor_variants/<sample>.tsv.gz` (each donor's SNVs and allele

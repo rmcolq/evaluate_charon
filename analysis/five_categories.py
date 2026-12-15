@@ -34,10 +34,13 @@ branch lack some, which are then derived from older columns (five_categories.md)
 
 Outputs, in --results:
 
-  categories_per_sample.tsv   per sample, method and category: reads, reads per million input reads, human bases
-                              and bases per Gb of input. Reads passing the filter only; the filtered reads are one
-                              more row, not_assessed_filtered. Also the two headline sums, possible_human (strong +
-                              weak + cannot exclude) and confirmed_human (strong).
+  categories_per_sample.tsv   per sample, method and category: reads, reads per million input reads, bases (whole
+                              read lengths) and bases per Gb of input; human_aligned_bases (_per_gb), the read bases
+                              aligned to human contigs, the paper's headline; blast_human_aligned_bases (_per_gb),
+                              BLAST-only human bases of reads with no human alignment, kept apart; n_guard_escape.
+                              Reads passing the filter only; the filtered reads are one more row,
+                              not_assessed_filtered. Also the two headline sums, possible_human (strong + weak +
+                              cannot exclude) and confirmed_human (strong).
   categories_pooled.tsv       the same per method over all samples (group "all") and per sample group
                               (--sample_groups or --first_group_size: the first 10 HPRC samples, on which the guard
                               was tuned, and the later 20), with 95% Wilson intervals on the rates per million and
@@ -45,6 +48,15 @@ Outputs, in --results:
   categories_by_band.tsv      per sample, method, quality band (--quality_bands) and length band (--length_bands),
                               two separate stratifications, and category: the kept reads, passing the filter or not
   categories_by_band_pooled.tsv  the same summed per group, with Wilson intervals (Fig. 4a)
+  aligned_bases_per_sample.tsv  per sample, method, view (pass / all kept reads) and read set (each category, then
+                              leak tiers tier1-tier4 and tier1a, nested as the summary's): the distribution of
+                              human_aligned_frac and human_aligned_bases (median, 5th and 95th percentiles, reads
+                              above 0.9 and below 0.1) and the BLAST-only bases
+  aligned_bases_pooled.tsv    the same over all samples (group "all") and per sample group, from the reads
+  guard_escape_per_sample.tsv per sample, method (Charon only), view and category: released reads escaping Charon's
+                              low-complexity guard (compression below its threshold, microbial-unique share not),
+                              in all (annot_class "all") and per annotation class of their human alignment
+  guard_escape_pooled.tsv     the same over all samples and per sample group
   combinations.tsv            per sample and method, the reads in each map_state x BLAST state x rule, with the
                               category, so that any combination the rules do not expect shows as a count
   filtered_extrapolation.tsv  the reads failing the filter, per stratum: the BLAST sample's categories scaled to the
@@ -125,6 +137,20 @@ COLUMNS = {
     "total_aligned_prop": "total_aligned_prop",
     "leak_tier": "leak_tier",
     "human_aln_good": "human_aln_good",        # the best human alignment passes tier 2 (empty without one)
+    "leak_tier1a": "leak_tier1a",
+    # human bases of the read (paper-aligned-bases branch): minimap2's primary and supplementary pieces on human
+    # contigs, overlaps once (0 for a mapped read with none; empty if not mapped), and apart from it, for a read
+    # with no human alignment, a passing human BLAST hit's coverage x read length
+    "human_aligned_bases": "human_aligned_bases",
+    "human_aligned_frac": "human_aligned_frac",
+    "blast_human_aligned_bases": "blast_human_aligned_bases",
+    # Charon's low-complexity guard (paper-aligned-bases branch): a released read with compression below the guard's
+    # threshold and a microbial-unique share not below it. Derived from compression and microbial_unique_prop (the
+    # Charon report's columns) with --guard_compression / --guard_unique_prop where the table has no guard_escape
+    "guard_escape": "guard_escape",
+    "compression": "compression",              # Charon's compression (not read_compression, the gzip ratio)
+    "microbial_unique_prop": "microbial_unique_prop",
+    "annot_class": "annot_class",              # T2T annotation class of the best human alignment (--annotation)
 }
 ALN_FIELDS = ["ref", "ref_name", "pos", "mapq", "length", "prop", "identity", "type"]   # type: primary/supplementary/secondary
 for _side in ("human", "nonhuman"):
@@ -142,6 +168,10 @@ METHODS = ["charon", "deacon", "deacon_sensitive", "nohuman"]
 # in both databases, e.g. human contamination in a microbial assembly.) Decided by the user 2026-12-09.
 HUMAN_WINS_TIES = True
 NON_HUMAN_REF_NAMES = {"EBV", "non-human"}
+# Charon's guard defaults for single-end reads (charon dehost v1.2.0; bin/read_scores.py), used only for tables without
+# a guard_escape column
+_GUARD = {"compression": 0.25, "unique_prop": 0.3}
+FRAC_HIGH, FRAC_LOW = 0.9, 0.1    # human_aligned_frac counted above FRAC_HIGH and below FRAC_LOW
 
 
 def wilson(k, n, z=1.96):
@@ -458,6 +488,8 @@ def count_categories(reads, sample, method, denominators):
     """Rows of categories_per_sample.tsv for one sample and method. reads: the kept reads with assign_categories."""
     passing = reads[reads["passes_filter"]]
     length = num(passing, "read_length")
+    aligned, blast_bases = num(passing, "human_aligned_bases"), num(passing, "blast_human_aligned_bases")
+    escape = guard_escape(passing)
     rows = []
     groups = [(c, passing["category"] == c) for c in CATEGORIES] + [
         ("not_assessed_filtered", None),
@@ -469,15 +501,43 @@ def count_categories(reads, sample, method, denominators):
         if mask is None:
             filtered = reads[~reads["passes_filter"]]
             k, b = len(filtered), float(num(filtered, "read_length").sum())
+            a, bb = _total(num(filtered, "human_aligned_bases")), _total(num(filtered, "blast_human_aligned_bases"))
+            e = guard_escape(filtered)
         else:
             k, b = int(mask.sum()), float(length[mask].sum())
+            a, bb, e = _total(aligned[mask]), _total(blast_bases[mask]), escape[mask]
         rows.append({"sample": sample, "method": method, "category": name, "n_reads": k,
                      "per_million_reads": k / n_reads * 1e6 if n_reads else np.nan,
                      "bases": b, "bases_per_gb": b / bases * 1e9 if bases else np.nan,
+                     "human_aligned_bases": a, "human_aligned_bases_per_gb": a / bases * 1e9 if bases else np.nan,
+                     "blast_human_aligned_bases": bb,
+                     "blast_human_aligned_bases_per_gb": bb / bases * 1e9 if bases else np.nan,
+                     "n_guard_escape": int(e.eq(True).sum()) if e.notna().any() else np.nan,
                      "n_input_reads": n_reads, "input_bases": bases,
                      "n_input_reads_pass": denominators["n_input_reads_pass"],
                      "input_bases_pass": denominators["input_bases_pass"]})
     return rows
+
+
+def _total(values):
+    """Sum of a column's values, NaN when none has a value (a table without the column, or no read mapped)."""
+    return float(values.sum(min_count=1))
+
+
+def guard_escape(df):
+    """True / False for each read Charon released, from the table's guard_escape, else from its compression and
+    microbial_unique_prop with the guard thresholds (_GUARD); None where neither is known (other methods, a host-only
+    index, reads not released)."""
+    out = pd.Series(None, index=df.index, dtype=object)
+    if has(df, "guard_escape"):
+        values = df[column(df, "guard_escape")]
+        known = values.notna() & (values.astype(str).str.strip() != "")
+        out[known] = flag(df, "guard_escape")[known]
+    elif has(df, "compression") and has(df, "microbial_unique_prop"):
+        c, u = num(df, "compression"), num(df, "microbial_unique_prop")
+        known = kept(df) & c.notna() & u.notna()
+        out[known] = ((c < _GUARD["compression"]) & (u >= _GUARD["unique_prop"]))[known]
+    return out
 
 
 def pool(per_sample, groups=None):
@@ -490,10 +550,17 @@ def pool(per_sample, groups=None):
             k, n = g["n_reads"].sum(), g["n_input_reads"].sum()
             b, bases = g["bases"].sum(), g["input_bases"].sum()
             lo, hi = wilson(k, n)
+            a = g["human_aligned_bases"].sum(min_count=1) if "human_aligned_bases" in g else np.nan
+            bb = g["blast_human_aligned_bases"].sum(min_count=1) if "blast_human_aligned_bases" in g else np.nan
             rows.append({"group": group, "method": method, "category": category, "n_samples": len(g),
                          "n_reads": int(k), "n_input_reads": n, "per_million_reads": k / n * 1e6 if n else np.nan,
                          "per_million_lo": lo * 1e6, "per_million_hi": hi * 1e6,
                          "bases": b, "input_bases": bases, "bases_per_gb": b / bases * 1e9 if bases else np.nan,
+                         "human_aligned_bases": a,
+                         "human_aligned_bases_per_gb": a / bases * 1e9 if bases else np.nan,
+                         "blast_human_aligned_bases": bb,
+                         "blast_human_aligned_bases_per_gb": bb / bases * 1e9 if bases else np.nan,
+                         "n_guard_escape": g["n_guard_escape"].sum(min_count=1) if "n_guard_escape" in g else np.nan,
                          "per_sample_median_reads": g["n_reads"].median(), "per_sample_min_reads": g["n_reads"].min(),
                          "per_sample_max_reads": g["n_reads"].max(),
                          "per_sample_median_per_million": g["per_million_reads"].median()})
@@ -550,6 +617,107 @@ def pool_by_band(per_sample, groups=None):
                          "bases_per_gb": g["bases"].sum() / g["input_bases"].sum() * 1e9
                          if g["input_bases"].sum() else np.nan})
     return pd.DataFrame(rows)
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# Human aligned bases and the guard escapes, by category and by leak tier
+
+def aligned_frame(reads, sample, method):
+    """One row per kept read with what the aligned-bases and guard tables need. reads: with assign_categories."""
+    return pd.DataFrame({
+        "sample": sample, "method": method, "category": reads["category"].values,
+        "passes_filter": reads["passes_filter"].values,
+        "leak_tier": num(reads, "leak_tier").values, "leak_tier1a": num(reads, "leak_tier1a").values,
+        "human_aligned_frac": num(reads, "human_aligned_frac").values,
+        "human_aligned_bases": num(reads, "human_aligned_bases").values,
+        "blast_human_aligned_bases": num(reads, "blast_human_aligned_bases").values,
+        "guard_escape": guard_escape(reads).values, "annot_class": annotation_label(reads).values})
+
+
+def annotation_label(df):
+    """The annotation class of a read's best human alignment, no_human_alignment without one, not_annotated with one
+    but no class (no --annotation)."""
+    label = text(df, "annot_class")
+    human = text(df, "human_aln_ref") != "" if has(df, "human_aln_ref") else \
+        num(df, "human_aligned_bases").fillna(0) > 0
+    return pd.Series(np.where(label != "", label, np.where(human, "not_annotated", "no_human_alignment")),
+                     index=df.index)
+
+
+def read_sets(frame):
+    """(split, set, mask): each category with possible_human and confirmed_human, then the leak tiers (tierN: leak tier
+    at least N, nested as the summary's num_leak_tierN; tier1a: leak_tier1a at least 1)."""
+    cat = frame["category"]
+    out = [("category", c, cat == c) for c in CATEGORIES]
+    out += [("category", "possible_human", cat.isin(LEAK_CATEGORIES)), ("category", "confirmed_human", cat == "strong_human")]
+    out += [("leak_tier", f"tier{k}", frame["leak_tier"] >= k) for k in (1, 2, 3, 4)]
+    out += [("leak_tier", "tier1a", frame["leak_tier1a"] >= 1)]
+    return out
+
+
+def _quantile(values, q):
+    return float(values.quantile(q)) if len(values) else np.nan
+
+
+def aligned_stats(frame):
+    """Rows of the aligned-bases table for one sample or pool of one method: per view (pass: reads passing the
+    filter; all: every kept read) and read set (read_sets), the distribution of human_aligned_frac and
+    human_aligned_bases over the reads that were mapped (n_mapped; an unmapped read is 0), and the BLAST-only bases."""
+    rows = []
+    for view, in_view in (("pass", frame["passes_filter"].astype(bool)), ("all", pd.Series(True, index=frame.index))):
+        for split, name, mask in read_sets(frame):
+            g = frame[in_view & mask]
+            frac, bases = g["human_aligned_frac"].dropna(), g["human_aligned_bases"].dropna()
+            blast = g["blast_human_aligned_bases"].dropna()
+            rows.append({"view": view, "split": split, "set": name, "n_reads": len(g), "n_mapped": len(frac),
+                         "frac_median": _quantile(frac, 0.5), "frac_p5": _quantile(frac, 0.05),
+                         "frac_p95": _quantile(frac, 0.95), f"n_frac_gt_{FRAC_HIGH:g}": int((frac > FRAC_HIGH).sum()),
+                         f"n_frac_lt_{FRAC_LOW:g}": int((frac < FRAC_LOW).sum()),
+                         "bases_median": _quantile(bases, 0.5), "bases_p5": _quantile(bases, 0.05),
+                         "bases_p95": _quantile(bases, 0.95), "human_aligned_bases": float(bases.sum()),
+                         "n_blast_human_bases": len(blast), "blast_human_aligned_bases": float(blast.sum()),
+                         "blast_bases_median": _quantile(blast, 0.5)})
+    return rows
+
+
+def guard_stats(frame):
+    """Rows of the guard-escape table for one sample or pool of one method (only reads whose guard_escape is known:
+    Charon's): per view and category (with possible_human and confirmed_human), the released reads and those escaping
+    the guard (annot_class "all"), then the escapes per annotation class of their human alignment."""
+    known = frame[frame["guard_escape"].notna()]
+    rows = []
+    if known.empty:
+        return rows
+    for view, in_view in (("pass", known["passes_filter"].astype(bool)), ("all", pd.Series(True, index=known.index))):
+        for split, name, mask in read_sets(known):
+            if split != "category":
+                continue
+            g = known[in_view & mask]
+            escape = g["guard_escape"].eq(True)
+            rows.append({"view": view, "category": name, "annot_class": "all", "n_reads": len(g),
+                         "n_guard_escape": int(escape.sum()), "prop_guard_escape": escape.mean() if len(g) else np.nan})
+            for cls, n in g.loc[escape, "annot_class"].value_counts().sort_index().items():
+                rows.append({"view": view, "category": name, "annot_class": cls, "n_reads": len(g),
+                             "n_guard_escape": int(n), "prop_guard_escape": n / len(g)})
+    return rows
+
+
+def aligned_tables(frames, groups=None):
+    """(aligned per sample, aligned pooled, guard per sample, guard pooled) from the aligned_frame of every sample and
+    method; pooled over all samples (group "all") and each sample group, from the reads themselves."""
+    if not frames:
+        return (pd.DataFrame(),) * 4
+    frame = pd.concat(frames, ignore_index=True)
+    out = [[], [], [], []]
+    for (sample, method), g in frame.groupby(["sample", "method"], sort=False):
+        out[0] += [{"sample": sample, "method": method, **r} for r in aligned_stats(g)]
+        out[2] += [{"sample": sample, "method": method, **r} for r in guard_stats(g)]
+    for group, view in group_views(frame, groups or {}):
+        for method, g in view.groupby("method", sort=False):
+            n = g["sample"].nunique()
+            out[1] += [{"group": group, "method": method, "n_samples": n, **r} for r in aligned_stats(g)]
+            out[3] += [{"group": group, "method": method, "n_samples": n, **r} for r in guard_stats(g)]
+    return tuple(pd.DataFrame(rows) for rows in out)
 
 
 def combinations(reads, sample, method):
@@ -934,11 +1102,17 @@ def main():
                     help="quality band edges of categories_by_band.tsv (default 7 8 9 10)")
     ap.add_argument("--length_bands", nargs="+", type=float, default=LENGTH_EDGES,
                     help="length band edges of categories_by_band.tsv (default 70 140 500 1000)")
+    ap.add_argument("--guard_compression", type=float, default=_GUARD["compression"],
+                    help="Charon's guard compression threshold, for guard_escape on tables without that column "
+                         "(default 0.25, single-end reads; 0.3 for pairs)")
+    ap.add_argument("--guard_unique_prop", type=float, default=_GUARD["unique_prop"],
+                    help="Charon's guard microbial-unique share threshold, as --guard_compression (default 0.3)")
     add_group_args(ap)
     args = ap.parse_args()
     if args.bitscore_ratio < 1:
         ap.error("--bitscore_ratio must be at least 1")
     _CUTOFFS.update(min_qual=args.min_qual, min_length=args.min_length)
+    _GUARD.update(compression=args.guard_compression, unique_prop=args.guard_unique_prop)
     samples = args.samples or discover_samples(args.outdir)
     os.makedirs(args.results, exist_ok=True)
     params = dict(min_cov=args.min_blast_cov, min_pident=args.min_blast_pident, ratio=args.bitscore_ratio,
@@ -948,7 +1122,7 @@ def main():
     curated = load_truth(args.truth_curated_tsv, set(args.human_labels)) if args.truth_curated_tsv else None
 
     groups = load_groups(args, samples)
-    per_sample, combos, extrap, leaked_all, by_band = [], [], [], [], []
+    per_sample, combos, extrap, leaked_all, by_band, aligned = [], [], [], [], [], []
     for sample in samples:
         tables, calls_by_method = {}, {}
         for method in args.methods:
@@ -965,6 +1139,7 @@ def main():
             per_sample += count_categories(reads, sample, method, denominators)
             by_band += count_by_band(reads, sample, method, denominators, args.quality_bands, args.length_bands)
             combos += combinations(reads, sample, method)
+            aligned.append(aligned_frame(reads, sample, method))
             extrap += extrapolate(reads, sample, method, load_strata(args.outdir, sample, method))
             differ = int(df["blast_tests_differ"].sum())
             if differ:
@@ -1002,6 +1177,10 @@ def main():
     pool_by_band(by_band, groups).to_csv(os.path.join(args.results, "categories_by_band_pooled.tsv"), sep="\t",
                                          index=False)
     pd.DataFrame(combos).to_csv(os.path.join(args.results, "combinations.tsv"), sep="\t", index=False)
+    names = ["aligned_bases_per_sample.tsv", "aligned_bases_pooled.tsv", "guard_escape_per_sample.tsv",
+             "guard_escape_pooled.tsv"]
+    for name, table in zip(names, aligned_tables(aligned, groups)):
+        table.to_csv(os.path.join(args.results, name), sep="\t", index=False)
     pd.DataFrame(extrap).to_csv(os.path.join(args.results, "filtered_extrapolation.tsv"), sep="\t", index=False)
     if leaked_all:
         methods = [m for m in args.methods if any(m in t.columns for t in leaked_all)]

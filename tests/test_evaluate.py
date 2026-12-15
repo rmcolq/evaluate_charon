@@ -207,6 +207,89 @@ class PairedMapping(unittest.TestCase):
         self.assertEqual(details["human_aln_ref"].iloc[0], CHR1)
 
 
+CHR17 = "NC_060941.1"
+
+
+def supplementary(read_id, ref, start, end, length, reverse=False):
+    """A supplementary record (hard clipped, as minimap2 writes them) aligning read bases [start, end) of a read of
+    length bases; a reverse strand CIGAR runs from the end of the read."""
+    left, right = (length - end, start) if reverse else (start, length - end)
+    cigar = (f"{left}H" if left else "") + f"{end - start}M" + (f"{right}H" if right else "")
+    seq = "A" * (end - start)
+    return (f"{read_id}\t{2048 + (16 if reverse else 0)}\t{ref}\t1000\t60\t{cigar}\t*\t0\t0\t{seq}\t{'I' * len(seq)}"
+            f"\tNM:i:0\tAS:i:{end - start}\tde:f:0\n")
+
+
+class HumanAlignedBases(unittest.TestCase):
+    """human_aligned_bases / human_aligned_frac: the union of the read's primary and supplementary pieces on human
+    contigs."""
+
+    def setUp(self):
+        evaluate.human_contigs.clear()
+        evaluate.human_contigs.update(evaluate.load_ref_bed(REF_BED))
+
+    def load(self, sam):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = write(os.path.join(tmp, "a.sam"), sam)
+            return evaluate.load_alignment_details([path]).set_index("read_id"), \
+                evaluate.load_map_info_from_sam(path).set_index("read_id")
+
+    def test_union_length(self):
+        self.assertEqual(evaluate.union_length([]), 0)
+        self.assertEqual(evaluate.union_length([(0, 10), (5, 20), (30, 40), (35, 38)]), 30)
+        self.assertEqual(evaluate.union_length([(10, 20), (0, 10)]), 20)  # touching, not overlapping
+
+    def test_long_read_with_many_supplementary_pieces(self):
+        # Like a read of the HPRC preview (12,286 bp): the primary aligns 443 bp of chr17 (3.6%), and 29 supplementary
+        # pieces add 12,822 bp: 28 overlapping 450 bp pieces on chr17 (every other one on the reverse strand) and
+        # one 222 bp piece on a non-human contig. total_aligned_prop adds them all, overlaps and the non-human piece
+        # too: 1.08. human_aligned_frac counts each read base once, on human contigs only: 11,963 / 12,286 = 0.974.
+        n = 12286
+        sam = (f"@SQ\tSN:{CHR17}\tLN:84276897\n@SQ\tSN:{FUNGUS}\tLN:230218\n"
+               f"long\t0\t{CHR17}\t5000\t60\t443M{n - 443}S\t*\t0\t0\t{'A' * n}\t{'I' * n}\tNM:i:0\tAS:i:443\tde:f:0\n")
+        for i in range(28):
+            start = 443 + i * 410
+            sam += supplementary("long", CHR17, start, start + 450, n, reverse=i % 2 == 1)
+        sam += supplementary("long", FUNGUS, n - 222, n, n)
+        details, primaries = self.load(sam)
+        p = primaries.loc["long"]
+        self.assertEqual((p["mapped_length"], p["n_supplementary"], p["supp_aligned_length"]), (443, 29, 12822))
+        self.assertAlmostEqual(p["mapped_prop"], 443 / n)
+        self.assertAlmostEqual(p["total_aligned_prop"], (443 + 12822) / n)
+        self.assertAlmostEqual(round(p["total_aligned_prop"], 2), 1.08)
+        d = details.loc["long"]
+        self.assertEqual(d["human_aligned_bases"], 443 + 27 * 410 + 450)
+        self.assertAlmostEqual(d["human_aligned_frac"], 11963 / n)
+        self.assertLessEqual(d["human_aligned_frac"], 1)
+
+    def test_secondary_and_non_human_pieces_do_not_count(self):
+        sam = (f"@SQ\tSN:{CHR1}\tLN:248387328\n@SQ\tSN:{FUNGUS}\tLN:230218\n"
+               # non-human primary, a human supplementary of 50 bases, a human secondary of 180
+               f"r\t0\t{FUNGUS}\t100\t60\t150M50S\t*\t0\t0\t{SEQ}\t{QUAL}\tNM:i:0\tAS:i:300\tde:f:0\n"
+               + supplementary("r", CHR1, 150, 200, 200) +
+               f"r\t256\t{CHR1}\t900\t0\t180M20S\t*\t0\t0\t*\t*\tNM:i:9\tAS:i:300\tde:f:0.05\n"
+               f"f\t0\t{FUNGUS}\t100\t60\t200M\t*\t0\t0\t{SEQ}\t{QUAL}\tNM:i:0\tAS:i:400\tde:f:0\n")
+        details, _ = self.load(sam)
+        self.assertEqual(details.loc["r", "human_aligned_bases"], 50)
+        self.assertAlmostEqual(details.loc["r", "human_aligned_frac"], 0.25)
+        self.assertEqual(details.loc["f", "human_aligned_bases"], 0)
+
+    def test_pair_takes_the_mate_with_more_human_bases(self):
+        seq, qual = "A" * 200, "I" * 200
+        sam = (f"@SQ\tSN:{CHR1}\tLN:248387328\n"
+               f"p\t65\t{CHR1}\t100\t60\t100M100S\t=\t5000\t0\t{seq}\t{qual}\tNM:i:0\tAS:i:200\tde:f:0\n"
+               f"p\t129\t{CHR1}\t5000\t60\t150M50S\t=\t100\t0\t{seq}\t{qual}\tNM:i:0\tAS:i:100\tde:f:0\n")
+        details, _ = self.load(sam)
+        self.assertEqual(details.loc["p", "human_aligned_bases"], 150)
+        self.assertAlmostEqual(details.loc["p", "human_aligned_frac"], 0.75)
+
+    def test_unmapped_is_zero_and_not_mapped_is_empty(self):
+        df = pd.DataFrame({"read_id": ["a", "b"]})
+        df = evaluate.add_map_state(df, 0.5, 10, pd.Series([True, False]))
+        self.assertEqual(df["human_aligned_bases"].iloc[0], 0)
+        self.assertTrue(pd.isna(df["human_aligned_bases"].iloc[1]))
+
+
 class AlignmentTable(unittest.TestCase):
     def test_ref_names_come_from_the_bed(self):
         seq, qual = "A" * 100, "I" * 100
@@ -225,7 +308,8 @@ class AlignmentTable(unittest.TestCase):
 class EndToEnd(unittest.TestCase):
     """evaluate.py on a tiny Charon report: one human leak on chr1, one microbial read on a fungal contig."""
 
-    def run_evaluate(self, *extra, extra_quals="", use_quals=True, extra_report="", extra_blast="", complexity=None):
+    def run_evaluate(self, *extra, extra_quals="", use_quals=True, extra_report="", extra_blast="", complexity=None,
+                     tables=None):
         seq, qual = "A" * 200, "I" * 200
         sam = (f"@SQ\tSN:{CHR1}\tLN:248387328\n@SQ\tSN:{FUNGUS}\tLN:230218\n"
                f"leak\t0\t{CHR1}\t100\t60\t200M\t*\t0\t0\t{seq}\t{qual}\tNM:i:2\tde:f:0.01\n"
@@ -250,6 +334,13 @@ class EndToEnd(unittest.TestCase):
                             "--ref_bed", REF_BED, "--min_blast_cov", "50", "--min_blast_pident", "70",
                             *quals_args, "--min_eval_qual", "10", "-p", "s_charon", *extra],
                            cwd=tmp, check=True, capture_output=True)
+            if tables is not None:
+                # the per-read tables, by kind: full (CSV) and leaks (parquet or gzipped CSV)
+                tables["full"] = pd.read_csv(os.path.join(tmp, "s_charon_full.csv")).set_index("read_id")
+                leaks = [f for f in os.listdir(tmp) if f.startswith("s_charon_leaks.")][0]
+                path = os.path.join(tmp, leaks)
+                tables["leaks"] = (pd.read_parquet(path) if path.endswith(".parquet") else pd.read_csv(path)) \
+                    .set_index("read_id")
             with open(os.path.join(tmp, "s_charon_summary.csv")) as f:
                 return next(csv.DictReader(f))
 
@@ -289,6 +380,31 @@ class EndToEnd(unittest.TestCase):
         # beside the chain: the tier 2-4 counts are those of the mapped leak only
         self.assertEqual(summary["num_leak_tier2_charon"], "1")
         self.assertEqual(summary["num_leak_tier1_charon"], "3")
+
+    def test_human_aligned_bases_and_guard_escape(self):
+        # the leak aligns all 200 bases to chr1; the fungal read none to a human contig; the unmapped read has a
+        # passing human BLAST hit (95% coverage of 200 bases), counted apart; "lowc" is released with compression 0.2
+        # (below the guard's 0.25) and a microbial-unique share of 0.9 (not below 0.3), so it escaped the guard
+        blast = "searched\tnowhere\nall\t" + BlastSearched.HIT.format("nowhere") + "\n"
+        lowc = "C\tlowc\tmicrobial\t200\t10\t20\t30\t0.2\thuman:1:0.1:0.1:0.01 microbial:9:0.9:0.9:1 \n"
+        tables = {}
+        summary = self.run_evaluate("--no_host_mapping", "--blast_nonhuman", "--blast_unmapped", extra_blast=blast,
+                                    extra_report=self.UNMAPPED["extra_report"] + lowc,
+                                    extra_quals=self.UNMAPPED["extra_quals"] + "lowc\t200\t20\n", tables=tables)
+        for kind in ("full", "leaks"):
+            t = tables[kind]
+            self.assertEqual(t.loc["leak", "human_aligned_bases"], 200)
+            self.assertAlmostEqual(t.loc["leak", "human_aligned_frac"], 1.0)
+            self.assertEqual(t.loc["fungal", "human_aligned_bases"], 0)
+            self.assertEqual(t.loc["nowhere", "human_aligned_bases"], 0)  # mapped, aligned nowhere
+            self.assertAlmostEqual(t.loc["nowhere", "blast_human_aligned_bases"], 190)
+            self.assertTrue(pd.isna(t.loc["leak", "blast_human_aligned_bases"]))  # it has a human alignment
+            self.assertEqual(t.loc["lowc", "guard_escape"], True)
+            self.assertEqual(t.loc["leak", "guard_escape"], False)
+        # the host read was not mapped (--no_host_mapping) and was not released
+        self.assertTrue(pd.isna(tables["full"].loc["host", "human_aligned_bases"]))
+        self.assertTrue(pd.isna(tables["full"].loc["host", "guard_escape"]))
+        self.assertEqual(summary["num_guard_escape_charon"], "1")
 
     def test_tier1a_empty_without_blast_unmapped(self):
         summary = self.run_evaluate("--no_host_mapping", "--blast_nonhuman", **self.UNMAPPED)

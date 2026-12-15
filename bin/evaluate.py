@@ -143,7 +143,8 @@ def load_alignment_details(sams):
     For each side: ref, ref_name, pos (1-based), end (1-based, inclusive: the last reference base aligned), mapq (minimap2 gives a secondary MAPQ 0), length (read bases aligned),
     prop (length / read length; for a primary, its mate's supplementary pieces are added, as for tier 2's
     total_aligned_prop), identity (1 - NM / alignment columns, M+I+D) and type (primary, supplementary, secondary).
-    Also has_human / has_nonhuman: any record on that side."""
+    Also has_human / has_nonhuman: any record on that side; and human_aligned_bases / human_aligned_frac (see
+    human_aligned_span)."""
     best = {}
     seen = set()
     for sam in sams:
@@ -175,7 +176,9 @@ def load_alignment_details(sams):
                 mate = flag & 0xC0
                 if kind == "supplementary":
                     supp[(read_id, mate)] += aligned
+                query_start = clip_right if flag & 0x10 else clip_left
                 records[read_id].append({
+                    "qstart": query_start, "qend": query_start + aligned,
                     "ref": fields[2], "pos": int(fields[3]), "end": int(fields[3]) + ref_span - 1,
                     "mapq": int(fields[4]), "length": aligned,
                     "read_len": read_len, "identity": 1 - float(nm) / columns if nm is not None and columns else np.nan,
@@ -196,8 +199,42 @@ def load_alignment_details(sams):
                             f"{side}_aln_length": r["length"],
                             f"{side}_aln_prop": length / r["read_len"] if r["read_len"] else np.nan,
                             f"{side}_aln_identity": r["identity"], f"{side}_aln_type": r["type"]})
+            row["human_aligned_bases"], row["human_aligned_frac"] = human_aligned_span(recs)
             best[read_id] = row
-    return pd.DataFrame(list(best.values()), columns=ALN_COLUMNS + ["has_human", "has_nonhuman"])
+    return pd.DataFrame(list(best.values()), columns=ALN_COLUMNS + ["has_human", "has_nonhuman"] + HUMAN_ALIGNED_COLUMNS)
+
+HUMAN_ALIGNED_COLUMNS = ["human_aligned_bases", "human_aligned_frac"]
+
+def union_length(intervals):
+    """Bases covered by a set of half-open [start, end) intervals, overlaps counted once."""
+    total, reach = 0, None
+    for start, end in sorted(intervals):
+        if reach is None or start > reach:
+            total += end - start
+            reach = end
+        elif end > reach:
+            total += end - reach
+            reach = end
+    return total
+
+def human_aligned_span(recs):
+    """(human_aligned_bases, human_aligned_frac) of a read from its SAM records: the bases of the read (positions as
+    sequenced) covered by its primary and supplementary alignments to human contigs (--ref_bed), overlapping pieces
+    counted once, and that over the read length. Secondary alignments and alignments to other contigs (EBV, fungi,
+    ...) do not count, so the fraction is at most 1. For a pair, the mate with more human bases, over its own length.
+    (0, 0) for a read with no human primary or supplementary alignment."""
+    spans, lengths = defaultdict(list), {}
+    for r in recs:
+        if r["human"] and r["type"] != "secondary":
+            spans[r["mate"]].append((r["qstart"], r["qend"]))
+            lengths[r["mate"]] = max(lengths.get(r["mate"], 0), r["read_len"])
+    best = (0, 0.0)
+    for mate, intervals in spans.items():
+        bases = union_length(intervals)
+        frac = bases / lengths[mate] if lengths[mate] else np.nan
+        if bases > best[0]:
+            best = (bases, frac)
+    return best
 
 def add_map_state(df, min_aligned_prop, min_mapq, mapped):
     """map_state of each read, from load_alignment_details' columns: unmapped (no alignment), human_good (only human
@@ -205,10 +242,16 @@ def add_map_state(df, min_aligned_prop, min_mapq, mapped):
     (only human alignments, the best failing them), non_human (only alignments to other contigs: EBV, fungi,
     Mycoplasma), both (human and non-human alignments; human_aln_good then says whether the human one passes). Empty for
     reads that were not mapped (mapped False: e.g. host reads not sampled, or no microbial mapping).
-    human_aln_good: the best human alignment passes tier 2's tests (empty without a human alignment)."""
-    for column in ALN_COLUMNS[1:] + ["has_human", "has_nonhuman"]:
+    human_aln_good: the best human alignment passes tier 2's tests (empty without a human alignment).
+    human_aligned_bases / human_aligned_frac become 0 for a mapped read with no alignment, and stay empty for reads that
+    were not mapped."""
+    for column in ALN_COLUMNS[1:] + ["has_human", "has_nonhuman"] + HUMAN_ALIGNED_COLUMNS:
         if column not in df.columns:
             df[column] = np.nan
+    # a mapped read with no alignment (unmapped) has no human aligned bases; a read that was not mapped stays empty
+    for column in HUMAN_ALIGNED_COLUMNS:
+        df[column] = pd.to_numeric(df[column], errors="coerce")
+        df[column] = df[column].where(~(mapped & df[column].isna()), 0)
     has_human, has_nonhuman = as_bool(df["has_human"]), as_bool(df["has_nonhuman"])
     good = (pd.to_numeric(df["human_aln_prop"], errors="coerce") >= min_aligned_prop) \
         & (pd.to_numeric(df["human_aln_mapq"], errors="coerce") >= min_mapq)
@@ -607,6 +650,7 @@ def add_leak_tiers(df, min_blast_cov, min_blast_pident, bitscore_ratio, min_alig
     t1a = microbial & df["unmapped"] & human_hit
     df["leak_tier1a"] = t1a.astype(int) + (t1a & human_specific(df, bitscore_ratio)).astype(int)
     add_blast_tests(df, min_blast_cov, min_blast_pident, bitscore_ratio)
+    add_blast_human_bases(df)
     return df
 
 def add_blast_tests(df, min_blast_cov, min_blast_pident, bitscore_ratio):
@@ -616,6 +660,23 @@ def add_blast_tests(df, min_blast_cov, min_blast_pident, bitscore_ratio):
     human_hit = good_human_hit(df, min_blast_cov, min_blast_pident)
     df["blast_human_pass"] = human_hit
     df["blast_human_specific"] = human_hit & human_specific(df, bitscore_ratio)
+    return df
+
+def add_blast_human_bases(df):
+    """blast_human_aligned_bases: for a read with no human alignment (human_aligned_bases 0 or empty: unmapped, or
+    mapped to a non-human contig only) and a human BLAST hit passing tier 3's coverage and identity (blast_human_pass),
+    the best human hit's query coverage times the read length (read_length from --read_quals, else the mapped SEQ
+    length, else the classifier's length). Empty for every other read. Kept apart from human_aligned_bases, which is
+    from minimap2 only."""
+    length = pd.Series(np.nan, index=df.index)
+    for column in ["read_length", "seq_length", "length"]:
+        if column in df.columns:
+            length = length.fillna(pd.to_numeric(df[column], errors="coerce"))
+    aligned = pd.to_numeric(df["human_aligned_bases"], errors="coerce") if "human_aligned_bases" in df.columns \
+        else pd.Series(np.nan, index=df.index)
+    no_human = aligned.isna() | (aligned == 0)
+    use = no_human & as_bool(df["blast_human_pass"])
+    df["blast_human_aligned_bases"] = (pd.to_numeric(df["human_qcov"], errors="coerce") / 100 * length).where(use)
     return df
 
 def good_human_hit(df, min_blast_cov, min_blast_pident):
@@ -1028,12 +1089,18 @@ def main():
         (~kept & classifier_df["host_sampled"] & (classifier_df["classification"] == "human"))
     classifier_df = add_map_state(classifier_df, args.min_aligned_prop, args.min_mapq, mapped)
     classifier_df = annotation_class.annotate(classifier_df, annotation_class.load_classes(args.annotation_classes))
-    classifier_df = add_leak_tiers(classifier_df, args.min_blast_cov, args.min_blast_pident, args.bitscore_ratio,
-                                   args.min_aligned_prop, args.min_mapq)
-    classifier_df.to_csv(Path(args.prefix + "_full.csv"), index=False)
-
+    # the input reads' length and quality first: blast_human_aligned_bases (add_leak_tiers) uses the length
     quals = load_read_quals(args.read_quals)
     classifier_df = add_read_quals(classifier_df, quals)
+    classifier_df = add_leak_tiers(classifier_df, args.min_blast_cov, args.min_blast_pident, args.bitscore_ratio,
+                                   args.min_aligned_prop, args.min_mapq)
+    guard = None
+    if classifier.startswith("charon"):
+        # Charon's low-complexity guard thresholds, for guard_escape here and uncalled_reason below (read_scores.py)
+        guard = read_scores.guard_thresholds("", args.paired, args.guard_compression, args.guard_unique_prop)
+        classifier_df["guard_escape"] = read_scores.guard_escape(classifier_df, guard[0], guard[1])
+    classifier_df.to_csv(Path(args.prefix + "_full.csv"), index=False)
+
     classifier_df = add_complexity(classifier_df, args.complexity)
     classifier_df = add_blast_scope(classifier_df, args.min_eval_qual, args.min_eval_length, quals is not None)
     write_strata(classifier_df, args.prefix, sample_id, classifier, args.min_eval_qual, args.min_eval_length,
@@ -1044,13 +1111,13 @@ def main():
     summary = {"sample_id": sample_id}
     if classifier.startswith("charon"):
         # Charon's scores for every read, why each uncalled read was left uncalled (read_scores.py)
-        guard = read_scores.guard_thresholds("", args.paired, args.guard_compression, args.guard_unique_prop)
         classifier_df = read_scores.add_scores(classifier_df, classifier, guard[0], guard[1], args.confidence_edges)
         write_table(read_scores.scores_table(classifier_df), f"{args.prefix}_scores")
         summary["charon_guard_compression"], summary["charon_guard_unique_prop"] = guard
         summary["uncalled_confidence_edges"] = ",".join(f"{e:g}" for e in read_scores.parse_edges(args.confidence_edges))
         for reason in read_scores.REASONS:
             summary[f"num_uncalled_{reason}_{classifier}"] = int((classifier_df["uncalled_reason"] == reason).sum())
+        summary[f"num_guard_escape_{classifier}"] = int(as_bool(classifier_df["guard_escape"]).sum())
     summary.update(generate_summary(classifier_df, args.prefix, classifier, quals, args.min_eval_qual,
                                     args.min_eval_length, host_mapped=not args.no_host_mapping,
                                     microbial_mapped=not args.no_microbial_mapping,
