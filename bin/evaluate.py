@@ -265,13 +265,16 @@ def add_map_state(df, min_aligned_prop, min_mapq, mapped):
 BLAST_COLUMNS = ["read_id", "taxids", "names", "human_accs", "blast_human", "pident", "top_hit",
                  "human_bitscore", "human_qcov", "human_pident", "nonhuman_bitscore", "nonhuman_qcov",
                  "nonhuman_pident", "nonhuman_taxid", "nonhuman_name", "blast_nonhuman_run", "blast_failed",
-                 "blast_searched", "human_hit", "nonhuman_acc", "blast_sampled", "blast_stratum"]
+                 "blast_searched", "human_hit", "nonhuman_acc", "blast_sampled", "blast_stratum",
+                 "human_acc", "human_qstart", "human_qend", "nonhuman_hit", "nonhuman_qstart", "nonhuman_qend"]
 
 def new_blast_entry(read_id):
     return {"read_id":read_id, "taxids":[], "names":[], "human_accs":[], "blast_human":False,
             "pident":0, "top_hit":None, "human_bitscore":np.nan, "human_qcov":np.nan, "human_pident":np.nan,
             "nonhuman_bitscore":np.nan, "nonhuman_qcov":np.nan, "nonhuman_pident":np.nan,
-            "nonhuman_taxid":None, "nonhuman_name":None, "human_hit":None, "nonhuman_acc":None}
+            "nonhuman_taxid":None, "nonhuman_name":None, "human_hit":None, "nonhuman_acc":None,
+            "human_acc":None, "human_qstart":np.nan, "human_qend":np.nan,
+            "nonhuman_hit":None, "nonhuman_qstart":np.nan, "nonhuman_qend":np.nan}
 
 def as_bool(values):
     """A True/False column with missing values (from a left join) as False, without pandas' deprecated downcasting of
@@ -281,13 +284,22 @@ def as_bool(values):
 def is_human_hit(staxids):
     return "9606" in staxids.split(";")
 
+BLAST_FIELDS = ["qseqid", "sacc", "sscinames", "staxids", "sstart", "send", "evalue", "pident", "length", "bitscore",
+                "qcovs", "qstart", "qend"]
+OLD_BLAST_FIELDS = 11   # results (and cached results) from before qstart and qend were added to the -outfmt
+
 def parse_blast_line(line):
     """Return (hit_set, fields) where hit_set is 'all', 'nonhuman' or 'human' (a human genome database) and fields are
-    qseqid, sacc, sscinames, staxids, sstart, send, evalue, pident, length, bitscore, qcovs."""
+    BLAST_FIELDS. A line from before qstart and qend were added (11 BLAST columns) gets them empty."""
     parts = line.rstrip("\n").split("\t")
-    if len(parts) != 12:
+    if len(parts) == 1 + OLD_BLAST_FIELDS:
+        parts += ["", ""]
+    if len(parts) != 1 + len(BLAST_FIELDS):
         raise ValueError(f"Unexpected number of BLAST columns ({len(parts)}): {line}")
     return parts[0], parts[1:]
+
+def as_coordinate(value):
+    return float(value) if value != "" else np.nan
 
 def add_taxon(entry, seen, qseqid, staxids, sscinames, pident):
     """Add a hit's taxon to the read's taxa: the first hit, then all taxa hit with at least 90% identity.
@@ -335,7 +347,7 @@ def load_blast_info(blast_results):
                 searched_ids.add(line.rstrip("\n").split("\t")[1])
                 continue
             hit_set, parts = parse_blast_line(line)
-            qseqid,sacc,sscinames,staxids,sstart,send,evalue,pident,length,bitscore,qcovs = parts
+            qseqid,sacc,sscinames,staxids,sstart,send,evalue,pident,length,bitscore,qcovs,qstart,qend = parts
             pident, bitscore, qcovs = float(pident), float(bitscore), float(qcovs)
             if qseqid not in details:
                 details[qseqid] = new_blast_entry(qseqid)
@@ -343,14 +355,18 @@ def load_blast_info(blast_results):
             # hits from the human genome database (--blast_human_db) are human, whatever their taxid column says
             human = hit_set == "human" or is_human_hit(staxids)
 
-            # best hit by bitscore, human and non-human separately (blast output order is not by bitscore)
+            # best hit by bitscore, human and non-human separately (blast output order is not by bitscore); every
+            # column of the best hit is taken from the same line: subject accession, subject and read coordinates
             if human:
                 if not bitscore <= entry["human_bitscore"]:
                     entry["human_bitscore"], entry["human_qcov"], entry["human_pident"] = bitscore, qcovs, pident
-                    entry["human_hit"] = f"{sacc}:{sstart}-{send}"
+                    entry["human_hit"], entry["human_acc"] = f"{sacc}:{sstart}-{send}", sacc
+                    entry["human_qstart"], entry["human_qend"] = as_coordinate(qstart), as_coordinate(qend)
             elif not bitscore <= entry["nonhuman_bitscore"]:
                 entry["nonhuman_bitscore"], entry["nonhuman_qcov"], entry["nonhuman_pident"] = bitscore, qcovs, pident
                 entry["nonhuman_taxid"], entry["nonhuman_name"], entry["nonhuman_acc"] = staxids, sscinames, sacc
+                entry["nonhuman_hit"] = f"{sacc}:{sstart}-{send}"
+                entry["nonhuman_qstart"], entry["nonhuman_qend"] = as_coordinate(qstart), as_coordinate(qend)
 
             if hit_set == "human":
                 entry["blast_human"] = True
