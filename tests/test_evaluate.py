@@ -341,6 +341,7 @@ class EndToEnd(unittest.TestCase):
                 path = os.path.join(tmp, leaks)
                 tables["leaks"] = (pd.read_parquet(path) if path.endswith(".parquet") else pd.read_csv(path)) \
                     .set_index("read_id")
+                tables["calls"] = read_table(os.path.join(tmp, "s_charon_calls")).set_index("read_id")
             with open(os.path.join(tmp, "s_charon_summary.csv")) as f:
                 return next(csv.DictReader(f))
 
@@ -425,6 +426,25 @@ class EndToEnd(unittest.TestCase):
         self.assertAlmostEqual(float(summary["median_compression_tier2_charon"]), 0.2)
         self.assertEqual(summary["median_compression_tier1a_charon"], "")
 
+    def test_gc_of_kept_reads_in_per_read_tables(self):
+        tables = {}
+        self.run_evaluate("--no_host_mapping", "--blast_nonhuman", tables=tables,
+                          complexity="read_id\tcompression\tgc\nleak\t0.2\t0.4\nfungal\t0.4\t\n")
+        for kind in ("calls", "leaks"):  # _full.csv is written before the complexity is added
+            self.assertAlmostEqual(tables[kind].loc["leak", "read_gc"], 0.4, msg=kind)
+            self.assertAlmostEqual(tables[kind].loc["leak", "read_compression"], 0.2, msg=kind)
+            self.assertTrue(pd.isna(tables[kind].loc["fungal", "read_gc"]), msg=kind)
+        self.assertTrue(pd.isna(tables["calls"].loc["host", "read_gc"]))  # not kept: no complexity row
+
+    def test_old_complexity_file_without_gc_still_merges(self):
+        tables = {}
+        summary = self.run_evaluate("--no_host_mapping", "--blast_nonhuman", tables=tables,
+                                    complexity="read_id\tcompression\nleak\t0.2\nfungal\t0.4\n")
+        self.assertAlmostEqual(float(summary["median_compression_kept_charon"]), 0.3)
+        self.assertAlmostEqual(tables["calls"].loc["leak", "read_compression"], 0.2)
+        self.assertIn("read_gc", tables["calls"].columns)
+        self.assertTrue(tables["calls"]["read_gc"].isna().all())
+
     def test_input_read_missing_from_output(self):
         summary = self.run_evaluate("--no_host_mapping", "--blast_nonhuman", extra_quals="lost\t500\t25\n")
         self.assertEqual(summary["num_reads_charon"], "5")
@@ -462,6 +482,33 @@ class ReadComplexity(unittest.TestCase):
         self.assertEqual(sorted(table.index), ["high", "low"])
         self.assertLess(table.loc["low", "compression"], 0.1)
         self.assertGreater(table.loc["high", "compression"], 0.25)
+
+
+    def run_complexity(self, *fastqs):
+        with tempfile.TemporaryDirectory() as tmp:
+            paths = [write(os.path.join(tmp, f"k{i}.fq"), text) for i, text in enumerate(fastqs)]
+            out = os.path.join(tmp, "c.tsv.gz")
+            subprocess.run([sys.executable, os.path.join(BIN, "read_complexity.py"), "-o", out, *paths],
+                           check=True, capture_output=True)
+            return pd.read_csv(out, sep="\t").set_index("read_id")
+
+    def test_gc_of_known_sequence(self):
+        # GGCCAT plus lower case and N: 4 of 6 ACGT bases are G or C; N and the other symbol are ignored
+        table = self.run_complexity("@a\nGGcaNTcR\n+\nIIIIIIII\n@b\nATATATAT\n+\nIIIIIIII\n")
+        self.assertEqual(list(table.columns), ["compression", "gc"])
+        self.assertAlmostEqual(table.loc["a", "gc"], 4 / 6, places=4)
+        self.assertAlmostEqual(table.loc["b", "gc"], 0.0)
+
+    def test_gc_of_n_only_read_is_empty(self):
+        table = self.run_complexity("@n\nNNNNNN\n+\nIIIIII\n@g\nGGGG\n+\nIIII\n")
+        self.assertTrue(pd.isna(table.loc["n", "gc"]))
+        self.assertAlmostEqual(table.loc["g", "gc"], 1.0)
+
+    def test_gc_of_pair_is_over_both_mates(self):
+        # mate 1 all G (4), mate 2 all A (4 + 4): one row, 4 of 12
+        table = self.run_complexity("@p/1\nGGGG\n+\nIIII\n", "@p/2\nAAAAAAAA\n+\nIIIIIIII\n")
+        self.assertEqual(list(table.index), ["p"])
+        self.assertAlmostEqual(table.loc["p", "gc"], 4 / 12, places=4)
 
 
 class SampledIds(unittest.TestCase):

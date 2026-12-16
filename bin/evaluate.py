@@ -712,14 +712,18 @@ def add_read_quals(df, quals):
     return df
 
 def add_complexity(df, path):
-    """Add read_compression (read_complexity.py) for the reads the method kept; empty for the others."""
+    """Add read_compression and read_gc (read_complexity.py) for the reads the method kept; empty for the others.
+    An older complexity file without the gc column gives an empty read_gc."""
     if path is None or os.path.basename(path) == "NO_FILE":
         return df
     complexity = pd.read_csv(path, sep="\t", dtype={"read_id": str})
     complexity["read_id"] = complexity["read_id"].str.replace(r"/[12]$", "", regex=True)
-    complexity = complexity.drop_duplicates("read_id").rename(columns={"compression": "read_compression"})
+    complexity = complexity.drop_duplicates("read_id").rename(columns={"compression": "read_compression", "gc": "read_gc"})
+    if "read_gc" not in complexity.columns:
+        complexity["read_gc"] = float("nan")
+    complexity = complexity[["read_id", "read_compression", "read_gc"]]
     old_size = df.shape[0]
-    df = df.drop(columns=["read_compression"], errors="ignore").merge(complexity, how="left", on="read_id")
+    df = df.drop(columns=["read_compression", "read_gc"], errors="ignore").merge(complexity, how="left", on="read_id")
     assert df.shape[0] == old_size, "The number of rows changed when adding the read complexity."
     return df
 
@@ -929,7 +933,7 @@ def write_compact_tables(df, prefix):
     _leaks: every read called microbial, with all features, mapping, BLAST and tier columns."""
     columns = ["read_id", "sample_id", "classifier", "classification", "status"]
     calls = df[columns].astype(str)
-    for column in ["read_length", "read_mean_q", "read_compression", "passes_filter", "map_state"]:
+    for column in ["read_length", "read_mean_q", "read_compression", "read_gc", "passes_filter", "map_state"]:
         if column in df.columns:
             calls[column] = df[column]
     write_table(calls, f"{prefix}_calls")
@@ -974,7 +978,7 @@ def main():
         "--complexity",
         dest="complexity",
         default=None,
-        help="read_id and compression (read_complexity.py) of the reads the method kept, added to the per-read tables as read_compression",
+        help="read_id, compression and gc (read_complexity.py) of the reads the method kept, added to the per-read tables as read_compression and read_gc",
     )
     parser.add_argument(
         "--no_host_mapping",

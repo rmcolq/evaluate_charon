@@ -64,8 +64,9 @@ Ties: equal human and non-human bitscores count for the human side (`HUMAN_WINS_
 | `filtered_extrapolation.tsv` | filtered kept reads per stratum (`filter_stratum`: `q0-4`, `q4-7`, `q7+` × `len0-70`, `len70-140`, `len140+`, less the passing cell): the stratum's population (`stratum_size`: `n_reads` of the pipeline's `<sample>_<method>_strata.csv`, the kept reads that are BLAST queries; `population_from` says whether it came from there or from the per-read table) and the filtered reads outside it (`not_in_blast_population`, e.g. unmapped reads without `--blast_unmapped`, not extrapolated to), reads sampled and assessed, per category the count in the sample, the estimate for the stratum and a Wilson interval scaled to the stratum; stratum `non_human_contig` counted directly; stratum `all` the sum, with `lo`/`hi` (sum of the strata's Wilson bounds, conservative) and `lo_normal`/`hi_normal` (stratified normal approximation, finite population correction), and `unestimated_reads` (strata with no assessed sampled read) |
 | `disagreements/<sample>_disagreements.tsv.gz` | see below |
 | `leak_overlap_upset.tsv` | sample (and `all` pooled), category (`leaked` = any of the three leak categories, then each): one boolean column per method, `methods`, `n_methods`, `n_reads`. Only reads kept and passing the filter. |
-| `leak_overlap_profiles.tsv` | the same split, for the reads leaked by every method (`all_methods`) and by one method only (`only_<method>`): n, median and quartiles of `read_length`, `read_mean_q`, `read_compression` |
+| `leak_overlap_profiles.tsv` | the same split, for the reads leaked by every method (`all_methods`) and by one method only (`only_<method>`): n, median and quartiles of `read_length`, `read_mean_q`, `read_compression`, `read_gc` |
 | `leak_overlap_reads.tsv.gz` | every leaked read: sample, one boolean per method, methods, category, profile |
+| `category_reads.tsv.gz` | every kept read, per sample and method: `read_id`, `category`, `passes_filter`, `read_length`, `read_mean_q`, `read_compression` (gzip ratio, Charon's measure, for every method), `read_gc` (GC fraction, N ignored) and `compression` (Charon's own value, Charon methods only). For plots of the reads themselves, such as GC against complexity per category and method. `read_gc` is empty for runs before it was added to the pipeline. |
 
 ### Disagreement table
 
@@ -78,7 +79,7 @@ Columns: `read_id`, `sample`, `truth`, `truth_label`, `truth_curated` and `truth
 `call_<method>` (kept, removed, unclassified, filtered, missing) and `disagrees_<method>`, then the read's `map_state`,
 `blast_state`, `category`, `rule`, `not_assessed_reason`, `passes_filter`, `sampled`, `stratum`, `blast_tests_differ`;
 the BLAST tests and best hits (`blast_human_pass`, `blast_human_specific`, `human_bitscore/qcov/pident/hit`,
-`nonhuman_bitscore/qcov/pident/taxid/name/acc`); `read_length`, `read_mean_q`, `read_compression`, `seq_length`,
+`nonhuman_bitscore/qcov/pident/taxid/name/acc`); `read_length`, `read_mean_q`, `read_compression`, `read_gc`, `seq_length`,
 `not_kept_by`; the best human and the best non-human minimap2 alignment
 (`human_aln_ref/ref_name/pos/mapq/length/prop/identity/type`, `nonhuman_aln_*`, `human_aln_good`);
 `category_conflict` (the sources give the read different categories, e.g. BLAST skipped for one method); and `notes`,

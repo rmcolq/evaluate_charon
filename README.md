@@ -133,7 +133,8 @@ Per sample, in `<outdir>/<sample>/`:
   map elsewhere, and leaks by tier;
 - `<sample>_<tool>_leaks.csv.gz`: every read called microbial, with its features, mapping, BLAST hits and leak tier
   (1 called microbial, 2 maps to human, 3 BLAST human hit, 4 human-specific BLAST hit);
-- `<sample>_<tool>_calls.csv.gz`: every read and its call (both are `.parquet` instead when `pyarrow` is installed);
+- `<sample>_<tool>_calls.csv.gz`: every read and its call, with `read_length`, `read_mean_q` and, for the reads kept,
+  `read_compression` and `read_gc` (GC fraction) (both are `.parquet` instead when `pyarrow` is installed);
 - `<sample>_<tool>_strata.csv`: the BLAST scope's strata sizes (see [docs/details.md](docs/details.md));
 - `<sample>_<charon method>_scores.parquet`: Charon's scores for every read, with `uncalled_reason` and `confidence_band`;
   `<sample>_<charon method>_uncalled.parquet` and `_uncalled_strata.csv`: the uncalled reads, mapped, with their BLAST

@@ -69,9 +69,12 @@ Outputs, in --results:
   leak_overlap_upset.tsv      per sample (and pooled, sample "all") and category, the number of leaked reads (kept,
                               passing the filter, in strong human, weak human or cannot exclude) for each set of
                               methods that kept them: one boolean column per method, ready for an UpSet plot
-  leak_overlap_profiles.tsv   length, quality and complexity of the reads leaked by every method and of those leaked
+  leak_overlap_profiles.tsv   length, quality, complexity and GC of the reads leaked by every method and of those leaked
                               by one method only, per sample, pooled, and per category
   leak_overlap_reads.tsv.gz   every leaked read, with the methods that leaked it and its profile
+  category_reads.tsv.gz       every kept read, per sample and method: category, passes_filter, read_length,
+                              read_mean_q, read_compression, read_gc and Charon's compression (for GC against
+                              complexity per category)
 
   analysis/five_categories.py --outdir out --samples S1 S2 --methods charon deacon deacon_sensitive nohuman \\
       --results results/five_categories
@@ -121,7 +124,8 @@ COLUMNS = {
     "nonhuman_acc": "nonhuman_acc",            # best non-human hit's accession
     "read_length": "read_length",
     "read_mean_q": "read_mean_q",
-    "read_compression": "read_compression",
+    "read_compression": "read_compression",     # gzip ratio of the kept read (read_complexity.py), Charon's measure
+    "read_gc": "read_gc",                      # GC fraction of the kept read, (G+C)/(A+C+G+T), N ignored (read-gc branch)
     "truth": "truth",                          # truth check only: the truth label
     "not_kept_by": "not_kept_by",              # truth check only: methods that did not keep the read
     # minimap2: the primary alignment (older columns, the fallback)
@@ -634,6 +638,18 @@ def aligned_frame(reads, sample, method):
         "guard_escape": guard_escape(reads).values, "annot_class": annotation_label(reads).values})
 
 
+def profile_frame(reads, sample, method):
+    """One row per kept read with its category and profile, for plots of the reads themselves (e.g. GC against
+    complexity per category and method). reads: with assign_categories. compression is Charon's own value, from
+    Charon's report (Charon methods only); read_compression is the same measure for every method, from the pipeline's
+    kept-read complexity step. Empty where the table lacks the column (read_gc: runs before the read-gc branch)."""
+    out = pd.DataFrame({"sample": sample, "method": method, "read_id": reads[COLUMNS["read_id"]].values,
+                        "category": reads["category"].values, "passes_filter": reads["passes_filter"].values})
+    for name in PROFILE + ["compression"]:
+        out[name] = num(reads, name).values
+    return out
+
+
 def annotation_label(df):
     """The annotation class of a read's best human alignment, no_human_alignment without one, not_annotated with one
     but no class (no --annotation)."""
@@ -939,7 +955,7 @@ READ_COLUMNS = ["map_state", "blast_state", "category", "rule", "not_assessed_re
 BLAST_OUT = ["blast_human_pass", "blast_human_specific", "human_bitscore", "human_qcov", "human_pident", "human_hit",
              "nonhuman_bitscore", "nonhuman_qcov", "nonhuman_pident", "nonhuman_taxid", "nonhuman_name",
              "nonhuman_acc"]
-PROFILE = ["read_length", "read_mean_q", "read_compression"]
+PROFILE = ["read_length", "read_mean_q", "read_compression", "read_gc"]
 
 
 def read_level(tables):
@@ -1122,7 +1138,7 @@ def main():
     curated = load_truth(args.truth_curated_tsv, set(args.human_labels)) if args.truth_curated_tsv else None
 
     groups = load_groups(args, samples)
-    per_sample, combos, extrap, leaked_all, by_band, aligned = [], [], [], [], [], []
+    per_sample, combos, extrap, leaked_all, by_band, aligned, profiles = [], [], [], [], [], [], []
     for sample in samples:
         tables, calls_by_method = {}, {}
         for method in args.methods:
@@ -1140,6 +1156,7 @@ def main():
             by_band += count_by_band(reads, sample, method, denominators, args.quality_bands, args.length_bands)
             combos += combinations(reads, sample, method)
             aligned.append(aligned_frame(reads, sample, method))
+            profiles.append(profile_frame(reads, sample, method))
             extrap += extrapolate(reads, sample, method, load_strata(args.outdir, sample, method))
             differ = int(df["blast_tests_differ"].sum())
             if differ:
@@ -1182,6 +1199,8 @@ def main():
     for name, table in zip(names, aligned_tables(aligned, groups)):
         table.to_csv(os.path.join(args.results, name), sep="\t", index=False)
     pd.DataFrame(extrap).to_csv(os.path.join(args.results, "filtered_extrapolation.tsv"), sep="\t", index=False)
+    pd.concat(profiles, ignore_index=True).to_csv(os.path.join(args.results, "category_reads.tsv.gz"), sep="\t",
+                                                  index=False)
     if leaked_all:
         methods = [m for m in args.methods if any(m in t.columns for t in leaked_all)]
         leaked = pd.concat(leaked_all, ignore_index=True)

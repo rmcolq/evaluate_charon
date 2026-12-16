@@ -73,7 +73,10 @@ their mapping result stands and they are never BLASTed.
 **Complexity.** With `--kept_complexity` (the default; `analysis/run_hall.sh` turns it off), every read a method kept gets
 `read_compression`: the gzip-compressed size of its sequence over its length, Charon's own measure, so the methods can be
 compared on it. For a pair it is over both mates. Low values are low-complexity sequence. The summary gives the median for
-the kept reads and for tiers 2, 4 and 1a (`median_compression_kept/tier2/tier4/tier1a`).
+the kept reads and for tiers 2, 4 and 1a (`median_compression_kept/tier2/tier4/tier1a`). The same step gives each kept
+read `read_gc`, its GC fraction: (G+C)/(A+C+G+T), case-insensitive, ignoring N and other symbols, over both mates for a
+pair, and empty for a read with no A, C, G or T. Both columns are in `*_calls` and `*_leaks`, and empty for the reads a
+method did not keep. A complexity file from before `read_gc` (no `gc` column) still merges, with `read_gc` empty.
 
 The tier 2 alignment filter matters because the reference holds no bacteria: on the Hall et al. artificial nanopore
 reads, microbial reads called microbial often had a short, low-MAPQ hit to T2T (median 6% of the read aligned, MAPQ 1),
