@@ -24,6 +24,48 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import paper_common as pc
 from chemistry_groups import chemistry_groups, ordered
 
+
+def count_sites(variants, intervals, min_af, ld_bp=10000):
+    """Common variant positions each sample's residue spans, and how many are independent.
+
+    Two numbers, because the raw count is not the identifiable one. In this residue a single 65 bp
+    read spanned 38 listed variants, 14 of them common, at near-consecutive positions: one
+    hypervariable locus, whose sites are in complete linkage, not 14 independent markers. Marker
+    bands in the forensic literature count *independent* loci, so sites within ld_bp of each other
+    are collapsed to one. Without genotypes we cannot compute r2, so distance is the honest proxy
+    and ld_bp is deliberately generous.
+
+    Replaces the bases/1200 rule of thumb. Only variants at or above min_af on either allele are
+    counted: 1000G lists everything down to singletons, and counting all of them would inflate the
+    figure by an order of magnitude against a band that never meant them.
+    """
+    V = pd.read_csv(variants, sep="\t", header=None, names=["chrom", "pos", "af"])
+    af = pd.to_numeric(V.af.astype(str).str.split(",").str[0], errors="coerce")
+    maf = np.minimum(af, 1 - af)
+    V = V[maf >= min_af]
+    print(f"  {len(V):,} variants at MAF >= {min_af} (of {len(af):,} listed)")
+    pos = {c: np.sort(sub.pos.values) for c, sub in V.groupby("chrom")}
+    I = pd.read_csv(intervals, sep="\t")
+    out = {}
+    for (smp, m), sub in I.groupby(["sample", "method"]):
+        # distinct positions, not a sum over reads: two reads that overlap span one site between
+        # them, and counting it twice would inflate exactly the samples with the deepest residue
+        seen = set()
+        for c, a, b in zip(sub.chrom, sub.start, sub.end):
+            p = pos.get(c)
+            if p is None:
+                continue
+            lo = np.searchsorted(p, a, "left")
+            hi = np.searchsorted(p, b, "right")
+            seen.update((c, int(v)) for v in p[lo:hi])
+        # independent loci: sites closer than ld_bp sit in one LD block and count once
+        loci = 0
+        for c in {c for c, _ in seen}:
+            ps = sorted(v for cc, v in seen if cc == c)
+            loci += 1 + sum(1 for i in range(1, len(ps)) if ps[i] - ps[i - 1] > ld_bp)
+        out[(smp, m)] = (len(seen), loci)
+    return out
+
 POSSIBLE_HUMAN = ["strong_human", "weak_human", "cannot_exclude"]
 CHRM_LEN = 16569
 COL = {"charon": "#1b3a6b", "deacon": "#c2410c", "nohuman": "#2e7d32"}
@@ -79,6 +121,13 @@ def main():
     p.add_argument("--min_q", type=float, default=10.0, help="the fair filter, applied to every method")
     p.add_argument("--unfiltered_q", type=float, default=7.0, help="the contrast drawn behind panel a")
     p.add_argument("--min_length", type=int, default=140)
+    p.add_argument("--variants", help="1000G variant positions (chrom, pos, AF) over the residue; "
+                                      "with --intervals this replaces the bp_per_site estimate")
+    p.add_argument("--intervals", help="per-read intervals with sample and method columns")
+    p.add_argument("--ld_bp", type=float, default=10000,
+                   help="sites closer than this count as one independent locus")
+    p.add_argument("--min_af", type=float, default=0.05,
+                   help="minor-allele frequency floor for a site to count as common")
     p.add_argument("--bp_per_site", type=float, default=1200.0,
                    help="bases per variant site, for panel b's right-hand axis. An order-of-magnitude "
                         "aid only: replace with counted sites from a population frequency VCF when available.")
@@ -149,11 +198,21 @@ def main():
 
     # panel b: nuclear extent
     ax = axes[1]
-    FLOOR = 30.0
+    sites = None
+    if a.variants and a.intervals:
+        print("Counting common variant sites the residue actually spans:")
+        counted = count_sites(a.variants, a.intervals, a.min_af, a.ld_bp)
+        T["variant_sites"] = [counted.get((r["sample"], r.method), (0, 0))[0] for _, r in T.iterrows()]
+        T["independent_loci"] = [counted.get((r["sample"], r.method), (0, 0))[1] for _, r in T.iterrows()]
+        sites = {k: v[1] for k, v in counted.items()}   # the figure plots the independent count
+        if a.table:
+            T.to_csv(a.table, sep="\t", index=False)
+    FLOOR = 30.0 if sites is None else 0.5
     xs = {m: i for i, m in enumerate(a.methods)}
     MARK = {"R10": "o", "R9 2022": "^", "R9 2021": "s"}
-    ax.axhspan(a.band[0] * a.bp_per_site, a.band[1] * a.bp_per_site, color="#fde68a", alpha=.45, zorder=0)
-    ax.annotate(f"{a.band[0]:g}-{a.band[1]:g} markers", (len(a.methods) - .5, a.band[1] * a.bp_per_site),
+    scale = 1.0 if sites is not None else a.bp_per_site
+    ax.axhspan(a.band[0] * scale, a.band[1] * scale, color="#fde68a", alpha=.45, zorder=0)
+    ax.annotate(f"{a.band[0]:g}-{a.band[1]:g} markers", (len(a.methods) - .5, a.band[1] * scale),
                 fontsize=7.5, color="#92400e", ha="right", va="bottom")
     for g in order:
         for s in by_group[g]:
@@ -161,31 +220,39 @@ def main():
                 r = T[(T["sample"] == s) & (T.method == m)]
                 if not len(r):
                     continue
-                v = max(float(r.nuclear_bases.iloc[0]), FLOOR)
+                raw = (float(sites.get((s, m), 0)) if sites is not None
+                       else float(r.nuclear_bases.iloc[0]))
+                v = max(raw, FLOOR)
                 jit = (hash(s) % 13 - 6) / 42
                 ax.plot(xs[m] + jit, v, MARK[g], ms=6, mfc=COL.get(m, "#555"),
                         mec="white", mew=.7, alpha=.9,
                         label=g if (m == a.methods[0] and s == by_group[g][0]) else None, zorder=3)
     ax.set_yscale("log"); ax.set_xticks(range(len(a.methods))); ax.set_xticklabels(a.methods)
-    ax.set_ylabel(f"nuclear bases released per sample (Q{a.min_q:g})")
-    sec = ax.secondary_yaxis("right", functions=(lambda y: y / a.bp_per_site,
-                                                 lambda y: y * a.bp_per_site))
-    sec.set_ylabel(f"approx. variant sites spanned (1 per {a.bp_per_site:g} bp)", fontsize=8.5)
+    if sites is not None:
+        ax.set_ylabel(f"independent common loci spanned (MAF >= {a.min_af:g})")
+        # no second axis here: bases per locus is not a constant (it runs ~520 bp for deacon's
+        # scattered residue and ~45 bp for a read sitting on a hypervariable cluster), so any
+        # fixed conversion would be a fiction. Bases are in the table instead.
+    else:
+        ax.set_ylabel(f"nuclear bases released per sample (Q{a.min_q:g})")
+        sec = ax.secondary_yaxis("right", functions=(lambda y: y / a.bp_per_site,
+                                                     lambda y: y * a.bp_per_site))
+        sec.set_ylabel(f"approx. variant sites spanned (1 per {a.bp_per_site:g} bp)", fontsize=8.5)
     ax.set_title("b   Extent: how much placeable human sequence gets out",
                  fontsize=10.5, loc="left")
     ax.legend(frameon=False, fontsize=8, loc="upper left", title="chemistry", title_fontsize=8)
     ax.grid(alpha=.2, lw=.5, axis="y"); ax.spines[["top", "left"]].set_visible(False)
-    ax.annotate("floor = released nothing", (-.42, FLOOR * 1.08), fontsize=7, color="#777")
+    ax.annotate("floor = spanned none" if sites is not None else "floor = released nothing",
+                (-.42, FLOOR * 1.08), fontsize=7, color="#777")
 
-    fig.text(.005, .010,
-             "Possible human = strong human + weak human + cannot exclude. Panel b counts all aligned bases, "
-             "repeats included, and excludes the mitochondrion, which panel a carries.",
-             fontsize=6.8, color="#555")
-    fig.text(.005, .001,
-             "The band is orientation from the literature, not a threshold: crossing it is not identification. "
-             "The right-hand axis is an order-of-magnitude aid, not counted sites.",
-             fontsize=6.8, color="#555")
-    fig.tight_layout(rect=[0, .052, 1, 1])
+    foot = ("Possible human = strong human + weak human + cannot exclude. Panel b counts every "
+            "aligned base, repeats included, and excludes the mitochondrion, which panel a carries.\n"
+            "Loci are 1000G CHM13 positions at MAF >= {maf:g} that the residue spans, collapsed "
+            "within {ld:g} kb: sites that close sit in one LD block and are not independent "
+            "evidence.\nThe band is orientation from the literature, not a threshold: crossing it "
+            "is not identification.").format(maf=a.min_af, ld=a.ld_bp / 1000)
+    fig.text(.005, .004, foot, fontsize=6.8, color="#555", va="bottom", linespacing=1.6)
+    fig.tight_layout(rect=[0, .105, 1, 1])
     fig.savefig(a.out, dpi=170)
     print(f"wrote {a.out}")
 
