@@ -137,6 +137,23 @@ class SplitBlastResultsTest(unittest.TestCase):
                                      "--results_dir", "results"], cwd=tmp, capture_output=True)
             self.assertNotEqual(result.returncode, 0)
 
+    def test_human_lines_with_and_without_read_coordinates(self):
+        """New human lines carry qstart and qend (14 fields); an older cache's have 12. Both are accepted and reduced."""
+        new_line = lambda qid, bitscore, qs: human_line(qid, "chr1", 99.0, bitscore) + f"\t{qs}\t{qs + 99}"
+        lines = [new_line("q0", 100, 1), new_line("q0", 150, 5), new_line("q0", 120, 9)]
+        old_cache = [("S1", "r1", human_line("r1", "chr2", 95.0, 80) + "\n")]
+        with tempfile.TemporaryDirectory() as tmp:
+            work = os.path.join(tmp, "w")
+            self.run_script(NEW, work, os.path.join(tmp, "cache"), results={"chunk_0000": lines},
+                            map_rows=[("chunk_0000", "q0", "S1", "r0")], selected=[("S1", "a", "r0"), ("S1", "a", "r1")],
+                            groups=[("S1", "a")], old_cache=old_cache)
+            with open(os.path.join(work, "out", "S1", "blast", "S1.a.results_blastn.txt")) as handle:
+                out = handle.read().splitlines()
+        r0 = [l.split("\t") for l in out if l.startswith("human\tr0\t")]
+        # the first line with the best identity (all tie at 99) and the line with the best bitscore, whole
+        self.assertEqual([(f[10], f[12], len(f)) for f in r0], [("100", "1", 14), ("150", "5", 14)])
+        r1 = [l.split("\t") for l in out if l.startswith("human\tr1\t")]
+        self.assertEqual([len(f) for f in r1], [12])
 
     def test_human_hits_reduced(self):
         """Many human hits per read and subject (ties included), mixed with non-human ones, in a new search and in an

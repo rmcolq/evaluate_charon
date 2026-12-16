@@ -37,7 +37,9 @@ def safe(read_id):
     return re.sub(r"[^A-Za-z0-9._-]", "_", read_id)
 
 
-HUMAN_FIELDS = 12  # "human", then the 11 BLAST columns (see BLAST_COLUMNS in evaluate.py)
+# "human", then the 13 BLAST columns (BLAST_FIELDS in evaluate.py), or the 11 of results and cached results from before
+# qstart and qend were added to the -outfmt; the columns used here (subject, identity, bitscore) are in both
+HUMAN_FIELDS = (12, 14)
 
 
 class ReadHits:
@@ -54,7 +56,7 @@ class ReadHits:
         if fields[0] != "human":
             self.lines.append((order, line))
             return
-        if len(fields) != HUMAN_FIELDS:
+        if len(fields) not in HUMAN_FIELDS:
             raise SystemExit(f"Unexpected number of columns ({len(fields)}) in a human BLAST line: {line}")
         bitscore, pident = float(fields[10]), float(fields[8])
         best = self.human.get(fields[2])

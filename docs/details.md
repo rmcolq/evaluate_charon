@@ -171,7 +171,10 @@ reads of all samples and methods are therefore searched together, once every sam
 - a read is searched once per sample, however many methods let it through, and not at all if its result is already in the
   cache. Results are kept per read, both databases' hits together, in `<cache>/<sample>/<read>.txt` with a `.done`
   marker, where `<cache>` is the folder named by the databases, their releases and the search settings (above, and
-  printed at the start of a run as `BLAST cache: …`); `--blast_cache false` keeps them in the task instead. `--store_dir` should be an absolute path;
+  printed at the start of a run as `BLAST cache: …`); `--blast_cache false` keeps them in the task instead. `--store_dir` should be an absolute path.
+  The cache folder does not depend on the BLAST output columns: results cached before `qstart` and `qend` were added
+  are still used, and their reads have empty `*_qstart` / `*_qend`. To get them for such reads, search them again
+  (remove their `.done` and `.txt` files, or use another `--store_dir`);
 - the reads are searched in chunks of `--blast_chunk_reads`: by default 5000 for a local search (up to four chunks at once,
   memory allowing: each asks for 64 GB), and 20 for a remote one, sent one chunk at a time. A local search uses
   `--blast_threads` threads (default 16). Against `core_nt` BLAST splits the database between them, which keeps few
@@ -232,7 +235,12 @@ The per-read tables (`*_leaks`, and the truth check's table) carry, besides the 
 | `blast_sampled`, `blast_stratum` | the read was searched as part of the stratified sample of filtered reads, and its stratum |
 | `blast_any_hit` | the read was searched and has a hit, human or not |
 | `human_bitscore`, `human_qcov`, `human_pident`, `human_hit` | the best human hit (by bitscore): bitscore, query coverage (%), identity (%), and where (`accession:start-end`) |
+| `human_acc`, `human_qstart`, `human_qend` | the same hit's subject accession, and where it lies on the read (1-based, inclusive). For a pair, the mate whose BLAST result was kept |
 | `nonhuman_bitscore`, `nonhuman_qcov`, `nonhuman_pident`, `nonhuman_acc`, `nonhuman_taxid`, `nonhuman_name` | the best non-human hit: bitscore, coverage, identity, subject accession, taxid and organism name (needs `taxdb` beside `--blast_db`) |
+| `nonhuman_hit`, `nonhuman_qstart`, `nonhuman_qend` | the same hit's place on the subject (`accession:sstart-send`, e.g. to find which mitochondrial gene was hit) and on the read |
+
+Every column of a best hit comes from the same BLAST line. `*_qstart` and `*_qend` are empty for reads whose result
+came from a cache written before they were added (below).
 | `blast_human_pass` | a human hit passing `--blast_min_cov` and `--blast_min_pident` (tier 3's BLAST test, whatever the mapping) |
 | `blast_human_specific` | that, and the human bitscore at least `--blast_bitscore_ratio` times the best non-human one (tier 4's test) |
 | `human_aligned_bases` | read bases covered by the read's primary and supplementary alignments to human contigs (`--ref_bed`), each base counted once where pieces overlap; secondary alignments and pieces on other contigs (EBV, fungi, ...) do not count. For a pair, the mate with more such bases. 0 for a mapped read with no human piece; empty for a read that was not mapped. Also in `*_full.csv` |

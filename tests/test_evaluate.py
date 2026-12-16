@@ -91,6 +91,37 @@ class BlastSearched(unittest.TestCase):
         self.assertEqual(df.loc["r", "taxids"], "562")
         self.assertTrue(evaluate.good_human_hit(df, 50, 70).loc["r"])
 
+    def test_best_hit_coordinates_come_from_the_best_hit(self):
+        # qseqid sacc sscinames staxids sstart send evalue pident length bitscore qcovs qstart qend; the better hit of
+        # each side comes second, so every column must move with the bitscore
+        def line(search, sacc, name, taxid, sstart, send, bitscore, qstart, qend):
+            return "\t".join([search, "r", sacc, name, taxid, str(sstart), str(send), "1e-50", "97.0", "300",
+                              str(bitscore), "90", str(qstart), str(qend)])
+        lines = [line("human", "chrM_weak", "Homo sapiens", "9606", 10, 300, 400.0, 5, 295),
+                 line("human", "chrM", "Homo sapiens", "9606", 1000, 1300, 500.0, 1, 301),
+                 line("nonhuman", "MT_cow", "Bos taurus", "9913", 50, 350, 480.0, 2, 300),
+                 line("nonhuman", "MT_frog", "Rana", "8400", 1601, 1900, 510.0, 3, 302),
+                 line("nonhuman", "MT_fish", "Danio", "7955", 1, 300, 505.0, 4, 303)]
+        with tempfile.TemporaryDirectory() as tmp:
+            path = write(os.path.join(tmp, "blast.txt"), "searched\tr\n" + "\n".join(lines) + "\n")
+            df = evaluate.load_blast_info(path).set_index("read_id")
+        r = df.loc["r"]
+        self.assertEqual((r["human_bitscore"], r["human_acc"], r["human_hit"], r["human_qstart"], r["human_qend"]),
+                         (500.0, "chrM", "chrM:1000-1300", 1, 301))
+        self.assertEqual((r["nonhuman_bitscore"], r["nonhuman_acc"], r["nonhuman_hit"], r["nonhuman_qstart"],
+                          r["nonhuman_qend"], r["nonhuman_name"]), (510.0, "MT_frog", "MT_frog:1601-1900", 3, 302, "Rana"))
+
+    def test_line_without_read_coordinates_still_parses(self):
+        # an 11-column line, from before qstart and qend were added (an older result or cache): coordinates empty
+        with tempfile.TemporaryDirectory() as tmp:
+            path = write(os.path.join(tmp, "blast.txt"), "searched\told\nall\t" + self.HIT.format("old") + "\n")
+            df = evaluate.load_blast_info(path).set_index("read_id")
+        self.assertEqual((df.loc["old", "human_bitscore"], df.loc["old", "human_acc"]), (180.0, "acc1"))
+        self.assertTrue(pd.isna(df.loc["old", "human_qstart"]) and pd.isna(df.loc["old", "human_qend"]))
+        self.assertTrue(pd.isna(df.loc["old", "nonhuman_qstart"]))
+        with self.assertRaises(ValueError):
+            evaluate.parse_blast_line("all\tr\tacc1\tHomo sapiens\n")
+
     def test_a_pair_is_searched_if_either_mate_was(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = write(os.path.join(tmp, "blast.txt"), "searched\tpair/1\nfailed\tpair/2\n")
@@ -444,6 +475,17 @@ class EndToEnd(unittest.TestCase):
         self.assertAlmostEqual(tables["calls"].loc["leak", "read_compression"], 0.2)
         self.assertIn("read_gc", tables["calls"].columns)
         self.assertTrue(tables["calls"]["read_gc"].isna().all())
+
+    def test_blast_coordinates_in_leaks_table(self):
+        tables = {}
+        extra = "nonhuman\t" + "\t".join(["leak", "MT_x", "Bos taurus", "9913", "11", "110", "1e-20", "90.0", "100",
+                                           "100.0", "50", "21", "120"]) + "\n"
+        self.run_evaluate("--no_host_mapping", "--blast_nonhuman", extra_blast=extra, tables=tables)
+        leak = tables["leaks"].loc["leak"]
+        self.assertEqual((leak["nonhuman_acc"], leak["nonhuman_hit"], leak["nonhuman_qstart"], leak["nonhuman_qend"]),
+                         ("MT_x", "MT_x:11-110", 21, 120))
+        self.assertEqual(leak["human_acc"], "acc1")
+        self.assertTrue(pd.isna(leak["human_qstart"]))   # the human hit is an old 11-column line
 
     def test_input_read_missing_from_output(self):
         summary = self.run_evaluate("--no_host_mapping", "--blast_nonhuman", extra_quals="lost\t500\t25\n")

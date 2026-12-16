@@ -5,6 +5,9 @@
  * Each search reads the whole database, so the time is set by the number of searches, not of reads: all files are
  * pooled, and a read is searched once per sample and cached (<store_dir>/blast_cache/<sample>).
  * Result lines are "all", "nonhuman" or "human" (the search) then the BLAST columns, or "failed<TAB>read_id".
+ * The BLAST columns (-outfmt 6): qseqid sacc sscinames staxids sstart send evalue pident length bitscore qcovs qstart
+ * qend. qstart and qend (where the hit lies on the read) were added last; results cached before then have the first 11
+ * and still parse, with no read coordinates. The cache directory does not depend on the columns, so it is still used.
  */
 
 include { blast_task; blast_db_task; blast_search_pident } from './utils'
@@ -162,7 +165,8 @@ process blastn_chunk {
     remote = !params.blast_db
     threads = "-num_threads ${task.cpus}"
     dbopts = remote ? "-db nt -remote" : "-db ${blast_db_dir}/${blast_db_name} ${threads}"
-    outfmt = '"6 qseqid sacc sscinames staxids sstart send evalue pident length bitscore qcovs"'
+    // qstart and qend last, so results cached before they were added (11 columns) still line up (evaluate.py)
+    outfmt = '"6 qseqid sacc sscinames staxids sstart send evalue pident length bitscore qcovs qstart qend"'
     // A local search gets one attempt of up to 9 h, so the (up to two) searches end within the task's 30 h and a slow
     // chunk ends as "failed" lines; a remote one is retried with a growing timeout
     limit_secs = remote ? (params.blast_remote_timeout as nextflow.util.Duration).toSeconds() : 9 * 3600

@@ -132,7 +132,10 @@ Per sample, in `<outdir>/<sample>/`:
 - `<sample>_<tool>_summary.csv`: counts and rates for each tool: host, microbial and unclassified calls, host reads that
   map elsewhere, and leaks by tier;
 - `<sample>_<tool>_leaks.csv.gz`: every read called microbial, with its features, mapping, BLAST hits and leak tier
-  (1 called microbial, 2 maps to human, 3 BLAST human hit, 4 human-specific BLAST hit);
+  (1 called microbial, 2 maps to human, 3 BLAST human hit, 4 human-specific BLAST hit). The best human and the best
+  non-human BLAST hit each have their score, subject accession and coordinates on the subject and on the read
+  (`human_acc`, `human_qstart`, `human_qend`, `nonhuman_hit`, `nonhuman_qstart`, `nonhuman_qend`; see
+  [docs/details.md](docs/details.md));
 - `<sample>_<tool>_calls.csv.gz`: every read and its call, with `read_length`, `read_mean_q` and, for the reads kept,
   `read_compression` and `read_gc` (GC fraction) (both are `.parquet` instead when `pyarrow` is installed);
 - `<sample>_<tool>_strata.csv`: the BLAST scope's strata sizes (see [docs/details.md](docs/details.md));
