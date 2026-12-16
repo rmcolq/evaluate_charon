@@ -58,3 +58,5 @@ there and skips the tracks whose files are missing (`GCA_009914755.4.chromAlias.
 | `T2T-CHM13v2.SDs.bed.gz` | `bbi/GCA_009914755.4_T2T-CHM13v2.0.sedefSegDups/` |
 | `chm13v2.0_rmsk.out.gz` (RepeatMasker, 177 MB) | `bbi/GCA_009914755.4_T2T-CHM13v2.0.t2tRepeatMasker/` |
 | `GCF_009914755.1_T2T-CHM13v2.0.110.20220412.ncbiRefSeq.gtf.gz` | `genes/` |
+| `plot_figure4_identifiability.py` | Fig 4 | how identifying the residue is: a mitochondrial depth, b nuclear extent |
+| `plot_figure5_tradeoff.py` | Fig 5a0 | HPRC leak rate against Hall microbial recall, swept over the confidence threshold |
