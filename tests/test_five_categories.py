@@ -401,7 +401,7 @@ class LeakOverlap(unittest.TestCase):
         common = dict(blast={"h": 900})
         def m(*extra):
             return categorise(read(read_id="all", **common), *extra)
-        return {"charon": m(read(read_id="c_only", read_length=300, read_compression=0.2)),
+        return {"charon": m(read(read_id="c_only", read_length=300, read_compression=0.2, read_gc=0.6)),
                 "deacon": m(read(read_id="d_and_n")),
                 "nohuman": m(read(read_id="d_and_n"), read(read_id="nh_nonhuman", blast={"n": 900}),
                              read(read_id="nh_filtered", passes=False))}
@@ -426,7 +426,21 @@ class LeakOverlap(unittest.TestCase):
         self.assertEqual(row.loc["all_methods", "n_reads"], 1)
         self.assertEqual(row.loc["only_charon", "n_reads"], 1)
         self.assertEqual(row.loc["only_charon", "median_read_length"], 300)
+        self.assertAlmostEqual(row.loc["only_charon", "median_read_gc"], 0.6)
         self.assertEqual(row.loc["only_deacon", "n_reads"], 0)
+        self.assertAlmostEqual(leaked.set_index("read_id").loc["c_only", "read_gc"], 0.6)
+
+    def test_profile_frame_has_gc_and_complexity_per_category(self):
+        df = categorise(read(read_id="x", blast={"h": 900}, read_compression=0.3, read_gc=0.45, compression=0.31),
+                        read(read_id="y", blast={"n": 900}))
+        out = fc.profile_frame(df, "S1", "charon").set_index("read_id")
+        self.assertEqual((out.loc["x", "category"], out.loc["x", "method"]), ("strong_human", "charon"))
+        self.assertAlmostEqual(out.loc["x", "read_gc"], 0.45)
+        self.assertAlmostEqual(out.loc["x", "read_compression"], 0.3)
+        self.assertAlmostEqual(out.loc["x", "compression"], 0.31)
+        self.assertTrue(pd.isna(out.loc["y", "read_gc"]))     # no read_gc for this read: empty, not an error
+        old = fc.profile_frame(categorise(read(read_id="z")), "S1", "deacon")   # a table without the columns
+        self.assertTrue(old["read_gc"].isna().all() and old["compression"].isna().all())
 
 
 class BranchAColumns(unittest.TestCase):
@@ -521,8 +535,13 @@ class CommandLine(unittest.TestCase):
             self.assertIn("human_aligned_bases_per_gb", per_sample.columns)
             for name in ("categories_pooled.tsv", "combinations.tsv", "aligned_bases_per_sample.tsv",
                          "aligned_bases_pooled.tsv", "guard_escape_per_sample.tsv", "guard_escape_pooled.tsv", "filtered_extrapolation.tsv",
-                         "leak_overlap_upset.tsv", "leak_overlap_profiles.tsv", "leak_overlap_reads.tsv.gz"):
+                         "leak_overlap_upset.tsv", "leak_overlap_profiles.tsv", "leak_overlap_reads.tsv.gz",
+                         "category_reads.tsv.gz"):
                 self.assertTrue(os.path.exists(os.path.join(results, name)), name)
+            reads = pd.read_csv(os.path.join(results, "category_reads.tsv.gz"), sep="\t")
+            self.assertEqual(sorted(zip(reads["method"], reads["read_id"])),
+                             [("charon", "a"), ("charon", "b"), ("deacon", "a"), ("deacon", "c")])
+            self.assertIn("read_gc", reads.columns)
             dis = pd.read_csv(os.path.join(results, "disagreements", "S1_disagreements.tsv.gz"), sep="\t")
             # a, b human kept by charon; a, c: a human kept by deacon, c microbial kept (agrees)
             self.assertEqual(sorted(dis["read_id"]), ["a", "b", "c"])
