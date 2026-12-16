@@ -220,5 +220,7 @@ stays on and `MAX_SAMPLES` (default 1) samples are in flight at once. The other 
 The Illumina CRAMs are CRAM 3.0 without an embedded reference, so they need the 1000 Genomes GRCh38 reference they
 were aligned to (`GRCh38_full_analysis_set_plus_decoy_hla.fa`, named in their `@SQ UR` tags).
 
-**Figures and tables.** The analysis scripts in `analysis/` run on the pipeline's output; see
+**Figures and tables.** The analysis scripts in `analysis/` run on the pipeline's output, including
+`variant_sites.py` (the known variant positions the reads a method kept span, with population allele frequencies,
+from the frequency VCFs `--hprc_donors` downloads and no donor genotypes); see
 [analysis/README.md](analysis/README.md).

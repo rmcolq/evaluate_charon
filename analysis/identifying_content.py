@@ -38,6 +38,13 @@ Outputs, in --results (band_type all, quality and length; --quality_bands, --len
                               with the per-sample median and range of distinct sites and the samples with none
   identifying_reads.tsv.gz    per read: its counts
 
+With --variant_sites (variant_sites_reads.tsv.gz of analysis/variant_sites.py) each row also carries the known
+variant positions the reads' human alignments span, with their population allele frequencies: n_variant_sites_spanned
+(over the reads), n_distinct_variant_sites_spanned and the distinct positions per frequency bin, and
+expected_log10_lr. Those are opportunities, counted from population frequencies alone, and they replace estimating
+sites as aligned bases divided by a constant. The file is read as it is given: if it is missing, this script fails
+rather than filling the columns in some other way.
+
   analysis/identifying_content.py --outdir out_hprc --donor_variants_dir donor_variants --af_table af.tsv.gz \\
       --first_group_size 10 --results results/identifying_content
 """
@@ -66,6 +73,7 @@ CHM13_ACCESSIONS = {**{f"CP0682{77 - i:02d}.2": f"chr{i + 1}" for i in range(22)
                     "CP068255.2": "chrX", "NC_060947.1": "chrX", "CP086569.2": "chrY", "NC_060948.1": "chrY",
                     "CP068254.1": "chrM"}
 BARE = {**{str(i): f"chr{i}" for i in range(1, 23)}, "X": "chrX", "Y": "chrY", "M": "chrM", "MT": "chrM"}
+VARIANT_SITE_COLUMNS = ["sample", "method", "read_id", "variant_sites"]   # of variant_sites_reads.tsv.gz
 AF_EDGES = [0.01, 0.05]          # rare < 0.01 <= low_frequency < 0.05 <= common
 BINS = ["rare", "low_frequency", "common", "unknown_af"]
 CATEGORY_SETS = {"possible_human": fc.LEAK_CATEGORIES, "confirmed_human": ["strong_human"]}
@@ -216,6 +224,44 @@ def vcf_summary(sites, variants, edges=AF_EDGES):
     return pd.DataFrame(rows, columns=cols, index=t2t.index)
 
 
+def load_variant_sites(path):
+    """The per-read variant positions of analysis/variant_sites.py, indexed by (sample, method, read id):
+    [(chrom:pos, frequency bin)] per read. A read of that table with no human alignment span has none."""
+    if path is None:
+        return None
+    if not os.path.exists(path):
+        raise SystemExit(f"--variant_sites {path} does not exist")
+    t = pd.read_csv(path, sep="\t", dtype={"sample": str, "method": str, "read_id": str}, low_memory=False)
+    missing = [c for c in VARIANT_SITE_COLUMNS if c not in t.columns]
+    if missing:
+        raise SystemExit(f"--variant_sites {path} has no column {', '.join(missing)}: it should be "
+                         f"variant_sites_reads.tsv.gz of analysis/variant_sites.py")
+    out = {}
+    for sample, method, read_id, value in zip(t["sample"], t["method"], pc.strip_ids(t["read_id"]),
+                                              t["variant_sites"]):
+        sites = []
+        if isinstance(value, str) and value:
+            for site in value.split(";"):
+                key, _, b = site.rpartition(":")
+                if key:
+                    sites.append((key, b))
+        out[(sample, method, read_id)] = sites
+    return out
+
+
+def attach_variant_sites(reads, variant_sites):
+    """The leaked reads with their spanned variant positions (an empty list where the table has no row)."""
+    out = reads.copy()
+    if variant_sites is None:
+        out["has_variant_site_data"] = False
+        out["spanned_site_keys"] = [[] for _ in range(len(out))]
+        return out
+    keys = list(zip(out["sample"], out["method"], out["read_id"]))
+    out["has_variant_site_data"] = [k in variant_sites for k in keys]
+    out["spanned_site_keys"] = [variant_sites.get(k, []) for k in keys]
+    return out
+
+
 def leaked(sample, tables, quality_edges, length_edges):
     frames = []
     for method, df in tables.items():
@@ -276,6 +322,19 @@ def summarise(g):
            "distinct_variants_carried": len(var) if has_vcf else np.nan}
     for b in BINS:
         row[f"distinct_variants_{b}"] = sum(1 for x in var.values() if x == b) if has_vcf else np.nan
+    # known variant positions spanned (--variant_sites): opportunities, from population frequencies alone
+    has_spanned = bool(g["has_variant_site_data"].any()) if "has_variant_site_data" in g.columns and len(g) else False
+    spanned = {}
+    n_spanned = 0
+    for lst in (g["spanned_site_keys"] if "spanned_site_keys" in g.columns else []):
+        n_spanned += len(lst)
+        for k, b in lst:
+            spanned[k] = b
+    row["n_variant_sites_spanned"] = float(n_spanned) if has_spanned else np.nan
+    row["n_distinct_variant_sites_spanned"] = len(spanned) if has_spanned else np.nan
+    for b in BINS:
+        row[f"distinct_variant_sites_spanned_{b}"] = sum(1 for x in spanned.values() if x == b) \
+            if has_spanned else np.nan
     return row
 
 
@@ -343,6 +402,9 @@ def main(argv=None):
     ap.add_argument("--methods", nargs="+", default=pc.METHODS)
     ap.add_argument("--donor_variants_dir",
                     help="the donors' CHM13 graph-VCF SNVs, <sample>.tsv[.gz] with columns chrom pos ref alt gt [af]")
+    ap.add_argument("--variant_sites",
+                    help="variant_sites_reads.tsv.gz of analysis/variant_sites.py: the known variant positions each "
+                         "released read's human alignment spans, with their frequency bins")
     ap.add_argument("--af_table", help="allele frequencies in CHM13 coordinates, chrom pos ref alt af (no header); "
                                        "takes precedence over the donor tables' af")
     ap.add_argument("--af_source", default=AF_SOURCE,
@@ -360,6 +422,7 @@ def main(argv=None):
     params = pc.category_params(args)
     samples = args.samples or pc.discover_samples(args.outdir)
     groups = pc.load_groups(args, samples)
+    variant_sites = load_variant_sites(args.variant_sites)
     af = None
     if args.af_table and args.donor_variants_dir:
         wanted = set()
@@ -379,7 +442,7 @@ def main(argv=None):
             print(f"{sample}: no donor sites table; only reads and bases are counted")
         elif args.donor_variants_dir and variants is None:
             print(f"{sample}: no donor variant table in {args.donor_variants_dir}")
-        frames.append(attach(r, sites, variants, sorted(args.af_bins)))
+        frames.append(attach_variant_sites(attach(r, sites, variants, sorted(args.af_bins)), variant_sites))
     reads = pd.concat(frames, ignore_index=True) if frames else pd.DataFrame()
     per_sample = pd.DataFrame(per_sample_rows(reads))
     pooled = pool(per_sample, groups)
@@ -390,8 +453,10 @@ def main(argv=None):
     per_sample.to_csv(os.path.join(results, "identifying_per_sample.tsv"), sep="\t", index=False)
     pooled.to_csv(os.path.join(results, "identifying_pooled.tsv"), sep="\t", index=False)
     if len(reads):
-        out = reads.drop(columns=["donor_site_keys", "variant_keys"])
+        out = reads.drop(columns=["donor_site_keys", "variant_keys", "spanned_site_keys"], errors="ignore")
         out["n_distinct_variants_carried"] = [len(v) for v in reads["variant_keys"]]
+        if "spanned_site_keys" in reads.columns:
+            out["n_variant_sites_spanned"] = [len(v) for v in reads["spanned_site_keys"]]
         out.to_csv(os.path.join(results, "identifying_reads.tsv.gz"), sep="\t", index=False)
     print(f"wrote {results}")
 
