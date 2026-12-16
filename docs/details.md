@@ -388,8 +388,9 @@ download fails its task and stores nothing; `-resume` retries it. At most `--max
   `bcftools view -s <donor> -a | bcftools norm -m -any | bcftools view -v snps`. `-a` trims the alleles the donor
   lacks and multiallelic records are split, so an SNV at a multiallelic site is kept (`-m2 -M2` would drop it), and a
   genotype with one missing haplotype (`.|1`, common in this VCF) is kept. Contigs are written as `chr1`..`chrY`. A
-  donor missing from the VCF fails the task. With a local copy (`--hprc_vcf <path>`, with its `.tbi`) nothing is
-  downloaded.
+  donor missing from the VCF fails the task, and so does a read error or an empty table
+  (`bin/check_vcf_query.sh`, below: `bcftools` can die partway through a file and still exit 0). With a local copy
+  (`--hprc_vcf <path>`, with its `.tbi`) nothing is downloaded.
 - **Allele frequencies.** The frequency VCFs are downloaded once per source. Per donor, only the donor's positions are
   read from them (`bcftools view -R`), multiallelic records split, and the frequency joined to each SNV by
   chrom:pos:ref>alt with contig names compared in one form (RefSeq/GenBank accessions, PanSN, `1`/`chr1`), as `af`
@@ -397,6 +398,29 @@ download fails its task and stores nothing; `-resume` retries it. At most `--max
   `AN_<pop>_unrel`); `gnomad` or `--af_vcfs`: the `--af_tag` INFO field. Cached per donor and source in
   `<store_dir>/donor_variants/<vcf>/<sample>/<source>[_<af_tag>][_<hash of the --af_vcfs glob>]/` (the tag only where
   it is read, i.e. not for `1000g`), so another tag or other files are not served old tables.
+- **Truncated frequency reads.** A `bcftools`/`tabix` read can die partway through a file, print `BCF read error` to
+  stderr and still **exit 0**, leaving a short result; because a position with no frequency is written as `.`, a
+  truncated read is indistinguishable from "this position has no frequency", and `storeDir` would cache the short
+  table for every later run. So each frequency VCF is queried on its own and checked against the regions it was asked
+  about (`bin/check_vcf_query.sh`). The task fails if: the query exited non-zero; stderr carries a read error
+  (`BCF read error`, `truncated`, `[E::`, ...) whatever the exit status; or the result comes back short, measured per
+  contig as the share of that contig's requested positions lying at or before the last position the file returned.
+  That share must be at least `--af_min_span` (0.9; a contig that returns nothing has a share of 0, so a file that
+  answers for none of the contigs it contains fails). Contigs the file does not contain (`tabix -l`) are not counted,
+  so a frequency VCF per chromosome is not mistaken for a truncated one. A failed query is retried up to 3 times
+  before the task fails, as the failures seen were transient. `--af_min_span 0` turns the span check off, for
+  frequency files that genuinely cover only part of a contig.
+- **`<sample>.af_query_counts.tsv`** is written beside the donor's table in the store
+  (`<store_dir>/donor_variants/<vcf>/<sample>/<source>.../`), one row per frequency VCF: `file`, `contigs_queried`,
+  `regions_requested`, `positions_returned`, `min_span`, `attempt`, `status` (`ok`, `no_regions` or `failed`) and the
+  reason. It is in the store rather than in `<outdir>` because the store is where a short table would be cached and
+  reused: the counts stay with the table they describe, and a cached result can be audited later without re-running
+  anything. **Tables stored before this check existed carry no such file**, and a table short for this reason cannot
+  be told from one with genuinely unknown frequencies. To check one, delete that `<source>` folder from the store and
+  let a run rebuild it (the new run checks every file), or look at where the known frequencies stop: in
+  `<outdir>/donor_variants/<sample>.tsv.gz` (chrom, pos, ref, alt, gt, af) a truncated read shows as a chromosome
+  whose rows have `af` only up to some early position and `.` from there on, while other donors from the same source
+  carry frequencies across the whole chromosome.
 - **md5s.** Neither HPRC nor the 1000 Genomes CHM13 folder publishes md5s, so `resources/download_md5s.tsv` records
   those of the copies the paper used (`name<TAB>md5`; its header says how to make the lines from a store directory). A
   later download is checked against them; a file not listed is downloaded unchecked, with a warning.

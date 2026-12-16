@@ -105,6 +105,7 @@ Main options:
 | `--donor_assemblies` | unset | your own CSV `sample_id,hap1,hap2` instead of the download (implies `--hprc_donors`) |
 | `--hprc_vcf` | the HPRC release 2 MC v2.1 CHM13 wave VCF (URL) | with `--hprc_donors`: each donor's SNVs into `<store_dir>/donor_variants/`; the URL is downloaded once (2.5 GB, with `.tbi`) into `<store_dir>/hprc_vcf/`; a local copy (with `.tbi`) instead, or `''` for none |
 | `--af_source`, `--af_vcfs`, `--af_tag` | `1000g`, unset, `AF` | allele frequencies of the donors' SNVs: `1000g` (1000 Genomes on CHM13v2.0, 24 VCFs downloaded once, ~10 GB), `gnomad` (gnomAD v3.1.2 on CHM13, 43 GB, md5-checked) or `none`; `--af_vcfs` a glob of local VCFs instead. Written with the SNVs to `<outdir>/donor_variants/<sample>.tsv.gz` |
+| `--af_min_span` | `0.9` | donor_af fails if a frequency VCF's region query comes back short (a `bcftools` read can die partway through a file and still exit 0): the smallest share of a contig's requested positions that must lie at or before the last position returned for it. `0` turns the check off |
 | `--max_downloads` | `4` | input downloads at once |
 | `--max_cpus`, `--max_memory` | `16`, `128.GB` | caps for any one task; `-profile local` suits a laptop |
 

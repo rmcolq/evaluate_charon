@@ -101,8 +101,12 @@ list is in C1's note, `charon_docs/notes/paper-scores-pipeline_columns.md`.
   ```bash
   analysis/variant_sites.py regions --outdir out_hprc --contigs contigs.txt --out spans.tsv
   for f in af/*.vcf.gz; do
-      tabix -h -R spans.tsv "$f" | bcftools view -v snps -Ou | bcftools norm -m -any -Ou \
-        | bcftools query -f '%CHROM\t%POS\t%REF\t%ALT\t%INFO/AF\n'
+      tabix -l "$f" > file_contigs.txt
+      { tabix -h -R spans.tsv "$f" | bcftools view -v snps -Ou | bcftools norm -m -any -Ou \
+        | bcftools query -f '%CHROM\t%POS\t%REF\t%ALT\t%INFO/AF\n' > part.tsv ; } 2> query.err || rc=$?
+      bin/check_vcf_query.sh --file "$f" --regions spans.tsv --contigs file_contigs.txt --result part.tsv \
+        --stderr query.err --status "${rc:-0}" --counts af_query_counts.tsv || exit 1
+      cat part.tsv
   done | gzip > af_spans.tsv.gz
   analysis/variant_sites.py --outdir out_hprc --af_table af_spans.tsv.gz --first_group_size 10 \
     --results results/variant_sites
@@ -110,7 +114,10 @@ list is in C1's note, `charon_docs/notes/paper-scores-pipeline_columns.md`.
     --variant_sites results/variant_sites/variant_sites_reads.tsv.gz --results results/identifying_content
   ```
 
-  `contigs.txt` is the frequency VCFs' own contig names, one per line (`tabix -l`). The 1000 Genomes CHM13 files
+  `bin/check_vcf_query.sh` makes the loop fail loudly if a file's read comes back short: a `bcftools`/`tabix` read
+  can die partway through a file, print `BCF read error` and still exit 0, and the missing positions would then look
+  like positions with no frequency. It writes a row per file to `af_query_counts.tsv` (requested, returned), so a
+  short answer is visible afterwards too. `contigs.txt` is the frequency VCFs' own contig names, one per line (`tabix -l`). The 1000 Genomes CHM13 files
   carry per-superpopulation counts rather than an `AF` tag; `donor_af` in `modules/hprc_donors.nf` shows how it sums
   them. A spanned position is an opportunity, not a genotype: at 1x a read shows one allele and cannot show that the
   position is heterozygous. `expected_log10_lr` sums `p(2 - p) log10(1/p)` over the distinct positions, the evidence

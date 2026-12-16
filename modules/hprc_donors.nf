@@ -171,12 +171,17 @@ process donor_snvs {
     set -o pipefail
     bcftools query -l '${source}' > samples.txt
     grep -qx '${donor}' samples.txt || { echo "${donor} is not a sample of ${source}" >&2; exit 1; }
-    bcftools view -s '${donor}' -a -Ou '${source}' \\
+    # the read is checked (check_vcf_query.sh): bcftools can die partway through a file, print a read error and
+    # still exit 0, and a short SNV table would then be taken for a donor with few variants
+    rc=0
+    { bcftools view -s '${donor}' -a -Ou '${source}' \\
       | bcftools norm -m -any -Ou \\
       | bcftools view -v snps -Ou \\
       | bcftools query -f '%CHROM\\t%POS\\t%REF\\t%ALT\\t[%GT]\\n' \\
-      | awk -F '\\t' -v OFS='\\t' '${norm_awk()} BEGIN { init_norm() } { \$1 = norm(\$1); print }' \\
-      | gzip > ${donor}.snvs.tsv.gz
+      | awk -F '\\t' -v OFS='\\t' '${norm_awk()} BEGIN { init_norm() } { \$1 = norm(\$1); print }' > snvs.tsv ; } 2> query.err || rc=\$?
+    cat query.err >&2 || true
+    check_vcf_query.sh --file '${source}' --result snvs.tsv --stderr query.err --status "\$rc" --min-rows 1
+    gzip -c snvs.tsv > ${donor}.snvs.tsv.gz
     """
 
     stub:
@@ -201,9 +206,11 @@ process donor_af {
     val(store_label)
 
     output:
-    tuple val(donor), path("${donor}.tsv.gz")
+    tuple val(donor), path("${donor}.tsv.gz"), emit: table
+    tuple val(donor), path("${donor}.af_query_counts.tsv"), emit: counts
 
     script:
+    def attempts = 3
     def fmt = af_source == '1000g'
         ? '%CHROM\\t%POS\\t%REF\\t%ALT' + kg_populations().collect{ p -> "\\t%INFO/AC_${p}_unrel\\t%INFO/AN_${p}_unrel" }.join('') + '\\n'
         : "%CHROM\\t%POS\\t%REF\\t%ALT\\t%INFO/${params.af_tag}\\n"
@@ -225,20 +232,45 @@ process donor_af {
         BEGIN { init_norm() } NR == FNR { name[norm(\$1)] = \$1; next } (\$1 in name) { print name[\$1], \$2 }' \\
         contigs.txt - | sort -k1,1 -k2,2n -u > regions.tsv
     : > af.tsv
+    : > af_raw.tsv
+    printf 'file\\tcontigs_queried\\tregions_requested\\tpositions_returned\\tmin_span\\tattempt\\tstatus\\treason\\n' > ${donor}.af_query_counts.tsv
     if [ -s regions.tsv ]; then
         # Records are read as text (tabix) and cut to the 8 site columns and the INFO tags read: the 1000g files
         # list 2504 samples in the header but carry no genotype columns, and use INFO tags they do not define, and
-        # bcftools refuses both (including with -G, as subsetting samples then fails on the undefined tags)
+        # bcftools refuses both (including with -G, as subsetting samples then fails on the undefined tags).
+        # Each file is queried on its own and checked (check_vcf_query.sh) against the regions it was asked about: a
+        # read can die partway through a file, print a read error and still exit 0, and a short result is then
+        # indistinguishable from "these positions have no frequency" (and would be cached by storeDir). Failures
+        # looked transient, so a query is retried up to ${attempts} times before the task fails.
         while read -r f; do
-            tabix -h -R regions.tsv "\$f" \\
-              | awk -F '\\t' -v OFS='\\t' -v keep='${keep}' '/^##/ { print; next }
-                  /^#CHROM/ { print \$1, \$2, \$3, \$4, \$5, \$6, \$7, \$8; next }
-                  { n = split(\$8, kv, ";"); info = ""
-                    for (i = 1; i <= n; i++) { split(kv[i], p, "="); if (p[1] ~ keep) info = info (info == "" ? "" : ";") kv[i] }
-                    print \$1, \$2, \$3, \$4, \$5, \$6, \$7, (info == "" ? "." : info) }' \\
-              | bcftools view -v snps -Ou | bcftools norm -m -any -Ou | bcftools query -f '${fmt}'
-        done < vcfs.txt \\
-          | awk -F '\\t' -v OFS='\\t' '${norm_awk()} BEGIN { init_norm() } { ${af_expr}; print norm(\$1), \$2, \$3, \$4, af }' > af.tsv
+            tabix -l "\$f" > file_contigs.txt
+            attempt=1
+            while : ; do
+                rc=0
+                { tabix -h -R regions.tsv "\$f" \\
+                  | awk -F '\\t' -v OFS='\\t' -v keep='${keep}' '/^##/ { print; next }
+                      /^#CHROM/ { print \$1, \$2, \$3, \$4, \$5, \$6, \$7, \$8; next }
+                      { n = split(\$8, kv, ";"); info = ""
+                        for (i = 1; i <= n; i++) { split(kv[i], p, "="); if (p[1] ~ keep) info = info (info == "" ? "" : ";") kv[i] }
+                        print \$1, \$2, \$3, \$4, \$5, \$6, \$7, (info == "" ? "." : info) }' \\
+                  | bcftools view -v snps -Ou | bcftools norm -m -any -Ou | bcftools query -f '${fmt}' > part.tsv ; } 2> query.err || rc=\$?
+                if check_vcf_query.sh --file "\$(basename "\$f")" --regions regions.tsv --contigs file_contigs.txt \\
+                       --result part.tsv --stderr query.err --status "\$rc" --min-span '${params.af_min_span}' \\
+                       --attempt "\$attempt" --counts ${donor}.af_query_counts.tsv; then
+                    break
+                fi
+                cat query.err >&2 || true
+                if [ "\$attempt" -ge ${attempts} ]; then
+                    echo "donor_af: giving up on \$f after ${attempts} attempt(s); see ${donor}.af_query_counts.tsv" >&2
+                    exit 1
+                fi
+                echo "donor_af: retrying \$f (attempt \$((attempt + 1)) of ${attempts})" >&2
+                attempt=\$((attempt + 1))
+                sleep 10
+            done
+            cat part.tsv >> af_raw.tsv
+        done < vcfs.txt
+        awk -F '\\t' -v OFS='\\t' '${norm_awk()} BEGIN { init_norm() } { ${af_expr}; print norm(\$1), \$2, \$3, \$4, af }' af_raw.tsv > af.tsv
     fi
     gzip -cd snvs.tsv.gz | awk -F '\\t' -v OFS='\\t' 'FILENAME == "af.tsv" { af[\$1 ":" \$2 ":" \$3 ":" \$4] = \$5; next }
         { k = \$1 ":" \$2 ":" \$3 ":" \$4; print \$0, (k in af ? af[k] : ".") }' af.tsv - | gzip > ${donor}.tsv.gz
@@ -247,6 +279,7 @@ process donor_af {
     stub:
     """
     printf 'chr1\\t10\\tA\\tG\\t0|1\\t0.001\\n' | gzip > ${donor}.tsv.gz
+    printf 'file\\tcontigs_queried\\tregions_requested\\tpositions_returned\\tmin_span\\tattempt\\tstatus\\treason\\n' > ${donor}.af_query_counts.tsv
     """
 }
 
