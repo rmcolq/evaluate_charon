@@ -22,7 +22,8 @@ which the low-complexity guard was tuned, against the later 20, the clean test) 
 | | `hall_fate_by_band.tsv` | Fig. 4b: the filter's microbial cost per band |
 | `leak_references.py` | `leak_microbial_refs.tsv`, `leak_microbial_refs_reads.tsv.gz` | Fig. 3d, ED7: microbial reference (BLAST) behind released confirmed / possible human reads |
 | `annotation_enrichment.py` | `annotation_enrichment.tsv`, `annotation_background.tsv` | Fig. 3b: possible-human reads by T2T annotation class vs genome background; T2T-unmapped bar |
-| `identifying_content.py` | `identifying_per_sample.tsv`, `identifying_pooled.tsv`, `identifying_reads.tsv.gz` | Fig. 4c-d: human bases, donor-distinguishing sites (per read, distinct), graph-VCF donor variants carried split rare / low frequency / common, per method and band |
+| `identifying_content.py` | `identifying_per_sample.tsv`, `identifying_pooled.tsv`, `identifying_reads.tsv.gz` | Fig. 4c-d: human bases, donor-distinguishing sites (per read, distinct), graph-VCF donor variants carried split rare / low frequency / common, per method and band; with `--variant_sites`, the spanned variant positions below |
+| `variant_sites.py` | `variant_sites_per_sample.tsv`, `variant_sites_pooled.tsv`, `variant_sites_reads.tsv.gz` | Fig. 4b-c: the known variant positions the released reads' human alignments span, with population allele frequencies, split rare / low frequency / common / unknown, and `expected_log10_lr`. Population frequencies only, no donor data: it replaces estimating sites as aligned bases over a constant |
 
 Shared code: `paper_common.py` (C1's column and file names, stratified estimate, loading), `bands_groups.py` (bands
 and groups, also used by `five_categories.py`).
@@ -92,6 +93,29 @@ list is in C1's note, `charon_docs/notes/paper-scores-pipeline_columns.md`.
 
   Donor tables made another way (five columns, no af) take `--af_table` (chrom, pos, ref, alt, af); the `regions`
   subcommand writes the donors' positions under a frequency VCF's own contig names, for `bcftools view -R`.
+
+- **Variant positions the residue spans** (`variant_sites.py`). Needs the population frequency VCFs only, not the
+  donors' genotypes, so it runs wherever the pipeline output is. Write the released reads' spans, read the
+  frequencies there, then count:
+
+  ```bash
+  analysis/variant_sites.py regions --outdir out_hprc --contigs contigs.txt --out spans.tsv
+  for f in af/*.vcf.gz; do
+      tabix -h -R spans.tsv "$f" | bcftools view -v snps -Ou | bcftools norm -m -any -Ou \
+        | bcftools query -f '%CHROM\t%POS\t%REF\t%ALT\t%INFO/AF\n'
+  done | gzip > af_spans.tsv.gz
+  analysis/variant_sites.py --outdir out_hprc --af_table af_spans.tsv.gz --first_group_size 10 \
+    --results results/variant_sites
+  analysis/identifying_content.py --outdir out_hprc --donor_variants_dir out_hprc/donor_variants \
+    --variant_sites results/variant_sites/variant_sites_reads.tsv.gz --results results/identifying_content
+  ```
+
+  `contigs.txt` is the frequency VCFs' own contig names, one per line (`tabix -l`). The 1000 Genomes CHM13 files
+  carry per-superpopulation counts rather than an `AF` tag; `donor_af` in `modules/hprc_donors.nf` shows how it sums
+  them. A spanned position is an opportunity, not a genotype: at 1x a read shows one allele and cannot show that the
+  position is heterozygous. `expected_log10_lr` sums `p(2 - p) log10(1/p)` over the distinct positions, the evidence
+  a residue of this composition would be expected to carry about a *random* donor; it is an upper bound on
+  information present, not a re-identification.
 
   Only reads that differ from T2T are seen, so "reads overlapping a donor variant but carrying the reference allele"
   cannot be counted from substitution lists; reported instead: donor sites in the VCF (`n_vcf_variants_carried`) and

@@ -395,6 +395,18 @@ download fails its task and stores nothing; `-resume` retries it. At most `--max
 - `<outdir>/donor_variants/<sample>.tsv.gz` (no header: chrom, pos, ref, alt, gt, af) is copied out of the store on every
   run, for `analysis/identifying_content.py --donor_variants_dir <outdir>/donor_variants` (no `--af_table` needed).
 
+**Variant positions the residue spans.** The frequency VCFs are also enough on their own, without any donor data:
+`analysis/variant_sites.py` intersects each released read's human alignment span (`human_aln_ref`, `human_aln_pos` to
+`human_aln_end` of the per-read tables) with the variant positions of a frequency table, and counts the distinct
+positions per sample and method, split rare / low frequency / common / unknown, with `expected_log10_lr` over them.
+It writes `variant_sites_per_sample.tsv`, `variant_sites_pooled.tsv` and `variant_sites_reads.tsv.gz` (per read), and
+`identifying_content.py --variant_sites` folds the per-read table into its own tables. This is a count rather than an
+estimate of aligned bases over a constant, and it is correct for the donor's ancestry and for the region by
+construction. It needs no pipeline rerun: it reads published tables and the frequency VCFs the run already
+downloaded. A read with no human alignment spans nothing and is counted apart from a read that spans no variant; a
+read whose alignment is split counts only its best piece, which the per-read tables record. A spanned position is an
+opportunity, not a genotype. See `analysis/paper_scores.md` for the commands.
+
 ### Reads kept for a closer look
 
 With `--publish_reads` (the default) the reads each method calls microbial are copied to
