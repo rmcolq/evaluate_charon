@@ -318,7 +318,7 @@ process minimap2_microbial {
         """
 }
 
-// Sequence complexity (gzip compression ratio, as Charon's) of every read a method kept (--kept_complexity)
+// Sequence complexity (gzip compression ratio, as Charon's) and GC fraction of every read a method kept (--kept_complexity)
 process kept_read_complexity {
 
     label "process_single"
@@ -338,7 +338,7 @@ process kept_read_complexity {
 
     stub:
     """
-    printf 'read_id\\tcompression\\n' | gzip > ${unique_id}.${method}.complexity.tsv.gz
+    printf 'read_id\\tcompression\\tgc\\n' | gzip > ${unique_id}.${method}.complexity.tsv.gz
     """
 }
 
