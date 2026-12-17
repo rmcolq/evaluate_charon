@@ -473,7 +473,7 @@
             "type": "object",
             "description": "Replicate metagenomes whose human component has a tail (workflows/build_mixtures.nf). Real HPRC reads across all three chemistries at Q7/140, against a background half real (Zymo) and half simulated (FDA-ARGOS bacteria, RefSeq viruses).",
             "properties": {
-                "build_mixtures": {
+                "mix_metagenomes": {
                     "type": "boolean",
                     "description": "Build the mixtures instead of running the pipeline. Donors come from --input; the result is <outdir>/mixtures, including mixtures.csv to use as a later --input."
                 },

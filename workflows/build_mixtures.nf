@@ -2,7 +2,7 @@
 
 /*
  * Replicate metagenomes whose human component has a tail (modules/mixtures.nf). main.nf runs this
- * instead of the pipeline when --build_mixtures is given. The human component is the donors of
+ * instead of the pipeline when --mix_metagenomes is given. The human component is the donors of
  * --input, each drawn to --mixture_human_bases and cleaned of the EBV, fungi and Mycoplasma of
  * --refs; the microbial background is Zymo (real) plus FDA-ARGOS bacteria and RefSeq viruses
  * (simulated), kept as separate truth labels so the real and simulated halves can be compared.
@@ -18,7 +18,7 @@
  * removes the work directories of finished samples, so a previous pipeline run's converted reads
  * are usually gone.
  *
- *   nextflow run main.nf -profile conda --build_mixtures --input manifests/human_nanopore.csv \
+ *   nextflow run main.nf -profile conda --mix_metagenomes --input manifests/human_nanopore.csv \
  *     --store_dir $PWD/store_dir --outdir mixtures_out
  */
 
@@ -55,23 +55,27 @@ def donor_chemistry() {
     }
 }
 
-// A microbial read set: downloaded once into <store_dir>/mixtures_sources if it is a URL, used as
-// it is if it is a path. Downloading once matters -- the bacterial set is 12 GB, and staging it
-// per replicate would fetch it --mixture_replicates times.
-workflow mixture_source {
-    take:
-    label
-    source
-
+// The microbial read sets: every URL downloaded once into <store_dir>/mixture_sources, every
+// local path used as it is, and the two mixed into one [label, file] channel. This is one call
+// with a channel of all three rather than a call per source -- a process may be invoked only once
+// in a DSL2 workflow, and wrapping it in a sub-workflow does not change that, it just moves where
+// the second call happens. Downloading once also matters in its own right: the bacterial set is
+// 12 GB, and staging it per replicate would fetch it --mixture_replicates times.
+workflow mixture_sources {
     main:
-    def text = source.toString()
-    if (is_url(text)) {
-        def name = url_name(text)
-        download_mixture_source(channel.of([label, "mixture_sources", text, recorded_md5(name), name]))
-        out = download_mixture_source.out
-    } else {
-        out = channel.of([label, file(resolve_path(text), type: "file", checkIfExists: true)])
-    }
+    def wanted = [["zymo", params.mixture_zymo_reads],
+                  ["argos", params.mixture_argos_reads],
+                  ["virus", params.mixture_virus_reads]]
+    def urls = wanted.findAll{ row -> row[1] && is_url(row[1]) }
+    def local = wanted.findAll{ row -> !(row[1] && is_url(row[1])) }
+    if (local.any{ row -> !row[1] })
+        error "Give every microbial read set: --mixture_zymo_reads, --mixture_argos_reads and " +
+              "--mixture_virus_reads (a URL, downloaded once, or a path)."
+    download_mixture_source(channel.fromList(urls.collect{ row ->
+        def name = url_name(row[1].toString())
+        [row[0], "mixture_sources", row[1].toString(), recorded_md5(name), name] }))
+    out = download_mixture_source.out.mix(channel.fromList(local.collect{ row ->
+        [row[0], file(resolve_path(row[1].toString()), type: "file", checkIfExists: true)] }))
 
     emit:
     out
@@ -127,13 +131,9 @@ workflow build_mixtures {
          params.mixture_human_bases, seed + id.hashCode()] }
 
     // --- the microbial background --------------------------------------------------------------
-    def sources = mixture_source('zymo', params.mixture_zymo_reads)
-        .mix(mixture_source('argos', params.mixture_argos_reads))
-        .mix(mixture_source('virus', params.mixture_virus_reads))
-
     def targets = [zymo: params.mixture_zymo_bases, argos: params.mixture_argos_bases,
                    virus: params.mixture_virus_bases]
-    def microbial_jobs = sources.combine(channel.fromList((1..replicates).toList()))
+    def microbial_jobs = mixture_sources().combine(channel.fromList((1..replicates).toList()))
         .map{ label, reads, r ->
             def replicate = replicate_name(r)
             def target = targets[label]

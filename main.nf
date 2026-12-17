@@ -149,7 +149,7 @@ workflow evaluate_samples {
     release_finished_samples(evaluate_dehosting.out.done, enabled_methods().size())
 }
 
-// With --build_mixtures, only the mixture build (workflows/build_mixtures.nf); with --fasta_csv, only the BLAST step on
+// With --mix_metagenomes, only the mixture build (workflows/build_mixtures.nf); with --fasta_csv, only the BLAST step on
 // the FASTA files it lists (workflows/blast_fasta.nf); otherwise the pipeline.
 // Leftover slots from a killed run would block this one. Use a separate --slot_dir per concurrent pipeline.
 workflow {
@@ -162,7 +162,7 @@ workflow {
         validateParameters()
         if (params.reset_slots) file(params.slot_dir).deleteDir()
 
-        if (params.build_mixtures) {
+        if (params.mix_metagenomes) {
             build_mixtures()
         } else if (params.fasta_csv) {
             blast_fasta()
