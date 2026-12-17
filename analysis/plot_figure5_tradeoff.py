@@ -31,51 +31,66 @@ COL = {"R10": "#c2410c", "R9 2021": "#1b3a6b", "R9 2022": "#2e7d32"}
 HUMAN_PREFIXES = ("CM", "JAHRJT")   # KOREF_S1v2.1: chromosomes and unplaced scaffolds
 
 
-def hall_recall(hall_dir, thresholds, human_prefixes):
-    """Microbial reads retained at each confidence threshold, as a fraction of true microbial."""
-    truth = {}
-    with open(os.path.join(hall_dir, "metagenome.headers")) as fh:
-        for line in fh:
-            p = line.split()
-            if len(p) < 2:
-                continue
-            rid = p[0][1:] if p[0].startswith("@") else p[0]
-            truth[rid] = p[1].split(",")[0].startswith(human_prefixes)
-    h = pd.read_csv(os.path.join(hall_dir, "charon_results.tsv"), sep="\t", header=None,
-                    usecols=[1, 2, 6], names=["read_id", "call", "confidence"], dtype={2: str})
-    h["human"] = h.read_id.map(truth)
-    h = h.dropna(subset=["human"])
-    n_mic = int((~h.human.astype(bool)).sum())
-    conf = np.sort(pd.to_numeric(
-        h.loc[(h.call == "microbial") & (~h.human.astype(bool)), "confidence"],
-        errors="coerce").fillna(0).values)
-    retained = len(conf) - np.searchsorted(conf, thresholds, side="left")
-    print(f"Hall: {len(h):,} reads, {n_mic:,} truly microbial, "
-          f"{retained[0]:,} retained at threshold {thresholds[0]}")
-    return retained / n_mic
+def hall_truth(path, human_prefixes=None, human_label="human"):
+    """Truth for one Hall dataset: read2truth (a label column) or Badread headers (an accession)."""
+    if path.endswith(".headers"):
+        human, allr = set(), set()
+        with open(path) as fh:
+            for line in fh:
+                q = line.split()
+                if len(q) < 2:
+                    continue
+                rid = q[0][1:] if q[0].startswith("@") else q[0]
+                allr.add(rid)
+                if q[1].split(",")[0].startswith(human_prefixes):
+                    human.add(rid)
+        return human, allr
+    t = pd.read_csv(path, sep="\t", header=None, names=["read_id", "label"], dtype=str)
+    return set(t[t.label == human_label].read_id), set(t.read_id)
 
 
-def comparator_recall(hall_dir, methods, human_prefixes):
-    """Microbial reads retained by each comparator, on the same reads and truth as Charon's curve."""
-    truth = {}
-    with open(os.path.join(hall_dir, "metagenome.headers")) as fh:
-        for line in fh:
-            p = line.split()
-            if len(p) < 2:
-                continue
-            rid = p[0][1:] if p[0].startswith("@") else p[0]
-            truth[rid] = p[1].split(",")[0].startswith(human_prefixes)
+def _released(rundir, dataset, method, min_q, min_len):
+    f = os.path.join(rundir, dataset, f"{dataset}_{method}_leaks.csv.gz")
+    if not os.path.exists(f):
+        return None
+    k = pd.read_csv(f, compression="gzip", low_memory=False)
+    k["read_id"] = k.read_id.astype(str)
+    q = pd.to_numeric(k.read_mean_q, errors="coerce")
+    ln = pd.to_numeric(k.read_length, errors="coerce")
+    return k[(q >= min_q) & (ln >= min_len)]
+
+
+def hall_recall(rundir, dataset, truth, thresholds, min_q, min_len):
+    """Microbial reads Charon retains at each confidence threshold, as a fraction of the truth.
+
+    Swept from the leak table's own confidence column, so the sweep and the plotted point come
+    from one run rather than from a separate parameter sweep.
+    """
+    human, allr = truth
+    nm = len(allr) - len(human)
+    k = _released(rundir, dataset, "charon", min_q, min_len)
+    mic = k[~k.read_id.isin(human)]
+    conf = np.sort(pd.to_numeric(mic.confidence, errors="coerce").fillna(0).values)
+    kept = len(conf) - np.searchsorted(conf, thresholds, side="left")
+    print(f"  charon: {len(k):,} released at Q{min_q:g}, {len(mic):,} of them truly microbial "
+          f"({nm:,} in truth)")
+    return kept / nm
+
+
+def comparator_recall(rundir, dataset, truth, methods, min_q, min_len):
+    """The comparators run at one setting each, so each is a single point."""
+    human, allr = truth
+    nm = len(allr) - len(human)
     out = {}
-    for m, path in methods.items():
-        if not os.path.exists(path):
-            print(f"  (no {m} output at {path})")
+    for m in methods:
+        k = _released(rundir, dataset, m, min_q, min_len)
+        if k is None:
+            print(f"  (no {m} output)")
             continue
-        d = pd.read_csv(path, sep="\t")
-        d["human"] = d.read_id.map(truth)
-        d = d.dropna(subset=["human"])
-        mic = d[~d.human.astype(bool)]
-        out[m] = float((mic.classification == "microbial").mean())
-        print(f"  {m:<18}{out[m]*100:>9.3f}% microbial retained")
+        mk = int((~k.read_id.isin(human)).sum())
+        out[m] = mk / nm
+        print(f"  {m:<18}{out[m]*100:>9.3f}% microbial retained   "
+              f"({int(k.read_id.isin(human).sum())} human leaked)")
     return out
 
 
@@ -118,7 +133,7 @@ def hprc_leaks(outdir, manifest, samples, thresholds, min_q, min_len, method="ch
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--outdir", required=True, help="HPRC evaluation run directory for one read type")
-    p.add_argument("--hall", required=True, help="Hall simulated metagenome directory "
+    p.add_argument("--hall", required=True, help="Hall run directory, e.g. evaluation/hall_v120 "
                                                  "(metagenome.headers, charon_results.tsv)")
     p.add_argument("--manifest", default="../manifests/human_nanopore.csv")
     p.add_argument("--samples", nargs="+")
@@ -129,7 +144,13 @@ def main():
     p.add_argument("--human_prefixes", nargs="+", default=list(HUMAN_PREFIXES),
                    help="accession prefixes that are human in the Hall truth set")
     p.add_argument("--comparators", nargs="+", default=["deacon", "deacon_sensitive", "nohuman"])
-    p.add_argument("--hall_comparators", help="if the comparators' Hall outputs live elsewhere")
+    p.add_argument("--hall_dataset", default="artificial_ont",
+                   help="which Hall dataset to score on. The artificial (real sequencing) set is "
+                        "the one that separates the methods; the simulated set puts every method "
+                        "above 99.7%% and decides nothing.")
+    p.add_argument("--hall_truth", required=True,
+                   help="read2truth tsv for the artificial set, or metagenome.headers for the "
+                        "simulated one")
     p.add_argument("--groups", nargs="+", default=["R9 2021", "R10"],
                    help="chemistry groups to draw, one panel each")
     p.add_argument("--xmin", type=float, default=99.5,
@@ -139,14 +160,14 @@ def main():
     a = p.parse_args()
 
     ts = np.arange(a.default_threshold, a.max_threshold + 1)
-    print("Charon, swept:")
-    recall = hall_recall(a.hall, ts, tuple(a.human_prefixes))
+    truth = hall_truth(a.hall_truth, tuple(a.human_prefixes))
+    print(f"Hall {a.hall_dataset}, Charon swept at Q{a.min_q:g}/{a.min_length}:")
+    recall = hall_recall(a.hall, a.hall_dataset, truth, ts, a.min_q, a.min_length)
     num, den = hprc_leaks(a.outdir, a.manifest, a.samples, ts, a.min_q, a.min_length)
 
-    print("Comparators, same reads and truth:")
-    comp_paths = {m: os.path.join(a.hall_comparators or a.hall, f"simulated_ont.{m}.out")
-                  for m in a.comparators}
-    comp_recall = comparator_recall(a.hall, comp_paths, tuple(a.human_prefixes))
+    print("Comparators, same reads, same truth, same filter:")
+    comp_recall = comparator_recall(a.hall, a.hall_dataset, truth, a.comparators,
+                                    a.min_q, a.min_length)
     comp_leaks = {}
     for m in comp_recall:
         n, d = hprc_leaks(a.outdir, a.manifest, a.samples, np.array([0]), a.min_q, a.min_length, method=m)
@@ -158,11 +179,12 @@ def main():
             rows.append(dict(method="charon", setting=f"threshold {int(t)}", group=g,
                              leaks=int(num[g][i]), reads=den[g],
                              leaks_per_million=num[g][i] / den[g] * 1e6,
-                             hall_microbial_recall=recall[i]))
+                             hall_dataset=a.hall_dataset, hall_microbial_recall=recall[i]))
     for m, r in comp_recall.items():
         for g, (n, d) in comp_leaks[m].items():
             rows.append(dict(method=m, setting="default", group=g, leaks=int(n), reads=d,
-                             leaks_per_million=n / d * 1e6 if d else 0, hall_microbial_recall=r))
+                             leaks_per_million=n / d * 1e6 if d else 0,
+                             hall_dataset=a.hall_dataset, hall_microbial_recall=r))
     T = pd.DataFrame(rows)
     if a.table:
         T.to_csv(a.table, sep="\t", index=False)
@@ -185,7 +207,7 @@ def main():
         ax.annotate("charon", (recall[0] * 100, y[0]), fontsize=9, fontweight="bold",
                     color=MCOL["charon"], ha="center", va="bottom",
                     xytext=(0, 11), textcoords="offset points")
-        placed = []   # labels of points that sit on top of each other need pushing apart
+        placed = [(recall[0], y[0])]   # charon included: comparator labels must clear it too
         for m, r in comp_recall.items():
             n, d = comp_leaks[m].get(g, (0, 0))
             if not d:
@@ -194,7 +216,7 @@ def main():
             ax.plot(r * 100, v, "D", ms=8, color=MCOL.get(m, "#777"),
                     mec="white", mew=1.2, zorder=5)
             clash = sum(1 for pr, pv in placed
-                        if abs(pr - r) < .05 and abs(np.log10(pv) - np.log10(v)) < .25)
+                        if abs(pr - r) < .004 and abs(np.log10(pv) - np.log10(v)) < .3)
             ax.annotate(m, (r * 100, v), fontsize=8.5, color=MCOL.get(m, "#777"),
                         ha="left", va="center",
                         xytext=(10, -13 * clash), textcoords="offset points")
@@ -209,15 +231,16 @@ def main():
     axes[0].annotate("released none", (a.xmin + .01, FLOOR * 1.12), fontsize=7, color="#888")
     fig.suptitle("What each method releases, against what it keeps", fontsize=12.5,
                  x=.008, ha="left", y=.985)
-    fig.text(.008, .016,
+    fig.text(.008, .022,
              f"Charon's line sweeps its confidence threshold from {a.default_threshold} upward "
              f"(tightening); the comparators run at one setting each, so they are points.",
              fontsize=6.9, color="#555")
-    fig.text(.008, .004,
-             f"Both axes are measured, on different datasets, joined only by the method. "
-             f"x is cut at {a.xmin:g}%: every method sits above it.",
+    fig.text(.008, .006,
+             f"x is Hall {a.hall_dataset.replace('_', ' ')} against its truth; y is HPRC. Both are "
+             f"measured at Q{a.min_q:g}/{a.min_length}, on different data, joined only by the method. "
+             f"x is cut at {a.xmin:g}%.",
              fontsize=6.9, color="#555")
-    fig.tight_layout(rect=[0, .058, 1, .955])
+    fig.tight_layout(rect=[0, .075, 1, .955])
     fig.savefig(a.out, dpi=170)
     print(f"wrote {a.out}")
 
