@@ -18,7 +18,12 @@
  * removes the work directories of finished samples, so a previous pipeline run's converted reads
  * are usually gone.
  *
+ * The HPRC BAMs are in a public S3 bucket, so pass --s3_anonymous true unless AWS credentials
+ * are configured: without it Nextflow tries an authenticated read and the donors stall rather
+ * than fail.
+ *
  *   nextflow run main.nf -profile conda --mix_metagenomes --input manifests/human_nanopore.csv \
+ *     --s3_anonymous true --refs <T2T_ref_plus_EBV_fungi_mycoplasma.fa.gz> \
  *     --store_dir $PWD/store_dir --outdir mixtures_out
  */
 
@@ -81,6 +86,24 @@ workflow mixture_sources {
     out
 }
 
+// A donor's reads, as a path to stage rather than a file to open now.
+//
+// A remote path is NOT checked for existence here. Checking is a round trip per donor before any
+// task can start, and under -stub it is the only work the run does: 30 HPRC BAMs on S3 is where a
+// stub run appears to hang rather than fail, because the microbial side has no such dependency
+// and runs to completion beside it. Staging reports a wrong path soon enough.
+//
+// resolve_path is not used on a remote path either. Its URL branch copies the file into
+// <store_dir>/downloads to return a local path, which is right for a reference and wrong for an
+// HPRC BAM of ~100 GB that bam_to_fastq is about to stream anyway. A remote FASTQ follows
+// --keep_downloads, as the pipeline's own input_fastq does.
+def donor_reads(Map row) {
+    def text = (row.bam ?: row.fastq_1).toString()
+    if (text.contains('://'))
+        return file(!row.bam && params.keep_downloads ? resolve_path(text) : text)
+    return file(text, type: "file", checkIfExists: true)
+}
+
 workflow build_mixtures {
     main:
     if (!params.input)
@@ -113,9 +136,11 @@ workflow build_mixtures {
     // --- the ones that have to be built: stage, draw, then take out what is not human -----------
     def is_bam = to_build.collectEntries{ row -> [row.id, row.bam != null] }
     def paired = to_build.collectEntries{ row -> [row.id, row.paired] }
-    channel.fromList(to_build.collect{ row ->
-            [row.id, row.bam ? file(row.bam, type: "file", checkIfExists: true)
-                             : file(resolve_path(row.fastq_1.toString()), type: "file", checkIfExists: true)] })
+    def no_reads = to_build.findAll{ row -> !row.bam && !row.fastq_1 }
+    if (no_reads)
+        error "No reads for ${no_reads.size()} donor(s) of --input, e.g. ${no_reads[0].id}: " +
+              "each needs a bam or a fastq_1."
+    channel.fromList(to_build.collect{ row -> [row.id, donor_reads(row)] })
         .branch{ id, _reads ->
             bam: is_bam[id]
             fastq: true
