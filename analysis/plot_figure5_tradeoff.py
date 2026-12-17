@@ -30,6 +30,42 @@ POSSIBLE_HUMAN = ["strong_human", "weak_human", "cannot_exclude"]
 COL = {"R10": "#c2410c", "R9 2021": "#1b3a6b", "R9 2022": "#2e7d32"}
 HUMAN_PREFIXES = ("CM", "JAHRJT")   # KOREF_S1v2.1: chromosomes and unplaced scaffolds
 
+N = lambda d, c: pd.to_numeric(d[c], errors="coerce")
+
+
+def _diff(d):
+    return N(d, "human_unique_prop") - N(d, "microbial_unique_prop")
+
+
+# Each sweep is a score Charon already computes per read, plus the direction that makes releasing
+# stricter. "keep" says which reads stay released at threshold t. All three start from Charon's own
+# released set and can only remove from it: none can pull back a read Charon held, so every curve
+# begins at the default and moves one way.
+SWEEPS = {
+    "confidence": dict(
+        value=lambda d: N(d, "confidence"),
+        keep=lambda v, t: v >= t,            # stricter as t rises
+        label="confidence threshold",
+        rising=True),
+    "unique_prop_diff": dict(
+        value=_diff,
+        keep=lambda v, t: v <= t,            # stricter as t falls
+        label="max human \u2212 microbial unique k-mer proportion",
+        rising=False),
+    "p_human": dict(
+        value=lambda d: N(d, "p_human"),
+        keep=lambda v, t: v <= t,            # stricter as t falls
+        label="max p(human)",
+        rising=False),
+}
+
+
+def sweep_grid(values, n=160, rising=True):
+    """Thresholds spanning the data, sampled on quantiles so the curve is evenly populated."""
+    v = pd.concat(values).dropna()
+    qs = np.unique(np.quantile(v, np.linspace(0, 1, n)))
+    return qs if rising else qs[::-1]
+
 
 def hall_truth(path, human_prefixes=None, human_label="human"):
     """Truth for one Hall dataset: read2truth (a label column) or Badread headers (an accession)."""
@@ -60,18 +96,19 @@ def _released(rundir, dataset, method, min_q, min_len):
     return k[(q >= min_q) & (ln >= min_len)]
 
 
-def hall_recall(rundir, dataset, truth, thresholds, min_q, min_len):
+def hall_recall(rundir, dataset, truth, thresholds, min_q, min_len, sweep="confidence"):
     """Microbial reads Charon retains at each confidence threshold, as a fraction of the truth.
 
-    Swept from the leak table's own confidence column, so the sweep and the plotted point come
-    from one run rather than from a separate parameter sweep.
+    Swept from the leak table's own per-read scores, so the sweep and the plotted point come from
+    one run rather than from a separate parameter sweep.
     """
     human, allr = truth
     nm = len(allr) - len(human)
     k = _released(rundir, dataset, "charon", min_q, min_len)
     mic = k[~k.read_id.isin(human)]
-    conf = np.sort(pd.to_numeric(mic.confidence, errors="coerce").fillna(0).values)
-    kept = len(conf) - np.searchsorted(conf, thresholds, side="left")
+    spec = SWEEPS[sweep]
+    v = spec["value"](mic)
+    kept = np.array([int(spec["keep"](v, t).sum()) for t in thresholds])
     print(f"  charon: {len(k):,} released at Q{min_q:g}, {len(mic):,} of them truly microbial "
           f"({nm:,} in truth)")
     return kept / nm
@@ -94,7 +131,8 @@ def comparator_recall(rundir, dataset, truth, methods, min_q, min_len):
     return out
 
 
-def hprc_leaks(outdir, manifest, samples, thresholds, min_q, min_len, method="charon"):
+def hprc_leaks(outdir, manifest, samples, thresholds, min_q, min_len, method="charon",
+               sweep="confidence"):
     """Possible-human reads released per million, by chemistry group, at each threshold."""
     groups = chemistry_groups(manifest)
     samples = samples or [s for s in pc.discover_samples(outdir) if s != "ont" and s in groups]
@@ -117,16 +155,16 @@ def hprc_leaks(outdir, manifest, samples, thresholds, min_q, min_len, method="ch
         k = pc.categorised_kept(outdir, s, method)
         k = k[(pc.snum(k, "read_mean_q") >= min_q) & (pc.snum(k, "read_length") >= min_len)]
         k = k[k.category.isin(POSSIBLE_HUMAN)]
-        if "confidence" in k.columns:
-            conf = np.sort(pd.to_numeric(k.confidence, errors="coerce").fillna(0).values)
-            n = len(conf) - np.searchsorted(conf, thresholds, side="left")
-        else:
-            # the comparators have no confidence of their own: one setting, one count
-            conf = np.zeros(len(k))
+        spec = SWEEPS[sweep]
+        try:
+            v = spec["value"](k)
+            n = np.array([int(spec["keep"](v, t).sum()) for t in thresholds])
+        except KeyError:
+            # the comparators compute no score of their own: one setting, one count
             n = np.full(len(thresholds), len(k), dtype=int)
         num[g] = num.get(g, np.zeros_like(thresholds)) + n
         if method == "charon":
-            print(f"  {s:<9}{g:<9}{total:>10,} reads   {len(conf):>4} possible human")
+            print(f"  {s:<9}{g:<9}{total:>10,} reads   {len(k):>4} possible human")
     return num, den
 
 
@@ -139,6 +177,10 @@ def main():
     p.add_argument("--samples", nargs="+")
     p.add_argument("--min_q", type=float, default=10.0)
     p.add_argument("--min_length", type=int, default=140)
+    p.add_argument("--sweep", default="confidence", choices=sorted(SWEEPS),
+                   help="which per-read score to tighten along. confidence is Charon's own dial; "
+                        "the other two show whether the same trade appears in the raw k-mer "
+                        "evidence rather than only in the score built from it.")
     p.add_argument("--default_threshold", type=int, default=7, help="Charon's calling threshold")
     p.add_argument("--max_threshold", type=int, default=255)
     p.add_argument("--human_prefixes", nargs="+", default=list(HUMAN_PREFIXES),
@@ -159,11 +201,17 @@ def main():
     p.add_argument("--table")
     a = p.parse_args()
 
-    ts = np.arange(a.default_threshold, a.max_threshold + 1)
     truth = hall_truth(a.hall_truth, tuple(a.human_prefixes))
-    print(f"Hall {a.hall_dataset}, Charon swept at Q{a.min_q:g}/{a.min_length}:")
-    recall = hall_recall(a.hall, a.hall_dataset, truth, ts, a.min_q, a.min_length)
-    num, den = hprc_leaks(a.outdir, a.manifest, a.samples, ts, a.min_q, a.min_length)
+    spec = SWEEPS[a.sweep]
+    if a.sweep == "confidence":
+        ts = np.arange(a.default_threshold, a.max_threshold + 1)
+    else:
+        src = _released(a.hall, a.hall_dataset, "charon", a.min_q, a.min_length)
+        ts = sweep_grid([spec["value"](src)], rising=spec["rising"])
+    print(f"Hall {a.hall_dataset}, Charon swept along {a.sweep} at Q{a.min_q:g}/{a.min_length}:")
+    recall = hall_recall(a.hall, a.hall_dataset, truth, ts, a.min_q, a.min_length, a.sweep)
+    num, den = hprc_leaks(a.outdir, a.manifest, a.samples, ts, a.min_q, a.min_length,
+                          sweep=a.sweep)
 
     print("Comparators, same reads, same truth, same filter:")
     comp_recall = comparator_recall(a.hall, a.hall_dataset, truth, a.comparators,
@@ -229,11 +277,12 @@ def main():
         ax.spines[["top", "right"]].set_visible(False)
     axes[0].set_ylabel(f"human reads released per million (Q{a.min_q:g})")
     axes[0].annotate("released none", (a.xmin + .01, FLOOR * 1.12), fontsize=7, color="#888")
-    fig.suptitle("What each method releases, against what it keeps", fontsize=12.5,
+    fig.suptitle(f"What each method releases, against what it keeps"
+                 + ("" if a.sweep == "confidence" else f"  (swept along {a.sweep})"), fontsize=12.5,
                  x=.008, ha="left", y=.985)
     fig.text(.008, .022,
-             f"Charon's line sweeps its confidence threshold from {a.default_threshold} upward "
-             f"(tightening); the comparators run at one setting each, so they are points.",
+             f"Charon's line tightens along {spec['label']}; the comparators compute no such score "
+             f"of their own, so each is a single point.",
              fontsize=6.9, color="#555")
     fig.text(.008, .006,
              f"x is Hall {a.hall_dataset.replace('_', ' ')} against its truth; y is HPRC. Both are "

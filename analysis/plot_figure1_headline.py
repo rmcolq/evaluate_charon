@@ -97,67 +97,93 @@ def main():
     fig = plt.figure(figsize=(13.4, 9.2))
     gs = fig.add_gridspec(2, 2, height_ratios=[1.25, 1], width_ratios=[1.5, 1], hspace=.78, wspace=.26)
 
-    # ---- b: per-sample counts ---------------------------------------
+    # ---- b: per-sample counts, confirmed nested inside possible -------
     ax = fig.add_subplot(gs[0, :])
     FLOOR = 0.4
     xs = np.arange(len(flat))
-    width = .8 / len(a.methods)
+    width = .84 / len(a.methods)
+
+    def light(hexcol, f=.55):
+        c = np.array([int(hexcol[i:i + 2], 16) for i in (1, 3, 5)]) / 255
+        return tuple(1 - (1 - c) * f)
+
     for j, m in enumerate(a.methods):
         off = (j - (len(a.methods) - 1) / 2) * width
-        ph = [max(float(T[(T["sample"] == s) & (T.method == m)].possible_human.iloc[0]), FLOOR)
-              if len(T[(T["sample"] == s) & (T.method == m)]) else FLOOR for _, s in flat]
-        ch = [max(float(T[(T["sample"] == s) & (T.method == m)].confirmed_human.iloc[0]), FLOOR)
-              if len(T[(T["sample"] == s) & (T.method == m)]) else FLOOR for _, s in flat]
-        ax.vlines(xs + off, FLOOR, ph, color=COL.get(m, "#777"), lw=2.2, alpha=.55, zorder=2)
-        ax.plot(xs + off, ph, "o", ms=6, color=COL.get(m, "#777"), mec="white", mew=.6,
-                label=f"{m} — possible human", zorder=3)
-        ax.plot(xs + off, ch, "_", ms=8, mew=2.2, color="#111", zorder=4,
-                label="confirmed human" if j == 0 else None)
-    ax.set_yscale("log"); ax.set_xticks(xs)
-    ax.set_xticklabels([s for _, s in flat], rotation=38, ha="right", fontsize=8.5)
+        base = COL.get(m, "#777777")
+        ph, ch = [], []
+        for _, smp in flat:
+            r = T[(T["sample"] == smp) & (T.method == m)]
+            ph.append(max(float(r.possible_human.iloc[0]), FLOOR) if len(r) else FLOOR)
+            ch.append(max(float(r.confirmed_human.iloc[0]), FLOOR) if len(r) else FLOOR)
+        # same baseline, drawn one over the other: on a log axis a true stack would put the
+        # lighter segment's height at a position that means nothing
+        ax.bar(xs + off, np.array(ph) - FLOOR, bottom=FLOOR, width=width * .92,
+               color=light(base), edgecolor="none",
+               label=f"{m} — possible human" if True else None, zorder=2)
+        ax.bar(xs + off, np.array(ch) - FLOOR, bottom=FLOOR, width=width * .92,
+               color=base, edgecolor="none",
+               label=f"{m} — confirmed human", zorder=3)
+    ax.set_yscale("log")
+    ax.set_xticks(xs)
+    ax.set_xticklabels([smp for _, smp in flat], rotation=38, ha="right", fontsize=8.5)
     ax.set_ylabel(f"reads released (Q{a.min_q:g})")
     ax.set_title("b   What each method releases, per sample", fontsize=11, loc="left")
-    # chemistry blocks
     i = 0
     for g in order:
         n = len(by_group[g])
-        ax.axvspan(i - .5, i + n - .5, color="#f4f4f4" if order.index(g) % 2 else "#ffffff", zorder=0)
+        if order.index(g) % 2:
+            ax.axvspan(i - .5, i + n - .5, color="#f4f4f4", zorder=0)
         ax.annotate(g, (i + n / 2 - .5, ax.get_ylim()[1]), fontsize=9, color="#444",
                     ha="center", va="top", xytext=(0, -4), textcoords="offset points")
         i += n
     ax.axhline(FLOOR, color="#bbb", lw=.8, ls=":")
-    ax.annotate("released none", (len(flat) - .4, FLOOR * 1.12), fontsize=7, color="#888", ha="right")
-    ax.legend(frameon=False, fontsize=7.8, ncol=5, loc="upper left",
-              bbox_to_anchor=(.0, -.30), handletextpad=.4, columnspacing=1.4)
+    ax.annotate("released none", (len(flat) - .4, FLOOR * 1.1), fontsize=7, color="#888", ha="right")
+    ax.legend(frameon=False, fontsize=7.4, ncol=4, loc="upper left",
+              bbox_to_anchor=(.0, -.30), handletextpad=.5, columnspacing=1.6)
     ax.grid(alpha=.2, lw=.5, axis="y"); ax.spines[["top", "right"]].set_visible(False)
 
-    # ---- c: pooled rates with Wilson intervals ----------------------
+    # ---- c: pooled rates, Wilson intervals --------------------------
+    # A Wilson score interval is a 95% confidence interval for a rate, not a test: given k leaks
+    # in n reads it asks what true rates are consistent with that count. It is used instead of the
+    # textbook normal interval because most of these cells have k = 0, where the normal interval
+    # collapses to the single point 0 and claims certainty the data cannot support. Wilson still
+    # gives an upper bound there, which is the number a release decision actually needs.
     ax = fig.add_subplot(gs[1, 0])
-    labels, ypos = [], []
-    y = 0
-    for g in order:
-        for m in a.methods:
-            sub = T[(T.group == g) & (T.method == m)]
-            if not len(sub):
-                continue
-            k_ph, k_ch = int(sub.possible_human.sum()), int(sub.confirmed_human.sum())
-            n = int(sub.input_reads.sum())
-            for k, mark, lab in [(k_ph, "o", "possible"), (k_ch, "|", "confirmed")]:
-                pr, lo, hi = wilson(k, n)
-                ax.plot([lo * 1e6, hi * 1e6], [y, y], "-", color=COL.get(m, "#777"), lw=1.6, alpha=.6)
-                ax.plot(pr * 1e6, y, mark, ms=7 if mark == "o" else 9,
-                        mew=2 if mark == "|" else .6,
-                        color=COL.get(m, "#777") if mark == "o" else "#111",
-                        mec="white", zorder=4)
-            labels.append(f"{g}  {m}"); ypos.append(y); y += 1
-        y += .6
+    LO = 0.02                                   # left edge; a rate of 0 is drawn here
+    rows_c = [(g, m) for g in order for m in a.methods
+              if len(T[(T.group == g) & (T.method == m)])]
+    step, gap = 1.0, 0.8
+    ypos, labels, y = [], [], 0.0
+    for idx, (g, m) in enumerate(rows_c):
+        if idx and rows_c[idx - 1][0] != g:
+            y += gap
+        ypos.append(y); labels.append(m); y += step
+    for (g, m), yy in zip(rows_c, ypos):
+        sub = T[(T.group == g) & (T.method == m)]
+        n = int(sub.input_reads.sum())
+        col = COL.get(m, "#777")
+        for k, mark, ms in [(int(sub.possible_human.sum()), "o", 6.5),
+                            (int(sub.confirmed_human.sum()), "|", 9)]:
+            pr, lo, hi = wilson(k, n)
+            lo_x, hi_x = max(lo * 1e6, LO), max(hi * 1e6, LO)
+            ax.plot([lo_x, hi_x], [yy, yy], "-", color=col, lw=1.5, alpha=.55,
+                    solid_capstyle="butt", zorder=2)
+            ax.plot(max(pr * 1e6, LO), yy, mark, ms=ms, mew=2 if mark == "|" else .7,
+                    color=col if mark == "o" else "#111", mec="white", zorder=4)
     ax.set_yticks(ypos); ax.set_yticklabels(labels, fontsize=8)
-    ax.invert_yaxis()
-    ax.set_xscale("symlog", linthresh=.1)
-    ax.set_xlim(left=0)
-    ax.set_xlabel("possible-human reads per million input reads (Wilson 95%)")
-    ax.set_title("c   Pooled rates", fontsize=11, loc="left")
-    ax.grid(alpha=.2, lw=.5, axis="x"); ax.spines[["top", "right"]].set_visible(False)
+    ax.set_ylim(max(ypos) + .9, -.9)
+    first = {}
+    for (g, _), yy in zip(rows_c, ypos):
+        first.setdefault(g, yy)
+    for g, yy in first.items():
+        ax.annotate(g, (LO, yy - .72), fontsize=8.5, color="#444", fontweight="bold",
+                    ha="left", va="center")
+    ax.set_xscale("log"); ax.set_xlim(LO, 4e3)
+    ax.set_xlabel("reads per million input reads  (circle: possible human; bar: confirmed human)")
+    ax.set_title("c   Pooled rates, with 95% Wilson intervals", fontsize=11, loc="left")
+    ax.annotate("rate 0", (LO, max(ypos) + .55), fontsize=6.5, color="#888", ha="left")
+    ax.grid(alpha=.2, lw=.5, axis="x"); ax.spines[["top", "right", "left"]].set_visible(False)
+    ax.tick_params(axis="y", length=0)
 
     # ---- d: what is released that is genuinely non-human ------------
     ax = fig.add_subplot(gs[1, 1])
@@ -169,7 +195,7 @@ def main():
         parts = [int(sub.non_human.sum()), int(sub.not_assessed.sum()), int(sub.possible_human.sum())]
         left = 0
         for v, c, lab in zip(parts, ["#2e7d32", "#bbb", "#c2410c"],
-                             ["non-human (incl. EBV)", "not assessed", "possible human"]):
+                             ["non-human (incl. EBV)", "no evidence either way", "possible human"]):
             ax.barh(j, v / rel * 100 if rel else 0, left=left, color=c, height=.62,
                     label=lab if j == 0 else None)
             left += v / rel * 100 if rel else 0
@@ -185,8 +211,11 @@ def main():
     fig.text(.006, .004,
              f"Possible human = strong human + weak human + cannot exclude (upper bound); confirmed "
              f"human = strong human (lower bound). Q{a.min_q:g} / {a.min_length} bp, applied to every "
-             f"method. Panel a, the evaluation design, is a schematic and is not drawn here.",
-             fontsize=7, color="#555")
+             f"method, so nothing here is excluded for length or quality.\n"
+             f"\"No evidence either way\" is reads that pass that filter but do not map to the human "
+             f"reference and were not searched with BLAST: unexamined, not cleared. Panel a, the "
+             f"evaluation design, is a schematic and is not drawn here.",
+             fontsize=7, color="#555", linespacing=1.5)
     fig.savefig(a.out, dpi=165, bbox_inches="tight")
     print(f"wrote {a.out}")
 
