@@ -99,9 +99,17 @@ workflow mixture_sources {
 // --keep_downloads, as the pipeline's own input_fastq does.
 def donor_reads(Map row) {
     def text = (row.bam ?: row.fastq_1).toString()
-    if (text.contains('://'))
-        return file(!row.bam && params.keep_downloads ? resolve_path(text) : text)
-    return file(text, type: "file", checkIfExists: true)
+    if (!text.contains('://'))
+        return file(text, type: "file", checkIfExists: true)
+    // A stub run is there to exercise the graph, not the storage backend. Naming a remote path
+    // means initialising its filesystem provider, and for s3:// that is the AWS credential chain:
+    // off EC2, with no credentials and aws.client.anonymous false, it ends at the instance
+    // metadata endpoint and blocks there. That happens while the channel is being built, on the
+    // main thread, before any task exists -- so the run sits with the human branch showing no
+    // tasks at all while the microbial branch, which depends on none of it, finishes beside it.
+    if (workflow.stubRun)
+        return file("${projectDir}/assets/NO_FILE")
+    return file(!row.bam && params.keep_downloads ? resolve_path(text) : text)
 }
 
 workflow build_mixtures {
