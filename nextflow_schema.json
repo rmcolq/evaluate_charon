@@ -104,6 +104,7 @@
                 "af_source": {"type": "string", "default": "1000g", "enum": ["1000g", "gnomad", "none"], "description": "Allele frequencies of the donors' SNVs: 1000 Genomes on CHM13v2.0 (2504 unrelated samples; 24 VCFs downloaded once, ~10 GB), gnomAD v3.1.2 lifted to CHM13 (one 43 GB VCF, md5-checked) or none."},
                 "af_vcfs": {"type": "string", "description": "A glob of local, indexed frequency VCFs used instead of the --af_source download (AF in --af_tag, or the 1000G AC/AN_<superpop>_unrel tags with --af_source 1000g)."},
                 "af_tag": {"type": "string", "default": "AF", "description": "INFO tag of the allele frequency (gnomad, or --af_vcfs without 1000g)."},
+                "af_min_span": {"type": "number", "default": 0.9, "minimum": 0, "maximum": 1, "description": "donor_af fails if a frequency VCF's region query comes back short: the smallest share of a contig's requested positions that must lie at or before the last position returned for it. 0 turns the check off (frequency files that cover only part of a contig)."},
                 "max_downloads": {"type": "integer", "default": 4, "description": "At most this many input downloads at once."}
             }
         },

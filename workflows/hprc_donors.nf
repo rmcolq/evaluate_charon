@@ -74,7 +74,7 @@ workflow donor_variant_tables {
             af_files = download_af.out.map{ _key, f -> f }.toList()
         }
         donor_af(donor_snvs.out.map{ id, snvs -> [id, vcf_tag, snvs] }, af_files, params.af_source, af_store_label())
-        annotated = donor_af.out
+        annotated = donor_af.out.table
     }
     publish_donor_variants(annotated)
 

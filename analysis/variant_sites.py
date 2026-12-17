@@ -26,9 +26,16 @@ read only those regions:
 
   analysis/variant_sites.py regions --outdir out_hprc --contigs contigs.txt --out spans.tsv
   for f in af/*.vcf.gz; do
-      tabix -h -R spans.tsv "$f" | bcftools view -v snps -Ou | bcftools norm -m -any -Ou \\
-        | bcftools query -f '%CHROM\\t%POS\\t%REF\\t%ALT\\t%INFO/AF\\n'
+      tabix -l "$f" > file_contigs.txt
+      { tabix -h -R spans.tsv "$f" | bcftools view -v snps -Ou | bcftools norm -m -any -Ou \\
+        | bcftools query -f '%CHROM\\t%POS\\t%REF\\t%ALT\\t%INFO/AF\\n' > part.tsv ; } 2> query.err || rc=$?
+      bin/check_vcf_query.sh --file "$f" --regions spans.tsv --contigs file_contigs.txt --result part.tsv \\
+        --stderr query.err --status "${rc:-0}" --counts af_query_counts.tsv || exit 1
+      cat part.tsv
   done | gzip > af_spans.tsv.gz
+
+(bin/check_vcf_query.sh fails the loop if a file's read comes back short: bcftools/tabix can die partway through a
+file, print a read error and still exit 0, and the missing positions would look like positions with no frequency.)
 
 (`contigs.txt`: the frequency VCFs' own contig names, one per line, e.g. from `tabix -l`. The 1000 Genomes files
 carry per-superpopulation counts rather than an AF tag; `modules/hprc_donors.nf` `donor_af` shows the summation.)
