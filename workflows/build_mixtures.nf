@@ -1,0 +1,178 @@
+#!/usr/bin/env nextflow
+
+/*
+ * Replicate metagenomes whose human component has a tail (modules/mixtures.nf). main.nf runs this
+ * instead of the pipeline when --build_mixtures is given. The human component is the donors of
+ * --input, each drawn to --mixture_human_bases and cleaned of the EBV, fungi and Mycoplasma of
+ * --refs; the microbial background is Zymo (real) plus FDA-ARGOS bacteria and RefSeq viruses
+ * (simulated), kept as separate truth labels so the real and simulated halves can be compared.
+ *
+ * Each replicate gets --mixture_samples_per_replicate donors, used once across all replicates and
+ * dealt so that every replicate holds a spread of chemistries. Outputs go to <outdir>/mixtures:
+ * one FASTQ, one read2truth.tsv and one composition.tsv per replicate, and mixtures.csv, which is
+ * a samplesheet the pipeline can then be pointed at with --input.
+ *
+ * A donor's cleaned component is kept in <store_dir>/mixtures/human and is looked for BEFORE
+ * anything is staged, so a donor already drawn costs nothing on a later run -- it is not merely a
+ * skipped task, it is a donor whose BAM is never fetched. That matters because --eager_cleanup
+ * removes the work directories of finished samples, so a previous pipeline run's converted reads
+ * are usually gone.
+ *
+ *   nextflow run main.nf -profile conda --build_mixtures --input manifests/human_nanopore.csv \
+ *     --store_dir $PWD/store_dir --outdir mixtures_out
+ */
+
+include { bam_to_fastq; resolve_path; input_rows } from '../modules/utils'
+include { download as download_mixture_source; url_name; is_url; recorded_md5 } from '../modules/fetch'
+include { subsample_component; map_to_reference; drop_contaminants; mix_replicate } from '../modules/mixtures'
+include { deal_into_replicates; replicate_name; human_component_key; human_component_file } from '../modules/mixtures'
+
+// Which chemistry each donor was sequenced with, so the deal can spread them. Taken from
+// --mixture_donor_metadata (a CSV with sample_id and basecaller columns, e.g. the HPRC manifest).
+// Without it every donor is "unknown", the deal is still round robin, and the chemistries land
+// wherever the manifest order puts them -- so the figures can still be made, but a replicate may
+// hold three donors of one chemistry.
+def donor_chemistry() {
+    if (!params.mixture_donor_metadata)
+        return [:]
+    def source = file(resolve_path(params.mixture_donor_metadata.toString()))
+    if (!source.exists()) {
+        log.warn "mixtures: --mixture_donor_metadata ${source} not found; the deal cannot spread " +
+                 "the chemistries and a replicate may hold three donors of one"
+        return [:]
+    }
+    def rows = source.splitCsv(header: true)
+    if (!rows || !rows[0].containsKey('sample_id')) {
+        log.warn "mixtures: ${source} has no sample_id column; chemistries will not be spread"
+        return [:]
+    }
+    return rows.collectEntries{ row ->
+        def parts = ['instrument', 'basecaller', 'basecaller_version']
+            .findAll{ column -> row.containsKey(column) }
+            .collect{ column -> row[column] }
+            .findAll{ value -> value }
+        [(row.sample_id): parts ? parts.join('_') : 'unknown']
+    }
+}
+
+// A microbial read set: downloaded once into <store_dir>/mixtures_sources if it is a URL, used as
+// it is if it is a path. Downloading once matters -- the bacterial set is 12 GB, and staging it
+// per replicate would fetch it --mixture_replicates times.
+workflow mixture_source {
+    take:
+    label
+    source
+
+    main:
+    def text = source.toString()
+    if (is_url(text)) {
+        def name = url_name(text)
+        download_mixture_source(channel.of([label, "mixture_sources", text, recorded_md5(name), name]))
+        out = download_mixture_source.out
+    } else {
+        out = channel.of([label, file(resolve_path(text), type: "file", checkIfExists: true)])
+    }
+
+    emit:
+    out
+}
+
+workflow build_mixtures {
+    main:
+    if (!params.input)
+        error "Give the donors with --input: the samplesheet whose reads become the human " +
+              "component (sample_id, then bam or fastq_1)."
+
+    def replicates = params.mixture_replicates as int
+    def per_replicate = params.mixture_samples_per_replicate as int
+    def seed = params.mixture_seed as int
+
+    // --- which donor goes in which replicate ---------------------------------------------------
+    def rows = input_rows()
+    def chemistry = donor_chemistry()
+    def assignment = deal_into_replicates(
+        rows.collect{ row -> [id: row.id, chemistry: chemistry[row.id] ?: 'unknown'] },
+        per_replicate, replicates, seed)
+    def dealt = rows.findAll{ row -> assignment.containsKey(row.id) }
+
+    // --- the donors whose component is already built -------------------------------------------
+    def built = dealt.findAll{ row -> human_component_file(row.id).exists() }
+    def to_build = dealt.findAll{ row -> !human_component_file(row.id).exists() }
+    log.info "mixtures: ${dealt.size()} donors over ${replicates} replicates; " +
+             "${built.size()} component(s) already in ${params.store_dir}/mixtures/human, " +
+             "${to_build.size()} to build"
+
+    def ready = channel.fromList(built.collect{ row ->
+        [replicate_name(assignment[row.id] + 1), 'human', human_component_key(row.id),
+         human_component_file(row.id)] })
+
+    // --- the ones that have to be built: stage, draw, then take out what is not human -----------
+    def is_bam = to_build.collectEntries{ row -> [row.id, row.bam != null] }
+    def paired = to_build.collectEntries{ row -> [row.id, row.paired] }
+    channel.fromList(to_build.collect{ row ->
+            [row.id, row.bam ? file(row.bam, type: "file", checkIfExists: true)
+                             : file(resolve_path(row.fastq_1.toString()), type: "file", checkIfExists: true)] })
+        .branch{ id, _reads ->
+            bam: is_bam[id]
+            fastq: true
+        }
+        .set{ staged }
+
+    def cram_ref = params.cram_ref ? file(resolve_path(params.cram_ref), type: "file", checkIfExists: true)
+                                   : file("${projectDir}/assets/NO_FILE", checkIfExists: true)
+    bam_to_fastq(staged.bam.map{ id, bam -> [id, bam, paired[id]] }, cram_ref)
+
+    def human_jobs = bam_to_fastq.out.fastq.mix(staged.fastq).map{ id, reads ->
+        [replicate_name(assignment[id] + 1), 'human', human_component_key(id), reads,
+         params.mixture_human_bases, seed + id.hashCode()] }
+
+    // --- the microbial background --------------------------------------------------------------
+    def sources = mixture_source('zymo', params.mixture_zymo_reads)
+        .mix(mixture_source('argos', params.mixture_argos_reads))
+        .mix(mixture_source('virus', params.mixture_virus_reads))
+
+    def targets = [zymo: params.mixture_zymo_bases, argos: params.mixture_argos_bases,
+                   virus: params.mixture_virus_bases]
+    def microbial_jobs = sources.combine(channel.fromList((1..replicates).toList()))
+        .map{ label, reads, r ->
+            def replicate = replicate_name(r)
+            def target = targets[label]
+            [replicate, label, "${label}.${replicate}.${target}", reads, target,
+             seed + r * 1000 + label.hashCode()]
+        }
+
+    // one call: a process may be invoked only once in a DSL2 workflow
+    def drawn = subsample_component(human_jobs.mix(microbial_jobs))
+    drawn.reads.branch{ _replicate, label, _key, _reads ->
+            human_part: label == 'human'
+            microbial_part: true
+        }
+        .set{ split }
+
+    def refs = file(resolve_path(params.refs), type: "file", checkIfExists: true)
+    def ref_bed = file(resolve_path(params.ref_bed), type: "file", checkIfExists: true)
+    def cleaned = drop_contaminants(map_to_reference(split.human_part, refs), ref_bed)
+
+    // --- mix ------------------------------------------------------------------------------------
+    def parts = ready.mix(cleaned.reads).mix(split.microbial_part)
+        .map{ replicate, label, _key, reads -> [replicate, label, reads] }
+        .groupTuple()
+        .map{ replicate, labels, reads ->
+            def specs = [labels, reads].transpose().collect{ pair -> "${pair[0]}:parts/${pair[1].name}" }
+            [replicate, specs, reads]
+        }
+
+    def mixed = mix_replicate(parts)
+
+    // a samplesheet the pipeline can be pointed straight at, naming the published copies
+    mixed.mixture
+        .map{ replicate, fastq, truth ->
+            "${replicate},${params.outdir}/mixtures/${fastq.name},,,false,true," +
+            "${params.outdir}/mixtures/${truth.name}\n" }
+        .collectFile(name: 'mixtures.csv', storeDir: "${params.outdir}/mixtures", sort: true,
+                     seed: "id,fastq_1,fastq_2,bam,paired,shuffle,truth\n")
+
+    emit:
+    mixture = mixed.mixture
+    composition = mixed.composition
+}

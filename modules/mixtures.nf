@@ -1,24 +1,21 @@
-// Build replicate metagenomes whose human component has a tail.
+// The steps that build a replicate metagenome. workflows/build_mixtures.nf wires them together.
 //
 // Hall's artificial dataset leaks no human reads through Charon, so sweeping a threshold over it
-// measures a handful of reads near a boundary rather than a rate. The reason is in the data: its
-// human component is real, but it is R10.4 only and everything under 500 bp was removed before
-// release. Our own HPRC analysis puts the leaks in exactly those two populations -- R9 chemistry,
-// and reads between 140 and 500 bp.
+// measures a handful of reads near a boundary rather than a rate. Its human component is real, but
+// it is R10.4 only and everything under 500 bp was removed before release -- and our own HPRC
+// analysis puts the leaks in exactly those two populations: R9 chemistry, and reads between 140
+// and 500 bp.
 //
 // So the human component here is real HPRC reads across all three chemistries, filtered at Q7/140
-// rather than 500 bp, mixed into a microbial background about half real (Zymo) and half simulated
-// (FDA-ARGOS bacteria, RefSeq viruses). Truth is by construction: a read's label is the component
-// it was drawn from. The truth table is written in Hall's read2truth format, so
-// analysis/score_hall_truth.py scores these datasets unchanged.
+// rather than 500 bp, against a background about half real (Zymo) and half simulated (FDA-ARGOS
+// bacteria, RefSeq viruses). Truth is by construction -- a read's label is the component it was
+// drawn from -- and is written in Hall's read2truth format, so analysis/score_hall_truth.py scores
+// the result unchanged. The microbial labels stay separate rather than collapsing to "microbial",
+// so the real and simulated halves can be compared against each other.
 //
-// Each replicate takes --mixture_samples_per_replicate different donors, drawn without replacement
-// across replicates, so the replicates differ by individual as well as by draw. That is a stronger
-// kind of replication than resampling one pool, and it means the spread between replicates
-// includes between-donor variation -- which is what we want to quote, and should be said.
-//
-// Zymo and the simulated sets keep separate truth labels rather than collapsing to "microbial",
-// so the real and simulated halves of the background can be compared against each other.
+// Every draw is keyed by what identifies it rather than by which replicate it lands in, and kept
+// under <store_dir>/mixtures. A donor's component therefore survives changing the number of
+// replicates, and survives eager cleanup, which removes the work directories of finished samples.
 
 // Draw a target number of usable bases. Filtering happens during the draw, not after: a human
 // sample carries a short low-quality tail that a simulated microbial set does not, so drawing
@@ -27,15 +24,16 @@
 process subsample_component {
     label "process_single"
     label "process_long"
-    tag "${name} -> ${target}"
+    tag "${key}"
     container 'community.wave.seqera.io/library/simplesam_numpy_pandas_pip_taxoniq:3af1649bdaf86fca'
+    storeDir "${params.store_dir}/mixtures/draws"
 
     input:
-    tuple val(key), val(name), path(reads, stageAs: "in/*"), val(target), val(seed)
+    tuple val(replicate), val(label), val(key), path(reads, stageAs: "in/*"), val(target), val(seed)
 
     output:
-    tuple val(key), val(name), path("${name}.sub.fq.gz"), emit: reads
-    path "${name}.sub.json", emit: stats
+    tuple val(replicate), val(label), val(key), path("${key}.sub.fq.gz"), emit: reads
+    path "${key}.sub.json", emit: stats
 
     script:
     """
@@ -44,15 +42,15 @@ process subsample_component {
       --seed ${seed} \\
       --min_quality ${params.mixture_min_quality} \\
       --min_length ${params.mixture_min_length} \\
-      --stats '${name}.sub.json' \\
-      -o '${name}.sub.fq.gz' \\
+      --stats '${key}.sub.json' \\
+      -o '${key}.sub.fq.gz' \\
       ${reads}
     """
 
     stub:
     """
-    echo -n | gzip > '${name}.sub.fq.gz'
-    echo '{"stub": true}' > '${name}.sub.json'
+    echo -n | gzip > '${key}.sub.fq.gz'
+    echo '{"stub": true}' > '${key}.sub.json'
     """
 }
 
@@ -61,61 +59,64 @@ process subsample_component {
 process map_to_reference {
     label "process_medium"
     label "process_long"
-    tag "${name}"
+    tag "${key}"
     container "community.wave.seqera.io/library/minimap2:2.28--78db3d0b6e5cb797"
 
     input:
-    tuple val(key), val(name), path(reads)
+    tuple val(replicate), val(label), val(key), path(reads)
     path refs
 
     output:
-    tuple val(key), val(name), path(reads), path("${name}.refs.sam.gz")
+    tuple val(replicate), val(label), val(key), path(reads), path("${key}.refs.sam.gz")
 
     script:
     """
     minimap2 -ax map-ont --secondary=no --sam-hit-only -t ${task.cpus} ${refs} ${reads} \\
-      | gzip > '${name}.refs.sam.gz'
+      | gzip > '${key}.refs.sam.gz'
     """
 
     stub:
     """
-    echo -n | gzip > '${name}.refs.sam.gz'
+    echo -n | gzip > '${key}.refs.sam.gz'
     """
 }
 
+// Kept in <store_dir>/mixtures/human: this is the expensive artefact, since producing it means
+// fetching and converting the donor's BAM. workflows/build_mixtures.nf looks for it before it
+// stages anything, so a donor already drawn costs nothing on a later run.
 process drop_contaminants {
     label "process_single"
     label "process_long"
-    tag "${name}"
+    tag "${key}"
     container 'community.wave.seqera.io/library/simplesam_numpy_pandas_pip_taxoniq:3af1649bdaf86fca'
-    publishDir "${params.outdir}/mixtures/components", mode: 'copy', pattern: "*.json"
+    storeDir "${params.store_dir}/mixtures/human"
 
     input:
-    tuple val(key), val(name), path(reads), path(sam)
+    tuple val(replicate), val(label), val(key), path(reads), path(sam)
     path ref_bed
 
     output:
-    tuple val(key), val(name), path("${name}.clean.fq.gz"), emit: reads
-    path "${name}.contaminants.json", emit: stats
+    tuple val(replicate), val(label), val(key), path("${key}.clean.fq.gz"), emit: reads
+    path "${key}.contaminants.json", emit: stats
 
     script:
     """
     drop_contaminants.py \\
       --sam '${sam}' \\
       --ref_bed '${ref_bed}' \\
-      --stats '${name}.contaminants.json' \\
-      -o '${name}.clean.fq.gz' \\
+      --stats '${key}.contaminants.json' \\
+      -o '${key}.clean.fq.gz' \\
       ${reads}
     """
 
     stub:
     """
-    echo -n | gzip > '${name}.clean.fq.gz'
-    echo '{"stub": true}' > '${name}.contaminants.json'
+    echo -n | gzip > '${key}.clean.fq.gz'
+    echo '{"stub": true}' > '${key}.contaminants.json'
     """
 }
 
-// One replicate: the human components and the microbial ones, with a truth table and the
+// One replicate: its human components and its microbial ones, with a truth table and the
 // composition as it actually came out rather than as the recipe asked for.
 process mix_replicate {
     label "process_single"
@@ -152,10 +153,6 @@ process mix_replicate {
     """
 }
 
-// Deal the donors into replicates, keeping the chemistries spread evenly rather than letting one
-// replicate fill up with R9 2021. Each donor is used once, so replicates differ by individual as
-// well as by draw -- which means the spread between replicates carries between-donor variation,
-// and that is what should be quoted. Deterministic: the same manifest gives the same deal.
 def deal_into_replicates(List samples, int per_replicate, int replicates, int seed) {
     // The slots are laid out round robin -- rep1, rep2, ... rep10, rep1, rep2, ... -- and the
     // donors are laid against them in one run across all the chemistries. That is what spreads
@@ -185,82 +182,13 @@ def replicate_name(int index) {
     return String.format('rep%02d', index)
 }
 
-workflow build_mixtures {
-    take:
-    human          // [id, fastq, chemistry]
-    zymo           // path or url
-    argos          // path or url
-    virus          // path or url
-    refs           // path
-    ref_bed        // path
+// What a donor's finished human component is called, and where it is kept. The name carries the
+// donor and the size of the draw but NOT the replicate, so changing --mixture_replicates reuses
+// it rather than drawing again.
+def human_component_key(String donor) {
+    return "human.${donor}.${params.mixture_human_bases}"
+}
 
-    main:
-    def replicates = params.mixture_replicates as int
-    def per_replicate = params.mixture_samples_per_replicate as int
-    def seed = params.mixture_seed as int
-
-    // --- which donors go in which replicate ----------------------------------------------------
-    def human_jobs = human
-        .map{ id, fastq, chemistry -> [id: id, fastq: fastq, chemistry: chemistry ?: "unknown"] }
-        .toSortedList{ a, b -> a.id <=> b.id }
-        .map{ samples -> [samples, deal_into_replicates(samples, per_replicate, replicates, seed)] }
-        .flatMap{ samples, assignment ->
-            samples.findAll{ sample -> assignment.containsKey(sample.id) }.collect{ sample ->
-                def replicate = replicate_name(assignment[sample.id] + 1)
-                [replicate, "${replicate}.human.${sample.id}", sample.fastq,
-                 params.mixture_human_bases, seed + sample.id.hashCode()]
-            }
-        }
-
-    // --- one draw of each microbial set per replicate -------------------------------------------
-    def recipe = [["zymo", zymo, params.mixture_zymo_bases],
-                  ["argos", argos, params.mixture_argos_bases],
-                  ["virus", virus, params.mixture_virus_bases]]
-
-    def microbial_jobs = channel.fromList((1..replicates).toList()).flatMap{ r ->
-        def replicate = replicate_name(r)
-        recipe.collect{ entry ->
-            def (label, path, target) = entry
-            [replicate, "${replicate}.${label}", file(path), target,
-             seed + r * 1000 + label.hashCode()]
-        }
-    }
-
-    // one call, because a process may be invoked only once in a DSL2 workflow
-    def drawn = subsample_component(human_jobs.mix(microbial_jobs))
-    def split = drawn.reads.branch{ _key, name, _reads ->
-        human_part: name.contains('.human.')
-        microbial_part: true
-    }
-
-    // only the human component needs the contaminants taken out
-    def human_clean = drop_contaminants(
-        map_to_reference(split.human_part, refs), ref_bed)
-
-    // --- mix -----------------------------------------------------------------------------------
-    // a read's truth label is its component name with the replicate and donor stripped:
-    // rep01.human.HG00438 -> human, rep01.zymo -> zymo
-    def parts = human_clean.reads.mix(split.microbial_part)
-        .map{ replicate, name, reads -> [replicate, name.tokenize('.')[1], reads] }
-        .groupTuple()
-        .map{ replicate, labels, reads ->
-            def specs = [labels, reads].transpose().collect{ pair ->
-                "${pair[0]}:parts/${pair[1].name}"
-            }
-            [replicate, specs, reads]
-        }
-
-    def mixed = mix_replicate(parts)
-
-    // a manifest the evaluation pipeline can be pointed straight at, naming the published copies
-    mixed.mixture
-        .map{ replicate, fastq, truth ->
-            "${replicate},${params.outdir}/mixtures/${fastq.name},,,false,true," +
-            "${params.outdir}/mixtures/${truth.name}\n" }
-        .collectFile(name: 'mixtures.csv', storeDir: "${params.outdir}/mixtures", sort: true,
-                     seed: "id,fastq_1,fastq_2,bam,paired,shuffle,truth\n")
-
-    emit:
-    mixture = mixed.mixture
-    composition = mixed.composition
+def human_component_file(String donor) {
+    return file("${params.store_dir}/mixtures/human/${human_component_key(donor)}.clean.fq.gz")
 }
