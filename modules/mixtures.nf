@@ -21,12 +21,15 @@
 // sample carries a short low-quality tail that a simulated microbial set does not, so drawing
 // 1 Gbp from each and filtering afterwards would leave the human component the smaller one and
 // the mixture would not be 50/50.
+// A stub run keeps its placeholders apart from the real store. storeDir cannot tell a stub output
+// from a real one, so a -stub run against the real store fills it with empty files and the next
+// real run finds every component already built and "completes" in seconds on them.
 process subsample_component {
     label "process_single"
     label "process_long"
     tag "${key}"
     container 'community.wave.seqera.io/library/simplesam_numpy_pandas_pip_taxoniq:3af1649bdaf86fca'
-    storeDir "${params.store_dir}/mixtures/draws"
+    storeDir { "${params.store_dir}/mixtures${workflow.stubRun ? '/stub' : ''}/draws" }
 
     input:
     tuple val(replicate), val(label), val(key), path(reads, stageAs: "in/*"), val(target), val(seed)
@@ -89,7 +92,7 @@ process drop_contaminants {
     label "process_long"
     tag "${key}"
     container 'community.wave.seqera.io/library/simplesam_numpy_pandas_pip_taxoniq:3af1649bdaf86fca'
-    storeDir "${params.store_dir}/mixtures/human"
+    storeDir { "${params.store_dir}/mixtures${workflow.stubRun ? '/stub' : ''}/human" }
 
     input:
     tuple val(replicate), val(label), val(key), path(reads), path(sam)
@@ -190,5 +193,8 @@ def human_component_key(String donor) {
 }
 
 def human_component_file(String donor) {
-    return file("${params.store_dir}/mixtures/human/${human_component_key(donor)}.clean.fq.gz")
+    // the same stub-aware root the processes store into, so a stub run neither sees a real run's
+    // components nor claims to reuse them
+    def root = "${params.store_dir}/mixtures${workflow.stubRun ? '/stub' : ''}"
+    return file("${root}/human/${human_component_key(donor)}.clean.fq.gz")
 }

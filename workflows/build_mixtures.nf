@@ -78,7 +78,8 @@ workflow mixture_sources {
               "--mixture_virus_reads (a URL, downloaded once, or a path)."
     download_mixture_source(channel.fromList(urls.collect{ row ->
         def name = url_name(row[1].toString())
-        [row[0], "mixture_sources", row[1].toString(), recorded_md5(name), name] }))
+        [row[0], workflow.stubRun ? "mixture_sources/stub" : "mixture_sources",
+         row[1].toString(), recorded_md5(name), name] }))
     out = download_mixture_source.out.mix(channel.fromList(local.collect{ row ->
         [row[0], file(resolve_path(row[1].toString()), type: "file", checkIfExists: true)] }))
 
