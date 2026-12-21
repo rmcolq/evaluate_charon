@@ -54,6 +54,43 @@ def input_reads(outdir, sample, min_q, min_len):
     return total
 
 
+def write_markdown(T, a):
+    """The panel b table as markdown, so the numbers can be read without the figure."""
+    head = ["sample", "group", "reads in"]
+    for m in a.methods:
+        head += [f"{m} released", f"{m} possible"]
+    lines = ["| " + " | ".join(head) + " |",
+             "|" + "|".join(["---"] * len(head)) + "|"]
+    totals = {m: [0, 0, 0] for m in a.methods}
+    total_in = 0
+    for smp in T["sample"].drop_duplicates():
+        sub = T[T["sample"] == smp]
+        n_in = int(sub.input_reads.iloc[0])
+        total_in += n_in
+        row = [smp, str(sub.group.iloc[0]), f"{n_in:,}"]
+        for m in a.methods:
+            r = sub[sub.method == m]
+            if not len(r):
+                row += ["-", "-"]
+                continue
+            rel, ph, ch = (int(r.released.iloc[0]), int(r.possible_human.iloc[0]),
+                           int(r.confirmed_human.iloc[0]))
+            row += [f"{rel:,}", f"{ph:,}" + (f" [{ch:,}]" if ch else "")]
+            totals[m][0] += rel; totals[m][1] += ph; totals[m][2] += ch
+        lines.append("| " + " | ".join(row) + " |")
+    row = ["**all**", "", f"**{total_in:,}**"]
+    for m in a.methods:
+        rel, ph, ch = totals[m]
+        row += [f"**{rel:,}**", f"**{ph:,}**" + (f" **[{ch:,}]**" if ch else "")]
+    lines.append("| " + " | ".join(row) + " |")
+    note = (f"\nCounts at Q{a.min_q:g} / {a.min_length} bp. "
+            "possible = strong_human + weak_human + cannot_exclude; "
+            "[confirmed] = strong_human only.\n")
+    with open(a.markdown, "w") as fh:
+        fh.write("\n".join(lines) + "\n" + note)
+    print(f"wrote {a.markdown}")
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--outdir", required=True)
@@ -64,6 +101,7 @@ def main():
     p.add_argument("--min_length", type=int, default=140)
     p.add_argument("-o", "--out", default="figure1_headline.png")
     p.add_argument("--table")
+    p.add_argument("--markdown", help="the same table as markdown, to paste into the paper")
     a = p.parse_args()
 
     groups = chemistry_groups(a.manifest)
@@ -93,54 +131,78 @@ def main():
     if a.table:
         T.to_csv(a.table, sep="\t", index=False)
         print(f"wrote {a.table}  ({len(T)} rows)")
+    if a.markdown:
+        write_markdown(T, a)
 
-    fig = plt.figure(figsize=(13.4, 9.2))
-    gs = fig.add_gridspec(2, 2, height_ratios=[1.25, 1], width_ratios=[1.5, 1], hspace=.78, wspace=.26)
+    fig = plt.figure(figsize=(13.4, 8.4))
+    gs = fig.add_gridspec(2, 2, height_ratios=[1.25, 1], width_ratios=[1.5, 1], hspace=.42, wspace=.26)
 
-    # ---- b: per-sample counts, confirmed nested inside possible -------
+    # ---- b: per-sample counts, as a table ----------------------------
+    # Bars were unreadable here. The counts span four orders of magnitude, which forces a log
+    # axis, and a log axis is exactly where a reader cannot tell 3 from 5 -- yet the whole claim
+    # of this result is that one column holds single digits where another holds thousands. The
+    # numbers have to be legible as numbers.
     ax = fig.add_subplot(gs[0, :])
-    FLOOR = 0.4
-    xs = np.arange(len(flat))
-    width = .84 / len(a.methods)
+    ax.axis("off")
 
-    def light(hexcol, f=.55):
-        c = np.array([int(hexcol[i:i + 2], 16) for i in (1, 3, 5)]) / 255
-        return tuple(1 - (1 - c) * f)
+    def cell(row):
+        """possible human, with confirmed in brackets when any was confirmed."""
+        if not len(row):
+            return "-"
+        ph = int(row.possible_human.iloc[0])
+        ch = int(row.confirmed_human.iloc[0])
+        return f"{ph:,}" + (f" [{ch:,}]" if ch else "")
 
-    for j, m in enumerate(a.methods):
-        off = (j - (len(a.methods) - 1) / 2) * width
-        base = COL.get(m, "#777777")
-        ph, ch = [], []
-        for _, smp in flat:
-            r = T[(T["sample"] == smp) & (T.method == m)]
-            ph.append(max(float(r.possible_human.iloc[0]), FLOOR) if len(r) else FLOOR)
-            ch.append(max(float(r.confirmed_human.iloc[0]), FLOOR) if len(r) else FLOOR)
-        # same baseline, drawn one over the other: on a log axis a true stack would put the
-        # lighter segment's height at a position that means nothing
-        ax.bar(xs + off, np.array(ph) - FLOOR, bottom=FLOOR, width=width * .92,
-               color=light(base), edgecolor="none",
-               label=f"{m} — possible human" if True else None, zorder=2)
-        ax.bar(xs + off, np.array(ch) - FLOOR, bottom=FLOOR, width=width * .92,
-               color=base, edgecolor="none",
-               label=f"{m} — confirmed human", zorder=3)
-    ax.set_yscale("log")
-    ax.set_xticks(xs)
-    ax.set_xticklabels([smp for _, smp in flat], rotation=38, ha="right", fontsize=8.5)
-    ax.set_ylabel(f"reads released (Q{a.min_q:g})")
-    ax.set_title("b   What each method releases, per sample", fontsize=11, loc="left")
-    i = 0
-    for g in order:
-        n = len(by_group[g])
-        if order.index(g) % 2:
-            ax.axvspan(i - .5, i + n - .5, color="#f4f4f4", zorder=0)
-        ax.annotate(g, (i + n / 2 - .5, ax.get_ylim()[1]), fontsize=9, color="#444",
-                    ha="center", va="top", xytext=(0, -4), textcoords="offset points")
-        i += n
-    ax.axhline(FLOOR, color="#bbb", lw=.8, ls=":")
-    ax.annotate("released none", (len(flat) - .4, FLOOR * 1.1), fontsize=7, color="#888", ha="right")
-    ax.legend(frameon=False, fontsize=7.4, ncol=4, loc="upper left",
-              bbox_to_anchor=(.0, -.30), handletextpad=.5, columnspacing=1.6)
-    ax.grid(alpha=.2, lw=.5, axis="y"); ax.spines[["top", "right"]].set_visible(False)
+    # deacon_sensitive is too wide for a column and spills over its neighbours
+    short = {"deacon_sensitive": "deacon_sens"}
+    head = ["sample", "group", "reads in"]
+    for m in a.methods:
+        head += [f"{short.get(m, m)}\nreleased", f"{short.get(m, m)}\npossible"]
+
+    body, totals = [], {m: [0, 0, 0] for m in a.methods}
+    total_in = 0
+    for g, smp in flat:
+        rows = {m: T[(T["sample"] == smp) & (T.method == m)] for m in a.methods}
+        any_row = next((r for r in rows.values() if len(r)), None)
+        n_in = int(any_row.input_reads.iloc[0]) if any_row is not None else 0
+        total_in += n_in
+        line = [smp, g, f"{n_in:,}"]
+        for m in a.methods:
+            r = rows[m]
+            line += [f"{int(r.released.iloc[0]):,}" if len(r) else "-", cell(r)]
+            if len(r):
+                totals[m][0] += int(r.released.iloc[0])
+                totals[m][1] += int(r.possible_human.iloc[0])
+                totals[m][2] += int(r.confirmed_human.iloc[0])
+        body.append(line)
+
+    total_line = ["all", f"n={len(flat)}", f"{total_in:,}"]
+    for m in a.methods:
+        rel, ph, ch = totals[m]
+        total_line += [f"{rel:,}", f"{ph:,}" + (f" [{ch:,}]" if ch else "")]
+    body.append(total_line)
+
+    widths = [.110, .080, .095] + [.075, .104] * len(a.methods)
+    tab = ax.table(cellText=body, colLabels=head, cellLoc="right",
+                   colWidths=widths, bbox=[0, 0, 1, 1])
+    tab.auto_set_font_size(False); tab.set_fontsize(8.0)
+    for (r, c), cl in tab.get_celld().items():
+        cl.set_edgecolor("#e3e3e3"); cl.set_linewidth(.6)
+        if c <= 1:
+            cl.set_text_props(ha="left")
+        if r == 0:
+            cl.set_text_props(fontweight="bold", color="#333")
+            if c >= 3:
+                cl.set_text_props(color=COL.get(a.methods[(c - 3) // 2], "#333"),
+                                  fontweight="bold")
+        elif r == len(body):
+            cl.set_text_props(fontweight="bold")
+            cl.set_facecolor("#f4f4f4")
+        elif r % 2 == 0:
+            cl.set_facecolor("#fafafa")
+    ax.set_title(f"b   What each method releases, per sample (Q{a.min_q:g}, "
+                 f"{a.min_length} bp). Possible human, [confirmed human]",
+                 fontsize=11, loc="left")
 
     # ---- c: pooled rates, Wilson intervals --------------------------
     # A Wilson score interval is a 95% confidence interval for a rate, not a test: given k leaks
