@@ -51,7 +51,7 @@ def donor_total_bases() {
     if (!rows || !rows[0].containsKey('total_gbp'))
         return [:]
     return rows.findAll{ row -> row.sample_id && row.total_gbp }
-        .collectEntries{ row -> [row.sample_id, (row.total_gbp as BigDecimal) * 1_000_000_000 as long] }
+        .collectEntries{ row -> [row.sample_id, ((row.total_gbp as BigDecimal) * 1000000000).longValue()] }
 }
 
 def donor_chemistry() {

@@ -40,6 +40,7 @@ process subsample_component {
 
     script:
     """
+    cp ${reads} "reads.${reads.extension}"
     subsample_reads.py \\
       --target_bases '${target}' \\
       --seed ${seed} \\
@@ -47,7 +48,8 @@ process subsample_component {
       --min_length ${params.mixture_min_length} \\
       --stats '${key}.sub.json' \\
       -o '${key}.sub.fq.gz' \\
-      ${reads}
+      "reads.${reads.extension}"
+    rm "reads.${reads.extension}"
     """
 
     stub:

@@ -55,6 +55,7 @@ params {
     leak_min_aligned_prop: Float
     leak_min_mapq: Integer
     blast_bitscore_ratio: Float
+    mix_metagenomes: Boolean
 }
 
 // A FASTQ of the samplesheet. With --keep_downloads a URL is downloaded once into <store_dir>/downloads and kept,
