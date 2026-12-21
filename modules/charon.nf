@@ -1,5 +1,6 @@
 #!/usr/bin/env nextflow
-include { resolve_path; is_paired; reads_prefix; reads_glob; tool_version; minimap2_unclassified; alignment_table } from '../modules/utils'
+include { resolve_path; is_paired; reads_prefix; reads_glob; host_reduce; host_reduce_glob; host_reduce_stub;
+          tool_version; minimap2_unclassified; alignment_table } from '../modules/utils'
 
 // Charon fits its chunks and its model-fitting read cache to --max-memory, so that limit sets its results as well as
 // its memory. It stays at 80% of 1.5 times the index plus 12 GB (17 GB with the 7.1 GB nanopore index, 11 GB with the
@@ -60,11 +61,16 @@ process run_charon {
     output:
     tuple val(unique_id), val(name),
           path("${reads_glob(reads_prefix(unique_id, fastq), kept_category, fastq)}"),
-          path("${reads_glob(reads_prefix(unique_id, fastq), 'human', fastq)}"),
+          path("${host_reduce_glob(reads_prefix(unique_id, fastq), fastq)}"),
           path("${unique_id}_${name}.out"), emit: classified
     tuple val("${task.process}"), val('charon'), eval(tool_version('charon --version | sed "s/Charon version: //"')), topic: versions
 
     script:
+    // charon writes its own report, so only the sample of the host reads is kept (host_reduce); the glob covers
+    // both .fq.gz and .fastq.gz, as reads_glob does
+    def prefix = reads_prefix(unique_id, fastq)
+    def host_files = is_paired(fastq) ? ["${prefix}_human_1.f*q.gz", "${prefix}_human_2.f*q.gz"]
+                                      : ["${prefix}_human.f*q.gz"]
     """
     charon dehost ${fastq} \
       --db ${db} \
@@ -75,14 +81,16 @@ process run_charon {
       -t ${task.cpus} \
       --max-memory ${(charon_budget(db).toGiga() * 0.8) as int} \
       > ${unique_id}_${name}.out
+    ${host_reduce(prefix, host_files, false)}
     """
 
     stub:
     def prefix = reads_prefix(unique_id, fastq)
     def suffixes = is_paired(fastq) ? ["_1", "_2"] : [""]
-    def outs = [kept_category, "human"].collectMany{ category -> suffixes.collect{ s -> "${prefix}_${category}${s}.fq.gz" } }
+    def outs = suffixes.collect{ s -> "${prefix}_${kept_category}${s}.fq.gz" }
     """
     ${outs.collect{ out -> "printf '' | gzip > ${out}" }.join("\n    ")}
+    ${host_reduce_stub(prefix, fastq, false)}
     touch ${unique_id}_${name}.out
     """
 }
