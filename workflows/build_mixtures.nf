@@ -30,7 +30,8 @@
 include { bam_to_fastq; resolve_path; input_rows } from '../modules/utils'
 include { download as download_mixture_source; url_name; is_url; recorded_md5;
           warn_unrecorded } from '../modules/fetch'
-include { subsample_component; map_to_reference; drop_contaminants; mix_replicate } from '../modules/mixtures'
+include { subsample_component; stream_donor_draw; streamable_url; map_to_reference;
+          drop_contaminants; mix_replicate } from '../modules/mixtures'
 include { deal_into_replicates; replicate_name; human_component_key; human_component_file } from '../modules/mixtures'
 
 // Which chemistry each donor was sequenced with, so the deal can spread them. Taken from
@@ -38,6 +39,21 @@ include { deal_into_replicates; replicate_name; human_component_key; human_compo
 // Without it every donor is "unknown", the deal is still round robin, and the chemistries land
 // wherever the manifest order puts them -- so the figures can still be made, but a replicate may
 // hold three donors of one chemistry.
+// The donor's total bases, from the manifest's total_gbp. A stream cannot be counted before it is
+// drawn from, so a donor without this falls back to staging.
+def donor_total_bases() {
+    if (!params.mixture_donor_metadata)
+        return [:]
+    def source = file(resolve_path(params.mixture_donor_metadata.toString()))
+    if (!source.exists())
+        return [:]
+    def rows = source.splitCsv(header: true)
+    if (!rows || !rows[0].containsKey('total_gbp'))
+        return [:]
+    return rows.findAll{ row -> row.sample_id && row.total_gbp }
+        .collectEntries{ row -> [row.sample_id, (row.total_gbp as BigDecimal) * 1_000_000_000 as long] }
+}
+
 def donor_chemistry() {
     if (!params.mixture_donor_metadata)
         return [:]
@@ -149,14 +165,32 @@ workflow build_mixtures {
         [replicate_name(assignment[row.id] + 1), 'human', human_component_key(row.id),
          human_component_file(row.id)] })
 
-    // --- the ones that have to be built: stage, draw, then take out what is not human -----------
-    def is_bam = to_build.collectEntries{ row -> [row.id, row.bam != null] }
-    def paired = to_build.collectEntries{ row -> [row.id, row.paired] }
+    // --- the ones that have to be built -------------------------------------------------------
     def no_reads = to_build.findAll{ row -> !row.bam && !row.fastq_1 }
     if (no_reads)
         error "No reads for ${no_reads.size()} donor(s) of --input, e.g. ${no_reads[0].id}: " +
               "each needs a bam or a fastq_1."
-    channel.fromList(to_build.collect{ row -> [row.id, donor_reads(row)] })
+
+    // A donor whose reads are a BAM and whose total bases are known is streamed: samtools reads
+    // the BAM over https and the draw is taken from the pipe, so neither the BAM nor the FASTQ it
+    // unpacks to is ever written. Staging them instead costs ~26 GB of disk per donor to keep
+    // 1 Gbp. Anything else -- a FASTQ donor, or a BAM with no total_gbp in the metadata -- still
+    // goes the staged way, because a stream cannot be counted before it is drawn from.
+    def totals = donor_total_bases()
+    def streamed = to_build.findAll{ row -> row.bam && totals[row.id] }
+    def staged_rows = to_build.findAll{ row -> !(row.bam && totals[row.id]) }
+    if (staged_rows && totals)
+        log.info "mixtures: ${streamed.size()} donor(s) streamed, ${staged_rows.size()} staged " +
+                 "(no total_gbp, or reads given as fastq)"
+
+    stream_donor_draw(channel.fromList(streamed.collect{ row ->
+        [replicate_name(assignment[row.id] + 1), 'human', human_component_key(row.id),
+         streamable_url(row.bam.toString()), totals[row.id], params.mixture_human_bases,
+         seed + row.id.hashCode()] }))
+
+    def is_bam = staged_rows.collectEntries{ row -> [row.id, row.bam != null] }
+    def paired = staged_rows.collectEntries{ row -> [row.id, row.paired] }
+    channel.fromList(staged_rows.collect{ row -> [row.id, donor_reads(row)] })
         .branch{ id, _reads ->
             bam: is_bam[id]
             fastq: true
@@ -184,7 +218,7 @@ workflow build_mixtures {
 
     // one call: a process may be invoked only once in a DSL2 workflow
     def drawn = subsample_component(human_jobs.mix(microbial_jobs))
-    drawn.reads.branch{ _replicate, label, _key, _reads ->
+    drawn.reads.mix(stream_donor_draw.out.reads).branch{ _replicate, label, _key, _reads ->
             human_part: label == 'human'
             microbial_part: true
         }

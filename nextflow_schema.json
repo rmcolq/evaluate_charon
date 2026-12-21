@@ -475,61 +475,80 @@
             "properties": {
                 "mix_metagenomes": {
                     "type": "boolean",
+                    "default": false,
                     "description": "Build the mixtures instead of running the pipeline. Donors come from --input; the result is <outdir>/mixtures, including mixtures.csv to use as a later --input."
                 },
                 "mixture_donor_metadata": {
                     "type": "string",
+                    "default": "manifests/human_nanopore.csv",
                     "description": "CSV with sample_id and instrument/basecaller columns, so the deal spreads the chemistries over the replicates. Without it a replicate may hold three donors of one."
                 },
                 "mixture_replicates": {
                     "type": "integer",
+                    "default": 10,
                     "minimum": 1,
                     "description": "How many mixtures to build."
                 },
                 "mixture_samples_per_replicate": {
                     "type": "integer",
+                    "default": 3,
                     "minimum": 1,
                     "description": "Donors per mixture. Each donor is used once across all replicates, so replicates differ by individual as well as by draw, and the spread between them carries between-donor variation."
                 },
                 "mixture_human_bases": {
                     "type": "string",
+                    "default": "1G",
                     "description": "Bases drawn per donor, e.g. 1G. Three donors at 1G is 3 Gbp of human per replicate."
                 },
                 "mixture_zymo_bases": {
                     "type": "string",
+                    "default": "1.5G",
                     "description": "Bases drawn from Zymo per replicate."
                 },
                 "mixture_argos_bases": {
                     "type": "string",
+                    "default": "1G",
                     "description": "Bases drawn from the simulated bacteria."
                 },
                 "mixture_virus_bases": {
                     "type": "string",
+                    "default": "0.5G",
                     "description": "Bases drawn from the simulated viruses."
                 },
                 "mixture_min_quality": {
                     "type": "number",
+                    "default": 7,
                     "description": "Mean read quality below which a read is dropped DURING the draw, so a target means the same on a human sample (which has a short low-quality tail) and a simulated set (which has none)."
                 },
                 "mixture_min_length": {
                     "type": "integer",
+                    "default": 140,
                     "description": "Read length below which a read is dropped during the draw."
                 },
                 "mixture_seed": {
                     "type": "integer",
+                    "default": 1,
                     "description": "The same seed and manifest give the same deal and the same draws."
                 },
                 "mixture_zymo_reads": {
                     "type": "string",
+                    "default": "ftp:",
                     "description": "Real ONT R10.4 of the ZymoBIOMICS HMW standard. A URL is downloaded once into <store_dir>/mixture_sources; a path is used as it is."
                 },
                 "mixture_argos_reads": {
                     "type": "string",
+                    "default": "https:",
                     "description": "Simulated reads for the complete FDA-ARGOS bacterial genomes (PBSIM3, ~98% accuracy). Here for taxonomic breadth, not realism."
                 },
                 "mixture_virus_reads": {
                     "type": "string",
+                    "default": "https:",
                     "description": "Simulated reads for the complete RefSeq virus sequences (PBSIM3)."
+                },
+                "mixture_max_streams": {
+                    "type": "integer",
+                    "default": 4,
+                    "description": "Concurrent donor streams. Each is one long https connection reading a whole BAM."
                 }
             }
         }

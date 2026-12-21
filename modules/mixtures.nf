@@ -57,6 +57,58 @@ process subsample_component {
     """
 }
 
+// A donor's draw taken straight from the BAM, with neither the BAM nor its FASTQ landing on disk.
+//
+// The alternative, which this replaces, was to stage the BAM as a path input and convert it with
+// bam_to_fastq: that costs the BAM (16 GB for a typical HPRC donor, by the manifest's size_gb)
+// plus the whole FASTQ it unpacks to, in order to keep 1 Gbp. Thirty donors of that is what
+// filled a disk.
+//
+// The URL is a value, not a path, so Nextflow does not stage it, and samtools reads it over
+// https through libcurl. Streaming cannot be rewound, so the draw needs the donor's total bases
+// up front: the manifest's total_gbp. It is metadata rather than a measurement, so the draw lands
+// within a few percent of target; the stats file records what was actually taken.
+//
+// One long connection per donor, so a transient failure is retried rather than fatal.
+process stream_donor_draw {
+    label "process_single"
+    label "process_long"
+    tag "${key}"
+    container "community.wave.seqera.io/library/samtools_python_numpy:9f4a0e0d1f5e2a2c"
+    storeDir { "${params.store_dir}/mixtures${workflow.stubRun ? '/stub' : ''}/draws" }
+    maxForks params.mixture_max_streams
+    errorStrategy { task.attempt <= 3 ? 'retry' : 'terminate' }
+    maxRetries 3
+
+    input:
+    tuple val(replicate), val(label), val(key), val(url), val(total_bases), val(target), val(seed)
+
+    output:
+    tuple val(replicate), val(label), val(key), path("${key}.sub.fq.gz"), emit: reads
+    path "${key}.sub.json", emit: stats
+
+    script:
+    """
+    set -o pipefail
+    samtools view -u -F 0x900 '${url}' \\
+      | samtools fastq - \\
+      | subsample_reads.py - \\
+          --target_bases '${target}' \\
+          --total_bases '${total_bases}' \\
+          --seed ${seed} \\
+          --min_quality ${params.mixture_min_quality} \\
+          --min_length ${params.mixture_min_length} \\
+          --stats '${key}.sub.json' \\
+          -o '${key}.sub.fq.gz'
+    """
+
+    stub:
+    """
+    echo -n | gzip > '${key}.sub.fq.gz'
+    echo '{"stub": true}' > '${key}.sub.json'
+    """
+}
+
 // Where each human read sits in --refs, so the EBV of the cell lines (and the fungi and Mycoplasma
 // --refs carries) can be taken out of a component whose truth will be "human".
 process map_to_reference {
@@ -188,6 +240,13 @@ def replicate_name(int index) {
 // What a donor's finished human component is called, and where it is kept. The name carries the
 // donor and the size of the draw but NOT the replicate, so changing --mixture_replicates reuses
 // it rather than drawing again.
+// The https form of an s3:// object. The HPRC bucket is public, so reading it over https needs no
+// credentials at all, where s3:// would send htslib down the AWS credential chain.
+def streamable_url(String url) {
+    def m = (url =~ /^s3:\/\/([^\/]+)\/(.+)$/)
+    return m ? "https://${m[0][1]}.s3.amazonaws.com/${m[0][2]}" : url
+}
+
 def human_component_key(String donor) {
     return "human.${donor}.${params.mixture_human_bases}"
 }

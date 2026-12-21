@@ -40,6 +40,10 @@ def open_text(path):
     set as .zst and the viral set as .gz.
     """
     name = str(path)
+    if name == "-":
+        # a stream: whatever is piped in, already uncompressed. It can only be read once, so
+        # --total_bases is required alongside it (main() checks).
+        return sys.stdin, None
     if name.endswith(".zst"):
         command = ["zstd", "-dcq", name]
     elif name.endswith(".gz"):
@@ -103,12 +107,15 @@ def parse_size(value):
 def main():
     p = argparse.ArgumentParser(description=__doc__,
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("reads", nargs="+", help="fastq or fastq.gz")
+    p.add_argument("reads", nargs="+",
+                   help="fastq or fastq.gz, or - for uncompressed fastq on stdin")
     p.add_argument("--target_bases", required=True, help="e.g. 1G, 1.5G, 500M")
     p.add_argument("--seed", type=int, required=True, help="same seed and input, same draw")
     p.add_argument("-o", "--out", required=True, help="fastq.gz written")
     p.add_argument("--stats", help="json: target, total and realised bases and reads")
-    p.add_argument("--total_bases", help="skip the counting pass with a total already known")
+    p.add_argument("--total_bases",
+                   help="skip the counting pass with a total already known; required with -, "
+                        "which cannot be read twice")
     p.add_argument("--min_quality", type=float, default=0.0,
                    help="drop reads below this mean quality during the draw, so the target counts "
                         "only usable reads")
@@ -121,6 +128,11 @@ def main():
         return not (a.min_quality > 0 and mean_quality(qual) < a.min_quality)
 
     target = parse_size(a.target_bases)
+
+    if "-" in [str(r) for r in a.reads] and not a.total_bases:
+        raise SystemExit("reading from - is a single pass over a stream, so the total cannot be "
+                         "counted first: give --total_bases (for an HPRC donor, total_gbp from "
+                         "the manifest)")
 
     if a.total_bases:
         total = parse_size(a.total_bases)
