@@ -28,7 +28,8 @@
  */
 
 include { bam_to_fastq; resolve_path; input_rows } from '../modules/utils'
-include { download as download_mixture_source; url_name; is_url; recorded_md5 } from '../modules/fetch'
+include { download as download_mixture_source; url_name; is_url; recorded_md5;
+          warn_unrecorded } from '../modules/fetch'
 include { subsample_component; map_to_reference; drop_contaminants; mix_replicate } from '../modules/mixtures'
 include { deal_into_replicates; replicate_name; human_component_key; human_component_file } from '../modules/mixtures'
 
@@ -76,10 +77,16 @@ workflow mixture_sources {
     if (local.any{ row -> !row[1] })
         error "Give every microbial read set: --mixture_zymo_reads, --mixture_argos_reads and " +
               "--mixture_virus_reads (a URL, downloaded once, or a path)."
+    // none of these three publishes an md5, so without one recorded the download is not checked:
+    // a truncated transfer or a 404 body is stored under the right name and fails later, in
+    // subsample_component, as a gzip error that says nothing about where it came from
+    def subdir = workflow.stubRun ? "mixture_sources/stub" : "mixture_sources"
+    warn_unrecorded("mixtures", urls.collect{ row ->
+        def name = url_name(row[1].toString())
+        [name, row[1].toString(), recorded_md5(name)] }, subdir)
     download_mixture_source(channel.fromList(urls.collect{ row ->
         def name = url_name(row[1].toString())
-        [row[0], workflow.stubRun ? "mixture_sources/stub" : "mixture_sources",
-         row[1].toString(), recorded_md5(name), name] }))
+        [row[0], subdir, row[1].toString(), recorded_md5(name), name] }))
     out = download_mixture_source.out.mix(channel.fromList(local.collect{ row ->
         [row[0], file(resolve_path(row[1].toString()), type: "file", checkIfExists: true)] }))
 
