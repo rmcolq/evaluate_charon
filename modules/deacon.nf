@@ -29,7 +29,7 @@ process run_deacon {
 
     label "process_medium"
     tag "${unique_id} ${name}"
-    container 'community.wave.seqera.io/library/deacon:0.20.0--903cc7096f1e9938'
+    container 'community.wave.seqera.io/library/deacon_seqkit:e018e2a2a225d827'
 
     input:
     tuple val(unique_id), path(fastq), val(name), val(extra_args)

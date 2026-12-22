@@ -90,7 +90,7 @@ Main options:
 | `--read_type` | `ont` | `ont` or `illumina` (read pairs must be `illumina`) |
 | `--charon_args` | | extra options for `charon dehost`, e.g. `"--confidence 10"` |
 | `--evaluate_host`, `--evaluate_microbial` | `false` | map the host and microbial calls to find mistakes |
-| `--host_eval_reads` | `250000` | with `--evaluate_host`, how many of each method's host reads are sampled and mapped. The rest are deleted in the method's own task rather than kept for the run (they are nearly a copy of the input, per method) |
+| `--host_eval_reads` | `250000` | with `--evaluate_host`, how many of each method's host reads are sampled and mapped. The rest are deleted in the method's own task rather than kept for the run (they are nearly a copy of the input, per method). Sampled with seqkit inside each method's container, which needs seqkit 2.14.0 for this |
 | `--blast_db` | remote | BLAST database path without extensions |
 | `--max_concurrent_samples` | `1` | samples in flight at once, to limit disk use. The per-step task limits follow it (one task per sample for BAM conversion, staging and nohuman; two for Charon and deacon, which run twice per sample), so give it on the command line (or in `-params-file`), not in a `-c` config, which is read too late to change them. Memory still decides which tasks start |
 | `--blast_threads` | `16` | threads for each local BLAST task; at most `--max_cpus`, so raise both on a large machine |

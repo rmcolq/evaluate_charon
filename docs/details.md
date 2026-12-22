@@ -455,9 +455,11 @@ task therefore writes them, takes what is needed and deletes them (`host_reduce`
 `<sample>_<method>_host_ids.txt` (the read ids, which become the `human` rows of the classification report) and, with
 `--evaluate_host`, `<sample>_<method>_host_sample*.fq`, the sample of `--host_eval_reads` reads that is mapped. Peak
 disk during one such task is unchanged; what goes is the copy that used to be held for the rest of the run. The
-sample is drawn by a seeded sequential sample in awk rather than `seqkit sample`, which the method containers do not
-have: the size and the `--shuffle_seed` behaviour are as before, and both files of a pair keep the same pairs, but a
-given seed draws different reads than it did before this change. The reads a method calls microbial are unaffected
+sample is drawn with the same command as before (`seqkit sample -2 -s <--shuffle_seed> -n <--host_eval_reads>`, the
+same seed for both files of a pair), so a seed draws the same reads as it did when sampling was a separate step, but
+it now runs in the method's own container: with `--evaluate_host` each method container needs seqkit, at 2.14.0 for
+the draw to match (another version may draw other reads), and a task whose container lacks it stops with a message
+saying so. Without `--evaluate_host` seqkit is not needed. The reads a method calls microbial are unaffected
 and are still published with `--publish_reads`.
 
 The mapping columns of the full and leak tables also say where the aligned part of a read is (`query_start`, `query_end`,

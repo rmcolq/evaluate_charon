@@ -373,10 +373,12 @@ process collect_classifications {
 // --evaluate_host, as a random sample of --host_eval_reads reads to map. Keeping the whole set is about one
 // copy of the input per method per sample in the work directory, held until the run ends (a 30-sample nanopore run
 // came to 14 TB and filled the disk), so every method derives both inside its own task and deletes the reads.
-// The sample is drawn by a seeded sequential sample in awk, not seqkit, which the method containers do not have:
-// both files of a pair see the same seed and the same record count, so the same pairs are kept, and nothing is held
-// in memory. The first reads of a file would be biased when it is ordered (e.g. by source genome, or a sorted BAM),
-// which is why they are sampled rather than taken from the head. host_files are the files the task has just
+// The sample is drawn exactly as the former sample_host_reads process drew it (seqkit sample, two-pass, by number,
+// --shuffle_seed), so a seed gives the same reads as before, as long as the container's seqkit is the same version
+// (2.14.0): a method's container needs seqkit only with --evaluate_host. Both files of a pair are sampled with the
+// same seed, so the same pairs are kept; by number gives about, not exactly, that many reads. The first reads of a
+// file would be biased when it is ordered (e.g. by source genome, or a sorted BAM), which is why they are sampled
+// rather than taken from the head. host_files are the files the task has just
 // written (R1 first); out_prefix names what is kept: <prefix>_host_ids.txt and <prefix>_host_sample[_1,_2].fq.
 def host_reduce(out_prefix, List host_files, boolean want_ids = true) {
     def r1 = host_files[0]
@@ -386,12 +388,9 @@ def host_reduce(out_prefix, List host_files, boolean want_ids = true) {
     if (want_ids)
         lines << """gzip -cdf ${r1} | awk 'NR % 4 == 1 { id = substr(\$1, 2); sub(/\\/[12]\$/, "", id); print id }' > ${out_prefix}_host_ids.txt"""
     if (params.evaluate_host) {
-        lines << """host_n=\$(gzip -cdf ${r1} | awk 'END { print int(NR / 4) }')"""
+        lines << """command -v seqkit > /dev/null || { echo "--evaluate_host samples the host reads with seqkit (2.14.0), which this container lacks" >&2; exit 1; }"""
         [host_files, outs].transpose().each{ f, out ->
-            lines << """gzip -cdf ${f} | awk -v k=${params.host_eval_reads} -v n="\$host_n" -v seed=${params.shuffle_seed} '
-      BEGIN { srand(seed); need = (k < n ? k : n); left = n }
-      (NR - 1) % 4 == 0 { take = (left > 0 && need > 0 && rand() < need / left); if (take) need--; left-- }
-      take' > ${out}"""
+            lines << "seqkit sample -2 -s ${params.shuffle_seed} -n ${params.host_eval_reads} ${f} -o ${out}"
         }
     } else {
         // without --evaluate_host minimap2_host writes placeholders and never reads these
