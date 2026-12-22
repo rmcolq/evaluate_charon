@@ -342,7 +342,8 @@ process kept_read_complexity {
     """
 }
 
-// One line per read, or per pair (from R1), for a method whose output is two FASTQ sets (deacon, nohuman)
+// One line per read, or per pair (from R1), for a method whose output is two FASTQ sets (deacon, nohuman). The host
+// reads come as the id list its task derived (host_reduce), not as the reads themselves
 process collect_classifications {
 
     label "process_low"
@@ -350,16 +351,16 @@ process collect_classifications {
     container "community.wave.seqera.io/library/samtools:1.21--1929a413d00e1d7a"
 
     input:
-    tuple val(unique_id), val(method), path(microbial_fastq), path(host_fastq)
+    tuple val(unique_id), val(method), path(microbial_fastq), path(host_ids), path(host_sample)
 
     output:
-    tuple val(unique_id), val(method), path(microbial_fastq), path(host_fastq), path("${unique_id}.${method}.out")
+    tuple val(unique_id), val(method), path(microbial_fastq), path(host_sample), path("${unique_id}.${method}.out")
 
     script:
     """
     echo -e "read_id\tclassification" > "${unique_id}.${method}.out"
     zcat -f ${first_file(microbial_fastq)} | awk 'NR%4==1 {id=substr(\$1,2); sub(/\\/[12]\$/, "", id); print id "\tmicrobial"}' >> "${unique_id}.${method}.out"
-    zcat -f ${first_file(host_fastq)} | awk 'NR%4==1 {id=substr(\$1,2); sub(/\\/[12]\$/, "", id); print id "\thuman"}' >> "${unique_id}.${method}.out"
+    awk '{print \$1 "\thuman"}' ${host_ids} >> "${unique_id}.${method}.out"
     """
 
     stub:
@@ -368,34 +369,50 @@ process collect_classifications {
     """
 }
 
-// A random sample of about --host_eval_reads of the reads a method calls host, for mapping. The first reads of a file
-// would be biased when it is ordered (e.g. by source genome, or a sorted BAM). Both files of a pair are sampled with the
-// same seed, so the same pairs are kept; seqkit's sample by number gives about, not exactly, that many reads.
-process sample_host_reads {
+// The reads a method calls host are needed only as a list of read ids (for the classification report) and, with
+// --evaluate_host, as a random sample of --host_eval_reads reads to map. Keeping the whole set is about one
+// copy of the input per method per sample in the work directory, held until the run ends (a 30-sample nanopore run
+// came to 14 TB and filled the disk), so every method derives both inside its own task and deletes the reads.
+// The sample is drawn exactly as the former sample_host_reads process drew it (seqkit sample, two-pass, by number,
+// --shuffle_seed), so a seed gives the same reads as before, as long as the container's seqkit is the same version
+// (2.14.0): a method's container needs seqkit only with --evaluate_host. Both files of a pair are sampled with the
+// same seed, so the same pairs are kept; by number gives about, not exactly, that many reads. The first reads of a
+// file would be biased when it is ordered (e.g. by source genome, or a sorted BAM), which is why they are sampled
+// rather than taken from the head. host_files are the files the task has just
+// written (R1 first); out_prefix names what is kept: <prefix>_host_ids.txt and <prefix>_host_sample[_1,_2].fq.
+def host_reduce(out_prefix, List host_files, boolean want_ids = true) {
+    def r1 = host_files[0]
+    def outs = host_files.size() > 1 ? ["${out_prefix}_host_sample_1.fq", "${out_prefix}_host_sample_2.fq"]
+                                     : ["${out_prefix}_host_sample.fq"]
+    def lines = []
+    if (want_ids)
+        lines << """gzip -cdf ${r1} | awk 'NR % 4 == 1 { id = substr(\$1, 2); sub(/\\/[12]\$/, "", id); print id }' > ${out_prefix}_host_ids.txt"""
+    if (params.evaluate_host) {
+        lines << """command -v seqkit > /dev/null || { echo "--evaluate_host samples the host reads with seqkit (2.14.0), which this container lacks" >&2; exit 1; }"""
+        [host_files, outs].transpose().each{ f, out ->
+            lines << "seqkit sample -2 -s ${params.shuffle_seed} -n ${params.host_eval_reads} ${f} -o ${out}"
+        }
+    } else {
+        // without --evaluate_host minimap2_host writes placeholders and never reads these
+        outs.each{ out -> lines << ": > ${out}" }
+    }
+    lines << "rm -f ${host_files.join(' ')}"
+    return lines.join("\n    ")
+}
 
-    label "process_single"
-    tag "${unique_id} ${method}"
-    container "quay.io/biocontainers/seqkit:2.14.0--hb192632_0"
+// What host_reduce leaves behind, for a process's output declaration
+def host_reduce_glob(out_prefix, reads) {
+    return is_paired(reads) ? "${out_prefix}_host_sample_?.fq" : "${out_prefix}_host_sample.fq"
+}
 
-    input:
-        tuple val(unique_id), val(method), path(fastq)
-    output:
-        tuple val(unique_id), val(method), path("small*.fq")
-    script:
-        def files = is_paired(fastq) ? fastq : [fastq]
-        def outs = is_paired(fastq) ? ["small_1.fq", "small_2.fq"] : ["small.fq"]
-        def cmds = [files, outs].transpose().collect{ f, out ->
-            "seqkit sample -2 -s ${params.shuffle_seed} -n ${params.host_eval_reads} \"${f}\" -o ${out}"
-        }.join("\n")
-        """
-        ${cmds}
-        """
-
-    stub:
-        def outs = is_paired(fastq) ? ["small_1.fq", "small_2.fq"] : ["small.fq"]
-        """
-        ${outs.collect{ out -> "printf '@r1\\nACGT\\n+\\nIIII\\n' > ${out}" }.join("\n        ")}
-        """
+// Placeholder host files for a stub run, in place of what host_reduce would leave
+def host_reduce_stub(out_prefix, reads, boolean want_ids = true) {
+    def outs = is_paired(reads) ? ["${out_prefix}_host_sample_1.fq", "${out_prefix}_host_sample_2.fq"]
+                                : ["${out_prefix}_host_sample.fq"]
+    def lines = outs.collect{ out -> "printf '@r1\\nACGT\\n+\\nIIII\\n' > ${out}" }
+    if (want_ids)
+        lines << "printf 'r1\\n' > ${out_prefix}_host_ids.txt"
+    return lines.join("\n    ")
 }
 
 process minimap2_host {
@@ -432,19 +449,14 @@ process minimap2_host {
         """
 }
 
-// Map a random sample of the reads a method calls host (or, without --evaluate_host, write empty placeholders)
+// Map the sample of the reads a method calls host that the method's own task drew (host_reduce), or, without
+// --evaluate_host, write empty placeholders from the empty ones it left
 workflow map_host {
     take:
-        fastq_ch
+        fastq_ch        // [id, method, the host sample host_reduce kept]
         refs
     main:
-        if (params.evaluate_host) {
-            sample_host_reads(fastq_ch)
-            reads = sample_host_reads.out
-        } else {
-            reads = fastq_ch
-        }
-        minimap2_host(reads, refs)
+        minimap2_host(fastq_ch, refs)
     emit:
         minimap2_host.out
 }

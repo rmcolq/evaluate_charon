@@ -23,7 +23,9 @@ def enabled_methods() {
 }
 
 // Runs every enabled method on every sample, then evaluates them all the same way. Each method gives
-// [id, method, kept reads, host reads, report]; everything after that is one call per step for all methods, with
+// [id, method, kept reads, host sample, report]: the reads it calls host are reduced to a read-id list and a sample
+// to map inside its own task (host_reduce in modules/utils.nf), as keeping them all costs about a copy of the input
+// per method per sample for the length of the run. Everything after that is one call per step for all methods, with
 // results joined on [id, method].
 workflow evaluate_dehosting {
     take:
@@ -54,9 +56,9 @@ workflow evaluate_dehosting {
         charon(fastq_ch, refs)
         classified = classified.mix(charon.out.classified)
         unclassified = charon.out.unclassified
-        charon_reports = charon.out.classified.map{ id, method, _kept, _host, report -> [id, method, report] }
+        charon_reports = charon.out.classified.map{ id, method, _kept, _host_sample, report -> [id, method, report] }
     }
-    // deacon and nohuman write two FASTQ sets; their report is made from those
+    // deacon and nohuman write two FASTQ sets; their report is made from the microbial set and the host read ids
     two_sets = channel.empty()
     if (params.deacon || params.deacon_sensitive) {
         deacon(fastq_ch)
@@ -70,19 +72,19 @@ workflow evaluate_dehosting {
     classified = classified.mix(collect_classifications.out)
 
     if (params.publish_reads) {
-        publish_reads(classified.map{ id, method, kept, host, report -> [id, method, "microbial", kept] }
+        publish_reads(classified.map{ id, method, kept, host_sample, report -> [id, method, "microbial", kept] }
                         .mix(unclassified.map{ id, method, reads -> [id, method, "unclassified", reads] }))
     }
 
-    reports = classified.map{ id, method, kept, host, report -> [id, method, report] }
-    minimap2_microbial(classified.map{ id, method, kept, host, report -> [id, method, kept] }, refs)
-    map_host(classified.map{ id, method, kept, host, report -> [id, method, host] }, refs)
+    reports = classified.map{ id, method, kept, host_sample, report -> [id, method, report] }
+    minimap2_microbial(classified.map{ id, method, kept, host_sample, report -> [id, method, kept] }, refs)
+    map_host(classified.map{ id, method, kept, host_sample, report -> [id, method, host_sample] }, refs)
     mapped = reports.join(map_host.out, by: [0, 1]).join(minimap2_microbial.out.sam, by: [0, 1])
 
     // BLAST runs once for all samples and methods; every [id, method] gets a result file, empty if it had no queries
     candidates = channel.empty()
     if (params.evaluate_microbial) {
-        kept_reads = classified.map{ id, method, kept, host, report -> [id, method, kept] }
+        kept_reads = classified.map{ id, method, kept, host_sample, report -> [id, method, kept] }
         extract_microbial_host_hits(minimap2_microbial.out.sam.join(kept_reads, by: [0, 1]), ref_bed)
         candidates = extract_microbial_host_hits.out
 
@@ -127,7 +129,7 @@ workflow evaluate_dehosting {
 
     // sequence complexity of the reads each method kept, or a placeholder
     if (params.kept_complexity) {
-        kept_read_complexity(classified.map{ id, method, kept, host, report -> [id, method, kept] })
+        kept_read_complexity(classified.map{ id, method, kept, host_sample, report -> [id, method, kept] })
         complexity = kept_read_complexity.out
     } else {
         def no_file = file("${projectDir}/assets/NO_FILE", checkIfExists: true)

@@ -17,9 +17,9 @@ it holds pairs.
 A BAM/CRAM is converted to R1/R2 FASTQ (primary alignments, reads without a mate dropped). Paths can be local or
 `s3://`. Each pair travels through the pipeline as one item: charon, deacon and nohuman take both files and call
 the pair together, and minimap2 maps pairs with the short-read `sr` preset (the stored minimap2 index is named by
-preset, so paired and `--read_type illumina` runs build and keep their own). `--host_eval_reads` counts pairs: about
-that many of the reads each method calls host are sampled at random (`seqkit sample`, seed `--shuffle_seed`, the same
-pairs from both files) and mapped. In
+preset, so paired and `--read_type illumina` runs build and keep their own). `--host_eval_reads` counts pairs: that many of
+the reads each method calls host are sampled at random (seed `--shuffle_seed`, the same pairs from both files) and
+mapped. In
 the evaluation a pair is described by its longer alignment, and `mates_mapped` records how many mates mapped.
 Mixed paired and single-end input in one run is not supported. For BLAST, both mates of a pair with an alignment in the
 human regions are searched (taken from the reads the method kept), whether or not the other mate mapped.
@@ -447,6 +447,20 @@ so for charon these are taken from the input by name (the rows with status `U` i
 `<sample>_<method>_unclassified*.fastq.gz`. With `--map_unclassified` (the default) they are also mapped to the reference
 (`<sample>/mapped/<sample>.<method>.unclassified.sam`) and summarised per read in `<sample>_<method>_unclassified_alignments.csv.gz`.
 These extra steps ignore failures, so they cannot stop a sample.
+
+**The reads a method calls host are not kept.** They are nearly a copy of the input, and with five or six methods per
+sample they dominated the work directory: a 30-sample nanopore run reached 14 TB and filled its disk, because nothing
+in a Nextflow work directory is freed until the run ends. Nothing downstream needs them in full. Each method's own
+task therefore writes them, takes what is needed and deletes them (`host_reduce` in `modules/utils.nf`), leaving
+`<sample>_<method>_host_ids.txt` (the read ids, which become the `human` rows of the classification report) and, with
+`--evaluate_host`, `<sample>_<method>_host_sample*.fq`, the sample of `--host_eval_reads` reads that is mapped. Peak
+disk during one such task is unchanged; what goes is the copy that used to be held for the rest of the run. The
+sample is drawn with the same command as before (`seqkit sample -2 -s <--shuffle_seed> -n <--host_eval_reads>`, the
+same seed for both files of a pair), so a seed draws the same reads as it did when sampling was a separate step, but
+it now runs in the method's own container: with `--evaluate_host` each method container needs seqkit, at 2.14.0 for
+the draw to match (another version may draw other reads), and a task whose container lacks it stops with a message
+saying so. Without `--evaluate_host` seqkit is not needed. The reads a method calls microbial are unaffected
+and are still published with `--publish_reads`.
 
 The mapping columns of the full and leak tables also say where the aligned part of a read is (`query_start`, `query_end`,
 in the read as sequenced), `mapq`, `strand`, how many supplementary alignments the read has (`n_supplementary`) and how much of the

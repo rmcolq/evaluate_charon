@@ -1,5 +1,5 @@
 #!/usr/bin/env nextflow
-include { is_paired; tool_version } from '../modules/utils'
+include { is_paired; tool_version; host_reduce; host_reduce_glob; host_reduce_stub } from '../modules/utils'
 
 // deacon's prebuilt index --deacon_index, fetched once into <store_dir>/deacon/<deacon_index>/ (one directory per index,
 // so that another --deacon_index is fetched rather than an index already there reused)
@@ -29,28 +29,34 @@ process run_deacon {
 
     label "process_medium"
     tag "${unique_id} ${name}"
-    container 'community.wave.seqera.io/library/deacon:0.20.0--903cc7096f1e9938'
+    container 'community.wave.seqera.io/library/deacon_seqkit:e018e2a2a225d827'
 
     input:
     tuple val(unique_id), path(fastq), val(name), val(extra_args)
     path(deacon_index)
 
     output:
-    tuple val(unique_id), val(name), path("${deacon_out(name, unique_id, 'microbial', fastq)}"), path("${deacon_out(name, unique_id, 'human', fastq)}"), emit: classified
+    tuple val(unique_id), val(name), path("${deacon_out(name, unique_id, 'microbial', fastq)}"), path("${unique_id}_${name}_host_ids.txt"),
+          path("${host_reduce_glob("${unique_id}_${name}", fastq)}"), emit: classified
     tuple val("${task.process}"), val('deacon'), eval(tool_version('deacon --version | cut -d" " -f2')), topic: versions
 
     script:
-    // extra_args go to both calls, so the human and microbial sets are exact complements
+    // extra_args go to both calls, so the human and microbial sets are exact complements. The human set is read for
+    // its ids and a sample to map, then deleted (host_reduce): keeping it costs a copy of the input per method
+    def host_files = is_paired(fastq) ? ["${name}_${unique_id}_human_1.fq.gz", "${name}_${unique_id}_human_2.fq.gz"]
+                                      : ["${name}_${unique_id}_human.fq.gz"]
     """
     deacon filter ${extra_args} ${deacon_index} ${fastq} ${deacon_output_args(name, unique_id, 'human', fastq)}
     deacon filter -d ${extra_args} ${deacon_index} ${fastq} ${deacon_output_args(name, unique_id, 'microbial', fastq)}
+    ${host_reduce("${unique_id}_${name}", host_files)}
     """
 
     stub:
     def suffixes = is_paired(fastq) ? ["_1", "_2"] : [""]
-    def outs = ["microbial", "human"].collectMany{ category -> suffixes.collect{ s -> "${name}_${unique_id}_${category}${s}.fq.gz" } }
+    def outs = suffixes.collect{ s -> "${name}_${unique_id}_microbial${s}.fq.gz" }
     """
     ${outs.collect{ out -> "printf '' | gzip > ${out}" }.join("\n    ")}
+    ${host_reduce_stub("${unique_id}_${name}", fastq)}
     """
 }
 
