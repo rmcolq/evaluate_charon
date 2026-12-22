@@ -28,7 +28,8 @@ reference to find mistakes, and confirms human reads left among the microbial ca
    `charon_indexes/latest/`), so later runs reuse it even after a newer version appears; `--charon_index_record
    <record>` pins one, as the run scripts in `analysis/` do. The prebuilt
    indexes were built with Charon v1.1.7 (from charon-index-build v1.0.0) and are read by later versions; the default
-   `--charon_container` is Charon v1.2.0 (`rmcolq/charon:v1.2.0`), and the pipeline needs v1.1.9 or later:
+   `--charon_container` is Charon v1.2.0 with seqkit added (`rmcolq/charon:v1.2.0-seqkit`, see
+   `containers/charon_seqkit/`), and the pipeline needs v1.1.9 or later:
 
    | Read type | Zenodo record | Indexes |
    |---|---|---|

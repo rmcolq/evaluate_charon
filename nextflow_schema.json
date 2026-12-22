@@ -64,7 +64,7 @@
                 "db_host_only": {"type": "string", "description": "Charon host-only index for --charon_host_only. Unset: the prebuilt big host-only index."},
                 "charon_index": {"type": "string", "default": "big", "enum": ["big", "small"], "description": "Prebuilt Charon index fetched when --db is unset."},
                 "charon_index_record": {"type": "string", "description": "Zenodo record to fetch the prebuilt indexes from (pins a version); unset: the latest version at the first fetch, kept in <store_dir>/charon_indexes/latest and reused from then on."},
-                "charon_container": {"type": "string", "default": "docker.io/rmcolq/charon:v1.2.0", "description": "Charon container image (v1.1.9 or later)."},
+                "charon_container": {"type": "string", "default": "docker.io/rmcolq/charon:v1.2.0-seqkit", "description": "Charon container image (v1.1.9 or later)."},
                 "charon_args": {"type": "string", "default": "", "description": "Extra options for charon dehost, e.g. \"--confidence 10\"."},
                 "deacon_index": {"type": "string", "default": "panhuman-1", "description": "deacon index to fetch."},
                 "nohuman_db_version": {"type": "string", "default": "HPRC.r1", "description": "nohuman index version (nohuman --list-db-versions) of the nohuman method; HPRC.r1 for the main comparison."},
