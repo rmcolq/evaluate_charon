@@ -37,7 +37,7 @@ process run_nohuman {
     label "process_medium_plus_mem"
     tag "${unique_id} ${name}"
     label "process_long"
-    container 'community.wave.seqera.io/library/nohuman:0.5.1--69df84d3602dde50'
+    container 'community.wave.seqera.io/library/nohuman_seqkit:de7dcd296ad8687a'
 
     input:
     // db_version: the version to select inside a downloaded index ("" for an index given by path, used as it is)
