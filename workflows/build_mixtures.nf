@@ -47,11 +47,16 @@ def donor_total_bases() {
     def source = file(resolve_path(params.mixture_donor_metadata.toString()))
     if (!source.exists())
         return [:]
-    def rows = source.splitCsv(header: true)
+    def rows = source.splitCsv(header: true, quote: '"')
     if (!rows || !rows[0].containsKey('total_gbp'))
         return [:]
-    return rows.findAll{ row -> row.sample_id && row.total_gbp }
-        .collectEntries{ row -> [row.sample_id, ((row.total_gbp as BigDecimal) * 1000000000).longValue()] }
+    def numeric = rows.findAll{ row -> row.sample_id && row.total_gbp ==~ /\s*[0-9]*\.?[0-9]+\s*/ }
+    def skipped = rows.findAll{ row -> row.sample_id && row.total_gbp && !(row in numeric) }
+    if (skipped)
+        log.warn "mixtures: total_gbp is not a number for ${skipped.collect{ row -> row.sample_id }.join(', ')}; " +
+                 "those donors will be staged rather than streamed"
+    return numeric.collectEntries{ row ->
+        [row.sample_id, ((row.total_gbp.trim() as BigDecimal) * 1000000000).longValue()] }
 }
 
 def donor_chemistry() {
@@ -63,7 +68,7 @@ def donor_chemistry() {
                  "the chemistries and a replicate may hold three donors of one"
         return [:]
     }
-    def rows = source.splitCsv(header: true)
+    def rows = source.splitCsv(header: true, quote: '"')
     if (!rows || !rows[0].containsKey('sample_id')) {
         log.warn "mixtures: ${source} has no sample_id column; chemistries will not be spread"
         return [:]
