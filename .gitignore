@@ -2,3 +2,12 @@
 .DStore
 resources
 __pycache__/
+
+# Nextflow run artefacts
+.nextflow/
+.nextflow.log*
+work/
+trace-*.txt
+report-*.html
+timeline-*.html
+dag-*.html
