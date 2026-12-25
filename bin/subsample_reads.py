@@ -122,10 +122,24 @@ def main():
     p.add_argument("--min_length", type=int, default=0)
     a = p.parse_args()
 
+    # counted so that a draw which keeps nothing can say which filter did it: a simulated set with
+    # placeholder qualities and one made of short reads both end with "no reads found" otherwise.
+    dropped = {"short": 0, "low_quality": 0}
+    seen = {"longest": 0, "best_quality": None}
+
     def passes(seq, qual):
+        seen["longest"] = max(seen["longest"], len(seq))
         if len(seq) < a.min_length:
+            dropped["short"] += 1
             return False
-        return not (a.min_quality > 0 and mean_quality(qual) < a.min_quality)
+        if a.min_quality > 0:
+            q = mean_quality(qual)
+            if seen["best_quality"] is None or q > seen["best_quality"]:
+                seen["best_quality"] = q
+            if q < a.min_quality:
+                dropped["low_quality"] += 1
+                return False
+        return True
 
     target = parse_size(a.target_bases)
 
@@ -149,7 +163,14 @@ def main():
         print(f"counted {total:,} usable bases in {total_reads:,} reads{note}", file=sys.stderr)
 
     if total == 0:
-        raise SystemExit("no reads found")
+        why = f"{dropped['short']:,} shorter than {a.min_length} bp"
+        if a.min_quality > 0:
+            why += f", {dropped['low_quality']:,} below mean quality {a.min_quality}"
+        best = "" if seen["best_quality"] is None else \
+            f", best mean quality {seen['best_quality'] + 0.0:.1f}".replace("-0.0", "0.0")
+        raise SystemExit(f"no reads passed the filter: {why}. Longest read "
+                         f"{seen['longest']:,} bp{best}. If the set is simulated it may carry "
+                         f"placeholder qualities; draw it with --min_quality 0.")
     if target > total:
         print(f"WARNING: asked for {target:,} bases but the input holds only {total:,}; "
               f"taking all of it. The mixture will be short of its recipe.", file=sys.stderr)
